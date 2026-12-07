@@ -1,0 +1,20 @@
+[package]
+name = "mc-supervisor"
+version = "0.1.0"
+edition = "2021"
+description = "Server-agnostic Minecraft server supervisor: lifecycle control, live console, moderation pass-through, and safe staged updates."
+# Intentionally no license/repository fields yet — this project is local-only while under construction.
+
+[dependencies]
+anyhow = "1"
+# default-features off + native-tls: reqwest's default TLS (rustls/aws-lc-rs)
+# compiles C code via cl.exe, which this machine's MSVC installs can't do
+# (partial VS 2026 install, no CRT headers). native-tls uses the Windows
+# schannel API instead — pure FFI, no C toolchain required.
+reqwest = { version = "0.13", default-features = false, features = ["json", "charset", "http2", "system-proxy", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sysinfo = "0.40"
+tokio = { version = "1", features = ["full"] }
+toml = "1"

@@ -1,0 +1,51 @@
+# ---------------------------------------------------------------------------
+# mc-supervisor configuration
+#
+# Everything server-specific lives HERE — the Rust binary contains no
+# server-specific branding, commands, or messages. Copy this file next to the
+# mc-supervisor executable (or point at it with: mc-supervisor --config <path>)
+# and adjust it for your own Minecraft server.
+# ---------------------------------------------------------------------------
+
+# Display name used in the supervisor UI/logs.
+server_name = "My Minecraft Server"
+
+# Path to the existing Minecraft server directory (Paper/Purpur/Spigot/vanilla).
+# Forward slashes work everywhere; do NOT change server.properties/eula.txt here —
+# this tool never edits them, it only points at the folder.
+server_dir = "C:/Users/YourName/Minecraft Servers/MyServer"
+
+# Server jar inside server_dir, plus the JVM used to launch it.
+jar_name = "server.jar"
+java_bin = "java"
+# NOTE: -Xms1G/-Xmx3G — sized for a 16 GB host that also runs a game client.
+# Raise these only if the machine has RAM to spare.
+java_args = ["-Xms1G", "-Xmx3G"]
+
+# Where staged updates live until the next restart/drain-restart applies them.
+# Relative paths are resolved against this config file's folder.
+updates_dir = "updates"
+
+# --- Behaviour hooks (customize freely, no code changes required) -----------
+
+# Kick reason sent to non-whitelisted players when `pause` is triggered.
+maintenance_kick_message = "Server is currently paused for maintenance."
+
+# Optional console command sent before a drain-restart shutdown
+# (e.g. a plugin-specific drain command). Empty string = skipped.
+drain_command = ""
+
+# Optional stdout marker to wait for after drain_command before shutting down
+# (e.g. "[READY_FOR_SHUTDOWN]"). Empty string = don't wait — the supervisor
+# falls back to drain_timeout_secs only when a marker IS configured but slow.
+drain_ready_marker = ""
+
+# Optional broadcast sent to players before draining. Empty string = no broadcast.
+drain_broadcast_message = ""
+
+# Fallback wait (seconds) used only when drain_ready_marker is set.
+drain_timeout_secs = 60
+
+# --- Update checker target (Fill API) ---------------------------------------
+paper_project = "paper"
+minecraft_version = "1.21.11"

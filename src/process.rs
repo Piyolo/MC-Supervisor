@@ -1,0 +1,668 @@
+//! Process lifecycle, state machine, live console streaming and telemetry.
+//!
+//! The supervisor owns the server child process: it spawns it with piped
+//! stdin/stdout/stderr, streams output over a broadcast channel, parses key
+//! events (ready / join / leave / drain marker), samples CPU+RAM via sysinfo,
+//! and drives the OFFLINE → STARTING → ONLINE → PAUSED/DRAINING state machine.
+//!
+//! Everything server-specific (messages, drain command, marker) comes from
+//! `Config` — this module contains zero server branding or hardcoded hooks.
+
+use crate::config::Config;
+use crate::updater;
+
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use std::process::Stdio;
+use tokio::sync::{broadcast, watch, Mutex};
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerState {
+    Offline,
+    Starting,
+    Online,
+    Paused,
+    Draining,
+}
+
+impl ServerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerState::Offline => "OFFLINE",
+            ServerState::Starting => "STARTING",
+            ServerState::Online => "ONLINE",
+            ServerState::Paused => "PAUSED",
+            ServerState::Draining => "DRAINING",
+        }
+    }
+}
+
+impl fmt::Display for ServerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One line of server console output (stdout or stderr).
+#[derive(Debug, Clone)]
+pub struct LogLine {
+    pub from_stderr: bool,
+    pub text: String,
+}
+
+/// Latest sampled resource usage of the server process.
+#[derive(Debug, Clone, Default)]
+pub struct Telemetry {
+    pub cpu_percent: f32,
+    pub mem_bytes: u64,
+    pub total_mem_bytes: u64,
+}
+
+struct Inner {
+    stdin: Option<tokio::process::ChildStdin>,
+    pid: Option<u32>,
+    started_at: Option<Instant>,
+    players: BTreeSet<String>,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Inner {
+            stdin: None,
+            pid: None,
+            started_at: None,
+            players: BTreeSet::new(),
+        }
+    }
+}
+
+pub struct Supervisor {
+    cfg: Config,
+    state_tx: watch::Sender<ServerState>,
+    /// A watch `Sender` only persists/notifies while a receiver exists.
+    /// We hold one alive for the process lifetime so `send()` always works
+    /// (state transitions + `changed()` waiters), rather than failing because
+    /// every receiver was dropped at construction.
+    _state_rx: watch::Receiver<ServerState>,
+    log_tx: broadcast::Sender<LogLine>,
+    telemetry_tx: watch::Sender<Telemetry>,
+    _telemetry_rx: watch::Receiver<Telemetry>,
+    marker_tx: watch::Sender<bool>,
+    _marker_rx: watch::Receiver<bool>,
+    inner: Mutex<Inner>,
+}
+
+// ---------------------------------------------------------------------------
+// Construction / accessors
+// ---------------------------------------------------------------------------
+
+impl Supervisor {
+    pub fn new(cfg: Config) -> Arc<Self> {
+        // Keep one receiver alive per watch channel so `Sender::send()` always
+        // has a live listener to store the new value against (see struct docs).
+        let (state_tx, state_rx) = watch::channel(ServerState::Offline);
+        let (log_tx, _) = broadcast::channel(1024);
+        let (telemetry_tx, telemetry_rx) = watch::channel(Telemetry::default());
+        let (marker_tx, marker_rx) = watch::channel(false);
+        Arc::new(Supervisor {
+            cfg,
+            state_tx,
+            _state_rx: state_rx,
+            log_tx,
+            telemetry_tx,
+            _telemetry_rx: telemetry_rx,
+            marker_tx,
+            _marker_rx: marker_rx,
+            inner: Mutex::new(Inner::new()),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn state(&self) -> ServerState {
+        *self.state_tx.borrow()
+    }
+
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<LogLine> {
+        self.log_tx.subscribe()
+    }
+
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry_tx.borrow().clone()
+    }
+
+    pub async fn players(&self) -> Vec<String> {
+        self.inner.lock().await.players.iter().cloned().collect()
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.inner.lock().await.pid.is_some()
+    }
+
+    fn set_state(&self, next: ServerState) {
+        let _ = self.state_tx.send(next);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line handling / event parsing
+// ---------------------------------------------------------------------------
+
+/// Extract the message payload after the log's `[timestamp ...]:` prefix.
+fn payload_of(line: &str) -> &str {
+    match line.find("]:") {
+        Some(i) => line[i + 2..].trim(),
+        None => line.trim(),
+    }
+}
+
+fn is_valid_username(s: &str) -> bool {
+    let len = s.chars().count();
+    (3..=16).contains(&len)
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl Supervisor {
+    async fn handle_line(self: &Arc<Self>, line: &str, from_stderr: bool) {
+        let _ = self.log_tx.send(LogLine {
+            from_stderr,
+            text: line.to_string(),
+        });
+        if from_stderr {
+            return; // only stdout carries the structured game log
+        }
+
+        // 1. Drain-ready marker (configured via supervisor.toml).
+        let marker = &self.cfg.drain_ready_marker;
+        if !marker.is_empty() && line.contains(marker.as_str()) {
+            let _ = self.marker_tx.send(true);
+        }
+
+        // 2. Server ready: "Done (93.030s)! For help, type \"help\""
+        if line.contains("Done (") && line.contains(")!") && *self.state_tx.borrow() == ServerState::Starting
+        {
+            self.set_state(ServerState::Online);
+        }
+
+        let payload = payload_of(line);
+
+        // 3. Player join / leave tracking.
+        if let Some(rest) = payload.strip_suffix(" joined the game") {
+            let name = rest.trim();
+            if is_valid_username(name) {
+                let mut inner = self.inner.lock().await;
+                inner.players.insert(name.to_string());
+            }
+        } else if let Some(rest) = payload.strip_suffix(" left the game") {
+            let name = rest.trim();
+            let mut inner = self.inner.lock().await;
+            inner.players.remove(name);
+        } else if let Some(idx) = payload.find(" lost connection") {
+            let name = payload[..idx].trim();
+            if is_valid_username(name) {
+                let mut inner = self.inner.lock().await;
+                inner.players.remove(name);
+            }
+        }
+    }
+
+    fn spawn_reader(self: &Arc<Self>, reader: impl tokio::io::AsyncRead + Unpin + Send + 'static, from_stderr: bool) {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                sup.handle_line(&line, from_stderr).await;
+            }
+        });
+    }
+
+    fn spawn_telemetry(self: &Arc<Self>, pid: u32) {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(mut sys) = System::new() else { return; };
+            let target = Pid::from_u32(pid);
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                // Refresh the system's memory too — otherwise total_memory()
+                // stays 0 because only processes are refreshed below.
+                sys.refresh_memory();
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[target]),
+                    true,
+                    ProcessRefreshKind::nothing().with_cpu().with_memory(),
+                );
+                let (cpu, mem) = match sys.process(target) {
+                    Some(p) => (p.cpu_usage(), p.memory()),
+                    None => break, // process vanished
+                };
+                let _ = sup.telemetry_tx.send(Telemetry {
+                    cpu_percent: cpu,
+                    mem_bytes: mem,
+                    total_mem_bytes: sys.total_memory(),
+                });
+                if sup.inner.lock().await.pid != Some(pid) {
+                    break; // supervisor stopped tracking this process
+                }
+            }
+        });
+    }
+
+    /// Waits for the child to exit, then resets supervisor state to OFFLINE.
+    fn spawn_reaper(self: &Arc<Self>, mut child: tokio::process::Child) {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let outcome = child.wait().await;
+            let mut inner = sup.inner.lock().await;
+            inner.stdin = None;
+            inner.pid = None;
+            inner.started_at = None;
+            inner.players.clear();
+            drop(inner);
+
+            let _ = sup.telemetry_tx.send(Telemetry::default());
+            let _ = sup.marker_tx.send(false);
+            sup.set_state(ServerState::Offline);
+
+            match outcome {
+                Ok(status) => {
+                    let _ = sup.log_tx.send(LogLine {
+                        from_stderr: false,
+                        text: format!("server process exited ({status})"),
+                    });
+                }
+                Err(e) => {
+                    let _ = sup.log_tx.send(LogLine {
+                        from_stderr: true,
+                        text: format!("failed to wait for server process: {e}"),
+                    });
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands → stdin
+// ---------------------------------------------------------------------------
+
+impl Supervisor {
+    /// Write one command line to the server console (strips a leading `/`).
+    pub async fn send_command(&self, command: &str) -> Result<()> {
+        let cmd = command.trim().trim_start_matches('/');
+        if cmd.is_empty() {
+            bail!("empty command");
+        }
+        let mut inner = self.inner.lock().await;
+        let Some(stdin) = inner.stdin.as_mut() else {
+            bail!("server is not running — start it first");
+        };
+        stdin
+            .write_all(cmd.as_bytes())
+            .await
+            .context("failed to write to server stdin")?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .context("failed to write newline to server stdin")?;
+        stdin.flush().await.context("failed to flush server stdin")?;
+        Ok(())
+    }
+
+    async fn send_optional(&self, command: &str) {
+        if let Err(e) = self.send_command(command).await {
+            eprintln!("! {command}: {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+fn fmt_uptime(d: Duration) -> String {
+    let total = d.as_secs();
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+impl Supervisor {
+    /// Spawn the server process and wire up streaming + telemetry.
+    pub async fn start(self: Arc<Self>) -> Result<()> {
+        if self.inner.lock().await.pid.is_some() {
+            bail!("server is already running");
+        }
+        self.cfg.validate()?;
+
+        let mut cmd = Command::new(&self.cfg.java_bin);
+        cmd.args(&self.cfg.java_args)
+            .arg("-jar")
+            .arg(&self.cfg.jar_name)
+            .arg("--nogui")
+            .current_dir(&self.cfg.server_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn '{}'", self.cfg.java_bin))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().context("missing stdin pipe")?;
+        let stdout = child.stdout.take().context("missing stdout pipe")?;
+        let stderr = child.stderr.take().context("missing stderr pipe")?;
+
+        self.set_state(ServerState::Starting);
+        let _ = self.marker_tx.send(false);
+        let _ = self.telemetry_tx.send(Telemetry::default());
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.stdin = Some(stdin);
+            inner.pid = pid;
+            inner.started_at = Some(Instant::now());
+            inner.players.clear();
+        }
+
+        self.spawn_reader(stdout, false);
+        self.spawn_reader(stderr, true);
+        if let Some(pid) = pid {
+            self.spawn_telemetry(pid);
+        }
+        self.spawn_reaper(child);
+
+        let name = &self.cfg.server_name;
+        let jar = &self.cfg.jar_name;
+        println!("> starting '{name}' ({jar}) — waiting for ready…");
+        Ok(())
+    }
+
+    /// Wait until the state machine reports OFFLINE, or force-kill after timeout.
+    async fn wait_offline(&self, timeout: Duration, context: &str) -> Result<()> {
+        let mut rx = self.state_tx.subscribe();
+        if *rx.borrow() == ServerState::Offline && self.inner.lock().await.pid.is_none() {
+            return Ok(());
+        }
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = rx.changed() => {
+                    if *rx.borrow() == ServerState::Offline {
+                        return Ok(());
+                    }
+                }
+                _ = &mut deadline => break,
+            }
+        }
+
+        // Graceful stop timed out → force kill the process.
+        if let Some(pid) = self.inner.lock().await.pid {
+            eprintln!("! {context}: graceful shutdown timed out — force killing pid {pid}");
+            let mut sys = System::new().map_err(|e| anyhow::anyhow!("sysinfo init failed: {e}"))?;
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+                false,
+                ProcessRefreshKind::nothing(),
+            );
+            if let Some(p) = sys.process(Pid::from_u32(pid)) {
+                p.kill();
+            }
+            // Give the reaper a moment to reset state.
+            let mut rx2 = self.state_tx.subscribe();
+            let grace = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(grace);
+            loop {
+                tokio::select! {
+                    _ = rx2.changed() => {
+                        if *rx2.borrow() == ServerState::Offline {
+                            return Ok(());
+                        }
+                    }
+                    _ = &mut grace => {
+                        bail!("{context}: server did not stop (pid {pid} still alive)");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `save-all` → `stop` → wait for clean exit.
+    pub async fn stop(self: &Arc<Self>) -> Result<()> {
+        if self.inner.lock().await.pid.is_none() {
+            bail!("server is not running");
+        }
+        self.send_optional("save-all").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        self.send_optional("stop").await;
+        println!("> stopping — waiting for clean shutdown…");
+        self.wait_offline(Duration::from_secs(45), "stop").await?;
+        println!("> server stopped");
+        Ok(())
+    }
+
+    /// Stop (if running) → apply staged updates → boot again.
+    pub async fn restart(self: &Arc<Self>) -> Result<()> {
+        if self.inner.lock().await.pid.is_some() {
+            self.stop().await?;
+        }
+        let applied = updater::apply_updates(&self.cfg)?;
+        for a in &applied {
+            println!("> applied: {a}");
+        }
+        if applied.is_empty() {
+            println!("> no staged updates to apply");
+        }
+        Arc::clone(self).start().await
+    }
+
+    /// Turn on maintenance whitelist, kick everyone non-whitelisted, save.
+    pub async fn pause(self: &Arc<Self>) -> Result<()> {
+        let state = self.state();
+        if state != ServerState::Online {
+            bail!("pause requires an ONLINE server (current state: {state})");
+        }
+        self.set_state(ServerState::Paused);
+        self.send_optional("whitelist on").await;
+
+        let whitelist = read_whitelist(&self.cfg.server_dir);
+        let kick_msg = self.cfg.maintenance_kick_message.trim();
+        let players: Vec<String> = self.inner.lock().await.players.iter().cloned().collect();
+
+        let mut kicked = 0usize;
+        for p in players {
+            if whitelist
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&p))
+            {
+                continue;
+            }
+            let cmd = if kick_msg.is_empty() {
+                format!("kick {p}")
+            } else {
+                format!("kick {p} {kick_msg}")
+            };
+            self.send_optional(&cmd).await;
+            kicked += 1;
+        }
+
+        self.send_optional("save-all").await;
+        println!(
+            "> paused for maintenance — whitelist ON, kicked {kicked} non-whitelisted player(s), saved world"
+        );
+        Ok(())
+    }
+
+    /// Turn the maintenance whitelist back off.
+    pub async fn resume(self: &Arc<Self>) -> Result<()> {
+        let state = self.state();
+        if state != ServerState::Paused {
+            bail!("resume requires a PAUSED server (current state: {state})");
+        }
+        self.send_optional("whitelist off").await;
+        self.set_state(ServerState::Online);
+        println!("!> resumed — maintenance whitelist OFF");
+        Ok(())
+    }
+
+    /// Config-driven drain: optional broadcast + drain command, optional marker
+    /// wait (fallback timeout), save, stop, apply staged updates, reboot.
+    pub async fn drain_restart(self: Arc<Self>) -> Result<()> {
+        if self.inner.lock().await.pid.is_none() {
+            // Not running: nothing to drain — just apply updates and boot.
+            return self.restart().await;
+        }
+        let state = self.state();
+        if state == ServerState::Paused {
+            bail!("resume the server before a drain-restart");
+        }
+
+        self.set_state(ServerState::Draining);
+        let _ = self.marker_tx.send(false);
+
+        if !self.cfg.drain_broadcast_message.trim().is_empty() {
+            self.send_optional(&format!("say {}", self.cfg.drain_broadcast_message.trim()))
+                .await;
+        }
+
+        let marker_set = !self.cfg.drain_ready_marker.is_empty();
+        if !self.cfg.drain_command.trim().is_empty() {
+            self.send_optional(self.cfg.drain_command.trim()).await;
+        }
+
+        if marker_set {
+            print!(
+                "> waiting for drain marker '{}' (timeout {}s)… ",
+                self.cfg.drain_ready_marker, self.cfg.drain_timeout_secs
+            );
+            let _ = std::io::stdout().flush();
+            let mut rx = self.marker_tx.subscribe();
+            if !*rx.borrow() {
+                let deadline = tokio::time::sleep(Duration::from_secs(self.cfg.drain_timeout_secs));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() { break; }
+                        }
+                        _ = &mut deadline => {
+                            println!("timed out — continuing with shutdown");
+                            break;
+                        }
+                    }
+                }
+            }
+            if *self.marker_tx.borrow() {
+                println!("marker seen");
+            }
+        }
+
+        self.send_optional("save-all").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        self.send_optional("stop").await;
+        self.wait_offline(Duration::from_secs(45), "drain-restart")
+            .await?;
+
+        let applied = updater::apply_updates(&self.cfg)?;
+        for a in &applied {
+            println!("> applied: {a}");
+        }
+        if applied.is_empty() {
+            println!("> no staged updates to apply");
+        }
+
+        self.start().await
+    }
+
+    /// Human-readable status block for the `status` command.
+    pub async fn status_text(&self) -> String {
+        let state = self.state();
+        let inner = self.inner.lock().await;
+        let tel = self.telemetry();
+        let mut out = String::new();
+
+        out.push_str(&format!("Server   : {}\n", self.cfg.server_name));
+        out.push_str(&format!("State    : {state}\n"));
+
+        match inner.pid {
+            Some(pid) => {
+                out.push_str(&format!("PID      : {pid}\n"));
+                let uptime = inner
+                    .started_at
+                    .map(|t| fmt_uptime(t.elapsed()))
+                    .unwrap_or_else(|| "unknown".into());
+                out.push_str(&format!("Uptime   : {uptime}\n"));
+
+                let mem_gib = tel.mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let total_gib = tel.total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                out.push_str(&format!("CPU      : {:.1}%\n", tel.cpu_percent));
+                out.push_str(&format!(
+                    "Memory   : {mem_gib:.2} GiB used / {total_gib:.2} GiB host total\n"
+                ));
+            }
+            None => {
+                out.push_str("PID      : —\n");
+                out.push_str("Uptime   : —\n");
+            }
+        }
+
+        let players: Vec<&String> = inner.players.iter().collect();
+        if players.is_empty() {
+            out.push_str("Players  : 0 online\n");
+        } else {
+            let names: Vec<&str> = players.iter().map(|s| s.as_str()).collect();
+            out.push_str(&format!(
+                "Players  : {} online → {}\n",
+                names.len(),
+                names.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Read player names out of the server's `whitelist.json` (missing file = empty).
+fn read_whitelist(server_dir: &std::path::Path) -> Vec<String> {
+    let path = server_dir.join("whitelist.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect()
+}
