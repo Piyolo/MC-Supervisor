@@ -6,14 +6,9 @@
 //! and safe staged updates. All server-specific behaviour comes from
 //! `supervisor.toml` — the binary itself is fully server-agnostic.
 
-mod commands;
-mod config;
-mod process;
-mod updater;
-
-use crate::commands::{Flow, HELP};
-use crate::config::Config;
-use crate::process::Supervisor;
+use mc_supervisor::commands::{Flow, HELP};
+use mc_supervisor::config::Config;
+use mc_supervisor::process::Supervisor;
 
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -117,7 +112,7 @@ async fn main() -> Result<()> {
         if input.trim().is_empty() {
             continue;
         }
-        match commands::dispatch(&sup, &input).await {
+        match mc_supervisor::commands::dispatch(&sup, &input).await {
             Ok(Flow::Quit) => break,
             Ok(Flow::Continue) => {}
             Err(e) => eprintln!("! error: {e:#}"),
