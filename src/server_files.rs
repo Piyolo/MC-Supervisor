@@ -1,0 +1,139 @@
+//! Read-only helpers over the server folder's player files.
+//!
+//! The GUI's whitelist/bans rail calls these on every refresh. Each helper
+//! reads the file on every call — no caching — so the rail always shows
+//! what is on disk right now.
+
+use std::fs;
+use std::path::Path;
+
+/// Is the whitelist switched on in `server.properties` (`white-list=`)?
+/// `None` when the file or the key is missing, or the value is not
+/// `true`/`false`.
+pub fn whitelist_enabled(server_dir: &Path) -> Option<bool> {
+    let text = fs::read_to_string(server_dir.join("server.properties")).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "white-list" {
+            continue;
+        }
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("true") {
+            return Some(true);
+        }
+        if value.eq_ignore_ascii_case("false") {
+            return Some(false);
+        }
+        return None;
+    }
+    None
+}
+
+/// Player names from the server's `whitelist.json`, in file order
+/// (missing or malformed file = empty).
+pub fn whitelist_entries(server_dir: &Path) -> Vec<String> {
+    json_names(&server_dir.join("whitelist.json"))
+}
+
+/// Player names from the server's `banned-players.json`, in file order
+/// (missing or malformed file = empty).
+pub fn banned_players(server_dir: &Path) -> Vec<String> {
+    json_names(&server_dir.join("banned-players.json"))
+}
+
+/// Names from a JSON array of objects, each carrying a `name` field.
+fn json_names(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn whitelist_enabled_reads_the_flag() {
+        let tmp = TempDir::new().unwrap();
+
+        fs::write(tmp.path().join("server.properties"), "white-list=true\n").unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), Some(true));
+
+        fs::write(tmp.path().join("server.properties"), "white-list=false\n").unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), Some(false));
+    }
+
+    #[test]
+    fn whitelist_enabled_missing_file_or_key_is_none() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), None);
+
+        fs::write(tmp.path().join("server.properties"), "motd=hello\n").unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), None);
+
+        // A commented-out key does not count.
+        fs::write(tmp.path().join("server.properties"), "# white-list=true\n").unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), None);
+    }
+
+    #[test]
+    fn whitelist_enabled_rereads_after_rewrite() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("server.properties"), "white-list=true\n").unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), Some(true));
+
+        // Rewrite between calls: a cached reader would still answer `true`.
+        fs::write(tmp.path().join("server.properties"), "white-list=false\n").unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), Some(false));
+    }
+
+    #[test]
+    fn whitelist_entries_preserves_file_order() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("whitelist.json"),
+            r#"[{"name":"Steve","uuid":"aaaaaaaa-0000-0000-0000-000000000000"},{"name":"Alex","uuid":"bbbbbbbb-0000-0000-0000-000000000000"}]"#,
+        )
+        .unwrap();
+
+        assert_eq!(whitelist_entries(tmp.path()), vec!["Steve", "Alex"]);
+    }
+
+    #[test]
+    fn whitelist_entries_missing_or_malformed_is_empty() {
+        let tmp = TempDir::new().unwrap();
+        assert!(whitelist_entries(tmp.path()).is_empty());
+
+        fs::write(tmp.path().join("whitelist.json"), "not json at all").unwrap();
+        assert!(whitelist_entries(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn banned_players_reads_names() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("banned-players.json"),
+            r#"[{"name":"badkid123","reason":"grief"}]"#,
+        )
+        .unwrap();
+
+        assert_eq!(banned_players(tmp.path()), vec!["badkid123"]);
+    }
+}

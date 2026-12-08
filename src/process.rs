@@ -9,6 +9,7 @@
 //! `Config` — this module contains zero server branding or hardcoded hooks.
 
 use crate::config::Config;
+use crate::server_files;
 use crate::updater;
 
 use anyhow::{bail, Context, Result};
@@ -490,7 +491,7 @@ impl Supervisor {
         self.set_state(ServerState::Paused);
         self.send_optional("whitelist on").await;
 
-        let whitelist = read_whitelist(&self.cfg.server_dir);
+        let whitelist = server_files::whitelist_entries(&self.cfg.server_dir);
         let kick_msg = self.cfg.maintenance_kick_message.trim();
         let players: Vec<String> = self.inner.lock().await.players.iter().cloned().collect();
 
@@ -646,23 +647,3 @@ impl Supervisor {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Read player names out of the server's `whitelist.json` (missing file = empty).
-fn read_whitelist(server_dir: &std::path::Path) -> Vec<String> {
-    let path = server_dir.join("whitelist.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
-        .collect()
-}

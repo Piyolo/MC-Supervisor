@@ -6,6 +6,7 @@ pub mod commands;
 pub mod process;
 pub mod updater;
 pub mod gui;
+pub mod server_files;
 pub mod validation;
 
 pub use config::Config;
