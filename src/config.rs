@@ -5,7 +5,7 @@
 //! commands, no hardcoded messages.
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 fn default_server_name() -> String {
@@ -145,6 +145,79 @@ impl Config {
     pub fn updates_backup_dir(&self) -> PathBuf {
         self.updates_dir.join("backup")
     }
+
+    /// Bare in-memory `Config` with the repo's defaults — used by the GUI
+    /// wizard before a `supervisor.toml` exists. `config_dir` is the parent
+    /// of `server_dir` (falling back to the current directory when
+    /// `server_dir` has no parent), so relative paths resolve alongside the
+    /// chosen server folder.
+    pub fn with_defaults(server_dir: PathBuf, jar_name: String) -> Config {
+        let config_dir = server_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            });
+        Config {
+            server_name: default_server_name(),
+            server_dir,
+            jar_name,
+            java_bin: default_java_bin(),
+            java_args: default_java_args(),
+            updates_dir: default_updates_dir(),
+            maintenance_kick_message: String::new(),
+            drain_command: String::new(),
+            drain_ready_marker: String::new(),
+            drain_broadcast_message: String::new(),
+            drain_timeout_secs: default_drain_timeout(),
+            paper_project: default_paper_project(),
+            minecraft_version: default_minecraft_version(),
+            config_dir,
+        }
+    }
+
+    /// Overlay the remembered GUI choices onto this config. Touches ONLY
+    /// `server_dir` and `jar_name`; never reads or writes any file — the
+    /// on-disk `supervisor.toml` stays byte-identical (its comments are the
+    /// CLI's contract).
+    pub fn apply_settings(&mut self, s: &AppSettings) {
+        self.server_dir = s.server_dir.clone();
+        self.jar_name = s.jar_name.clone();
+    }
+}
+
+/// GUI-only preferences kept in `app_settings.toml` — deliberately separate
+/// from `supervisor.toml` so the wizard never rewrites that file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub server_dir: PathBuf,
+    pub jar_name: String,
+    /// RFC 3339 timestamp of the last successful validation.
+    pub validated_at: String,
+}
+
+/// `<config_dir>/app_settings.toml`.
+pub fn settings_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("app_settings.toml")
+}
+
+/// Load settings, returning `None` on a missing file or malformed TOML —
+/// never panics and never propagates an error.
+pub fn load_settings(path: &Path) -> Option<AppSettings> {
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str(&text).ok()
+}
+
+/// Persist settings, creating parent directories as needed.
+pub fn save_settings(path: &Path, s: &AppSettings) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let text = toml::to_string(s).context("failed to serialize app_settings.toml")?;
+    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
 }
 
 fn find_config() -> Result<PathBuf> {
@@ -209,5 +282,114 @@ mod tests {
     #[test]
     fn missing_required_field_fails() {
         assert!(Config::parse_toml("server_name = \"x\"", Path::new(".")).is_err());
+    }
+
+    // --- Task 4: app_settings.toml persistence + Config overlay ---
+
+    #[test]
+    fn app_settings_save_load_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        // settings_path points at <config_dir>/app_settings.toml, and
+        // save_settings creates missing parent dirs (nested here on purpose).
+        let path = settings_path(&tmp.path().join("nested/deep"));
+        assert_eq!(path, tmp.path().join("nested/deep/app_settings.toml"));
+
+        let s = AppSettings {
+            server_dir: PathBuf::from("C:/servers/round-trip"),
+            jar_name: "paper-1.21.11.jar".to_string(),
+            validated_at: "2026-12-08T00:00:00Z".to_string(),
+        };
+        save_settings(&path, &s).unwrap();
+
+        let loaded = load_settings(&path).expect("settings should load after save");
+        assert_eq!(loaded.server_dir, PathBuf::from("C:/servers/round-trip"));
+        assert_eq!(loaded.jar_name, "paper-1.21.11.jar");
+        assert_eq!(loaded.validated_at, "2026-12-08T00:00:00Z");
+        assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn load_settings_missing_file_returns_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = settings_path(tmp.path());
+        assert!(!path.exists());
+        assert!(load_settings(&path).is_none());
+    }
+
+    #[test]
+    fn load_settings_malformed_toml_returns_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = settings_path(tmp.path());
+        std::fs::write(&path, "this is { not valid toml").unwrap();
+        assert!(load_settings(&path).is_none());
+        // valid TOML but wrong shape / missing fields also yields None, no panic
+        std::fs::write(&path, "server_dir = 42\n").unwrap();
+        assert!(load_settings(&path).is_none());
+        std::fs::write(&path, "server_dir = \"C:/s\"\n").unwrap();
+        assert!(load_settings(&path).is_none());
+    }
+
+    #[test]
+    fn apply_settings_touches_only_server_dir_and_jar_name() {
+        let mut cfg = Config::parse_toml(MINIMAL, Path::new("C:/base")).unwrap();
+        let java_args_before = cfg.java_args.clone();
+        let drain_before = cfg.drain_command.clone();
+        let kick_before = cfg.maintenance_kick_message.clone();
+
+        cfg.apply_settings(&AppSettings {
+            server_dir: PathBuf::from("C:/servers/new-choice"),
+            jar_name: "custom.jar".to_string(),
+            validated_at: "2026-12-08T00:00:00Z".to_string(),
+        });
+
+        // changed:
+        assert_eq!(cfg.server_dir, PathBuf::from("C:/servers/new-choice"));
+        assert_eq!(cfg.jar_name, "custom.jar");
+        // untouched:
+        assert_eq!(cfg.java_args, java_args_before);
+        assert_eq!(cfg.drain_command, drain_before);
+        assert_eq!(cfg.maintenance_kick_message, kick_before);
+        assert_eq!(cfg.java_args, vec!["-Xms1G", "-Xmx3G"]);
+        assert_eq!(cfg.drain_command, "");
+        assert!(cfg.maintenance_kick_message.is_empty());
+    }
+
+    #[test]
+    fn with_defaults_uses_repo_defaults() {
+        let cfg = Config::with_defaults(
+            PathBuf::from("C:/servers/defaults"),
+            "server.jar".to_string(),
+        );
+        assert_eq!(cfg.java_args, vec!["-Xms1G", "-Xmx3G"]);
+        assert_eq!(cfg.jar_name, "server.jar");
+        assert_eq!(cfg.server_dir, PathBuf::from("C:/servers/defaults"));
+        assert_eq!(cfg.java_bin, "java");
+        // config_dir = parent of server_dir
+        assert_eq!(cfg.config_dir, PathBuf::from("C:/servers"));
+    }
+
+    #[test]
+    fn apply_settings_never_writes_supervisor_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("supervisor.toml");
+        let fixture = MINIMAL.to_string();
+        std::fs::write(&cfg_path, fixture.as_bytes()).unwrap();
+        let before = std::fs::read(&cfg_path).unwrap();
+
+        let mut cfg = Config::parse_toml(&fixture, tmp.path()).unwrap();
+        cfg.apply_settings(&AppSettings {
+            server_dir: PathBuf::from("C:/servers/overlay"),
+            jar_name: "overlay.jar".to_string(),
+            validated_at: "2026-12-08T00:00:00Z".to_string(),
+        });
+
+        let after = std::fs::read(&cfg_path).unwrap();
+        assert_eq!(
+            before, after,
+            "apply_settings must leave supervisor.toml bytes unchanged"
+        );
+        // sanity: the overlay itself was applied
+        assert_eq!(cfg.server_dir, PathBuf::from("C:/servers/overlay"));
+        assert_eq!(cfg.jar_name, "overlay.jar");
     }
 }
