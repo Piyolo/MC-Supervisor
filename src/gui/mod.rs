@@ -4,6 +4,8 @@
 //! the library and eframe link and run together. Onboarding, dashboard, and
 //! players screens arrive in later tasks.
 
+pub mod ui_state;
+
 use crate::Config;
 
 /// Run the GUI event loop. Blocks until the window closes.
