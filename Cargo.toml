@@ -7,14 +7,21 @@ description = "Server-agnostic Minecraft server supervisor: lifecycle control, l
 
 [dependencies]
 anyhow = "1"
+eframe = "0.38.0"
+egui = "0.38.0"
 # default-features off + native-tls: reqwest's default TLS (rustls/aws-lc-rs)
 # compiles C code via cl.exe, which this machine's MSVC installs can't do
 # (partial VS 2026 install, no CRT headers). native-tls uses the Windows
 # schannel API instead — pure FFI, no C toolchain required.
 reqwest = { version = "0.13", default-features = false, features = ["json", "charset", "http2", "system-proxy", "native-tls"] }
+rfd = "0.18.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 sysinfo = "0.40"
 tokio = { version = "1", features = ["full"] }
 toml = "1"
+
+[[bin]]
+name = "mc-supervisor-gui"
+path = "src/bin/gui.rs"
