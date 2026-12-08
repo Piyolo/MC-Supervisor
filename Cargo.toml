@@ -7,7 +7,9 @@ description = "Server-agnostic Minecraft server supervisor: lifecycle control, l
 
 [dependencies]
 anyhow = "1"
-eframe = "0.38.0"
+# glow: eframe's default wgpu backend hangs at startup on this machine, so we
+# enable glow as well and select eframe::Renderer::Glow in src/gui/mod.rs.
+eframe = { version = "0.38.0", features = ["glow"] }
 egui = "0.38.0"
 # default-features off + native-tls: reqwest's default TLS (rustls/aws-lc-rs)
 # compiles C code via cl.exe, which this machine's MSVC installs can't do

@@ -9,6 +9,10 @@ use crate::Config;
 /// Run the GUI event loop. Blocks until the window closes.
 pub fn run(cfg: Config) -> eframe::Result {
     let options = eframe::NativeOptions {
+        // eframe's default wgpu backend hangs at startup on this machine
+        // (window never becomes visible, main thread stops pumping messages);
+        // the glow/OpenGL backend starts and responds normally.
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([780.0, 520.0]),
