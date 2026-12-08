@@ -6,6 +6,7 @@ pub mod commands;
 pub mod process;
 pub mod updater;
 pub mod gui;
+pub mod validation;
 
 pub use config::Config;
 pub use process::{Supervisor, ServerState, LogLine, Telemetry};
