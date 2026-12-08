@@ -14,6 +14,8 @@ use super::dashboard::{
     self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice,
 };
 use super::onboarding::{self, Action, Onboarding};
+use super::rail;
+use super::ui_state::controls_for;
 use super::worker::{self, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
 
 /// Which screen the shell is drawing.
@@ -129,6 +131,10 @@ impl App {
             self.awaiting_startup_validation = false;
             if passes {
                 self.screen = Screen::Dashboard;
+                // Fresh worker: populate the rail's whitelist/bans lists.
+                if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
             }
             // else: stay on onboarding — the path is already prefilled
         }
@@ -215,6 +221,31 @@ impl App {
         self.onboarding.picked_jar = None;
         self.onboarding.busy = false;
         self.screen = Screen::Onboarding;
+    }
+
+    /// Task 9: the right-hand players / whitelist / bans rail (dashboard
+    /// only). Moderation is a server command, so its buttons follow
+    /// `controls_for(state).moderation`; the lists themselves render while
+    /// offline because they are just files.
+    fn rail_panel(&mut self, ui: &mut egui::Ui) {
+        if self.screen != Screen::Dashboard {
+            return;
+        }
+        let enabled = controls_for(*self.handles.state.borrow()).moderation;
+        let players = self.handles.telemetry.borrow().players.clone();
+        let dashboard = &mut self.dashboard;
+        let mut commands = Vec::new();
+        egui::Panel::right("rail")
+            .resizable(true)
+            .default_size(rail::RAIL_WIDTH)
+            .show(ui, |ui| {
+                commands = rail::show(ui, dashboard, enabled, &players);
+            });
+        for cmd in commands {
+            if self.handles.cmds.send(cmd).is_err() {
+                self.alert = Some("Engine worker is not running".to_string());
+            }
+        }
     }
 
     /// Draw the dashboard and apply the action it asks for.
@@ -326,6 +357,7 @@ impl eframe::App for App {
         // advance even when nothing else is happening.
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
         self.handle_close_request(&ctx);
+        self.rail_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             self.alert_banner(ui);
             match self.screen {

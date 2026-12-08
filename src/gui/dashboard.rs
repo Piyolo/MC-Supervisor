@@ -76,15 +76,15 @@ impl ConfirmKind {
     }
 }
 
-/// Whitelist / bans / online-player data for Task 9's right-hand rail.
-/// The shell fills it when `WorkerMsg::Lists` arrives; the rail reads it.
+/// Whitelist / bans data for the right-hand rail (Task 9). The shell fills
+/// it when `WorkerMsg::Lists` arrives; the rail reads it. The online player
+/// list lives in `Telemetry::players` (live join/leave tracking) instead of
+/// being duplicated here.
 #[derive(Debug, Default)]
-#[allow(dead_code)] // written now, rendered by Task 9's rail
 pub struct ListsState {
     pub on: Option<bool>,
     pub whitelist: Vec<String>,
     pub banned: Vec<String>,
-    pub players: Vec<String>,
 }
 
 /// Mutable state of the dashboard screen (brief's `DashboardState`).
@@ -93,12 +93,14 @@ pub struct DashboardState {
     pub history: CommandHistory,
     pub input: String,
     pub auto_scroll: bool,
-    /// Selected player row — Task 9's rail highlights it.
-    #[allow(dead_code)] // read by Task 9's rail
+    /// Selected player row — the rail's action buttons act on it.
     pub selected_player: Option<String>,
-    /// Player lists for Task 9's rail.
-    #[allow(dead_code)] // read by Task 9's rail
+    /// Player lists for the rail.
     pub lists: ListsState,
+    /// Rail's "add to whitelist" name field.
+    pub whitelist_input: String,
+    /// Rail's "ban player" name field.
+    pub ban_input: String,
     pub pending_confirm: Option<ConfirmKind>,
 }
 
@@ -111,6 +113,8 @@ impl Default for DashboardState {
             auto_scroll: true,
             selected_player: None,
             lists: ListsState::default(),
+            whitelist_input: String::new(),
+            ban_input: String::new(),
             pending_confirm: None,
         }
     }
