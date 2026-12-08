@@ -17,6 +17,8 @@ use crate::process::{LogLine, ServerState, Telemetry};
 use super::ui_state::{controls_for, CommandHistory, LogBuffer};
 use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
 
+use std::time::{Duration, Instant};
+
 use egui::{Color32, RichText};
 use tokio::sync::broadcast;
 
@@ -128,11 +130,18 @@ pub enum Action {
 // ---------------------------------------------------------------------------
 
 /// Draw the dashboard; returns the action the shell must perform, if any.
+///
+/// `suppress_confirm` hides the Stop/Restart/Drain confirm modal while the
+/// close-while-running dialog (or its stopping wait) is active, so the two
+/// modals can never stack (review fix). Log draining happens in the shell
+/// every frame (see [`drain_logs`]) so lines logged on other screens aren't
+/// lost.
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
     last_info: Option<&str>,
     handles: &mut WorkerHandles,
+    suppress_confirm: bool,
 ) -> Option<Action> {
     let mut action = None;
 
@@ -152,10 +161,10 @@ pub fn show(
         ui.label(RichText::new(info).small().weak());
     }
 
-    confirm_modal(ui, state, &mut action);
+    if !suppress_confirm {
+        confirm_modal(ui, state, &mut action);
+    }
 
-    // Console: drain this frame's log lines first so new output shows now.
-    drain_logs(&mut state.console, &mut handles.logs);
     console_panel(ui, state);
     command_box(ui, state, &mut action);
 
@@ -292,8 +301,10 @@ fn confirm_modal(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Opt
 }
 
 /// Drain the log broadcast into the console buffer: skip `Lagged` (dropped
-/// lines) and keep draining until empty/closed — non-blocking, once per frame.
-fn drain_logs(console: &mut LogBuffer, logs: &mut broadcast::Receiver<LogLine>) {
+/// lines) and keep draining until empty/closed — non-blocking, called once
+/// per frame by the shell (every screen, so nothing logged while the wizard
+/// is open is lost).
+pub(crate) fn drain_logs(console: &mut LogBuffer, logs: &mut broadcast::Receiver<LogLine>) {
     loop {
         match logs.try_recv() {
             Ok(line) => console.push(line),
@@ -352,6 +363,7 @@ fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
 fn command_box(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
     let response = ui.add(
         egui::TextEdit::singleline(&mut state.input)
+            .id(egui::Id::unique("command-input"))
             .hint_text("Type a command, press Enter to send…")
             .desired_width(f32::INFINITY),
     );
@@ -499,6 +511,11 @@ pub enum CloseTick {
     CloseNow,
 }
 
+/// How long Stop-and-exit waits for OFFLINE before offering an escape
+/// (the engine's own graceful stop can take up to ~55 s; a queued stop
+/// behind a drain can take minutes).
+pub const CLOSE_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// State machine behind the close-while-running dialog.
 ///
 /// `close_sent` is the single-close guard: once `Close` has been sent (or
@@ -510,6 +527,8 @@ pub struct CloseFlow {
     pending: bool,
     /// Stop-and-exit in flight: waiting for OFFLINE.
     stopping: bool,
+    /// When the stop was requested; bounds the wait (review finding).
+    stop_started: Option<Instant>,
     /// `ViewportCommand::Close` was sent — never send it again.
     close_sent: bool,
 }
@@ -553,12 +572,22 @@ impl CloseFlow {
         self.stopping
     }
 
+    /// Has the stop waited past [`CLOSE_STOP_TIMEOUT`]? When true the shell
+    /// offers "close anyway" instead of an unclosable window (review fix).
+    pub fn stopping_overdue(&self, now: Instant) -> bool {
+        self.stopping
+            && self
+                .stop_started
+                .is_some_and(|start| now.duration_since(start) >= CLOSE_STOP_TIMEOUT)
+    }
+
     /// Apply the user's dialog choice; returns the command to dispatch.
     pub fn choose(&mut self, choice: CloseChoice) -> Option<CloseCommand> {
         match choice {
             CloseChoice::StopAndExit => {
                 self.pending = false;
                 self.stopping = true;
+                self.stop_started = Some(Instant::now());
                 Some(CloseCommand::SendStop)
             }
             CloseChoice::LeaveRunning => {
@@ -571,6 +600,35 @@ impl CloseFlow {
                 None
             }
         }
+    }
+
+    /// Overdue escape: give up waiting for OFFLINE and close now. Only valid
+    /// while stopping; guarded by `close_sent` afterwards.
+    pub fn close_anyway(&mut self) -> Option<CloseCommand> {
+        if !self.stopping {
+            return None;
+        }
+        self.stopping = false;
+        self.pending = false;
+        self.stop_started = None;
+        self.close_sent = true;
+        Some(CloseCommand::SendClose)
+    }
+
+    /// Dismiss the overdue dialog and keep waiting (timer restarts).
+    pub fn keep_waiting(&mut self) {
+        if self.stopping {
+            self.stop_started = Some(Instant::now());
+        }
+    }
+
+    /// The Stop dispatch failed (worker gone): drop the wait and re-open the
+    /// 3-way dialog so the user can retry / leave running / cancel.
+    pub fn abandon_stop(&mut self) {
+        self.stopping = false;
+        self.stop_started = None;
+        self.pending = true;
+        self.close_sent = false;
     }
 }
 
@@ -597,6 +655,41 @@ pub fn close_dialog(ctx: &egui::Context) -> Option<CloseChoice> {
     });
     if choice.is_none() && response.should_close() {
         choice = Some(CloseChoice::Cancel);
+    }
+    choice
+}
+
+/// The user's answer to the overdue "still stopping" dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppingChoice {
+    /// Give up waiting for OFFLINE and close now.
+    CloseAnyway,
+    /// Keep waiting; the timeout restarts.
+    KeepWaiting,
+}
+
+/// Overdue escape dialog for Stop-and-exit (review finding: the window must
+/// never become unclosable). Backdrop click / Esc count as `KeepWaiting`.
+pub fn stopping_dialog(ctx: &egui::Context) -> Option<StoppingChoice> {
+    let mut choice = None;
+    let response = egui::Modal::new(egui::Id::unique("close-still-stopping")).show(ctx, |ui| {
+        ui.set_min_width(340.0);
+        ui.heading("Still stopping…");
+        ui.label(
+            "The server hasn't reached OFFLINE yet. You can keep waiting, or close anyway.",
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Close anyway").clicked() {
+                choice = Some(StoppingChoice::CloseAnyway);
+            }
+            if ui.button("Keep waiting").clicked() {
+                choice = Some(StoppingChoice::KeepWaiting);
+            }
+        });
+    });
+    if choice.is_none() && response.should_close() {
+        choice = Some(StoppingChoice::KeepWaiting);
     }
     choice
 }
@@ -961,7 +1054,7 @@ mod tests {
         let mut handles = worker::spawn(cfg, ctx.clone());
 
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let action = show(ui, &mut state, Some("state refreshed"), &mut handles);
+            let action = show(ui, &mut state, Some("state refreshed"), &mut handles, false);
             assert!(action.is_none(), "no clicks → no action");
             // Close dialog renders too (no click → no choice).
             assert_eq!(close_dialog(ui.ctx()), None);
@@ -974,5 +1067,111 @@ mod tests {
         assert_eq!(state.console.len(), 2, "console untouched by rendering");
 
         drop(handles); // worker thread exits
+    }
+
+    // -- Overdue escape + retry (review fix) --------------------------------
+
+    #[test]
+    fn stop_and_exit_offers_an_escape_after_the_timeout() {
+        let mut flow = CloseFlow::default();
+        flow.on_frame(true, ServerState::Online);
+        flow.choose(CloseChoice::StopAndExit);
+        let started = Instant::now();
+        assert!(!flow.stopping_overdue(started + Duration::from_secs(19)));
+        assert!(
+            flow.stopping_overdue(started + CLOSE_STOP_TIMEOUT),
+            "20 s without OFFLINE → offer the escape"
+        );
+        // Closing anyway wins over the pending stop, exactly once.
+        assert_eq!(flow.close_anyway(), Some(CloseCommand::SendClose));
+        assert!(!flow.stopping());
+        assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Nothing);
+        assert_eq!(flow.close_anyway(), None, "escape is single-shot");
+    }
+
+    #[test]
+    fn keep_waiting_restarts_the_timeout() {
+        let mut flow = CloseFlow::default();
+        flow.on_frame(true, ServerState::Online);
+        flow.choose(CloseChoice::StopAndExit);
+        let started = Instant::now();
+        assert!(flow.stopping_overdue(started + CLOSE_STOP_TIMEOUT));
+        flow.keep_waiting();
+        assert!(!flow.stopping_overdue(Instant::now()), "timer restarted");
+        assert!(flow.stopping(), "still waiting for OFFLINE");
+    }
+
+    #[test]
+    fn abandoned_stop_reopens_the_dialog_for_a_retry() {
+        let mut flow = CloseFlow::default();
+        flow.on_frame(true, ServerState::Online);
+        flow.choose(CloseChoice::StopAndExit);
+        flow.abandon_stop(); // the Stop dispatch failed
+        assert!(!flow.stopping());
+        assert!(flow.show_dialog(), "3-way dialog is back");
+        // A retry is possible, and the single-close guard was reset.
+        assert_eq!(
+            flow.choose(CloseChoice::StopAndExit),
+            Some(CloseCommand::SendStop)
+        );
+        assert_eq!(flow.on_frame(false, ServerState::Offline), CloseTick::CloseNow);
+    }
+
+    // -- Command box keyboard wiring (review fix) ---------------------------
+
+    /// One headless frame of the real dashboard with the command box focused.
+    fn command_frame(
+        ctx: &egui::Context,
+        state: &mut DashboardState,
+        handles: &mut WorkerHandles,
+        key: egui::Key,
+    ) -> Option<Action> {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("command-input")));
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let input = egui::RawInput {
+            events: vec![event],
+            ..egui::RawInput::default()
+        };
+        let mut action = None;
+        let output = ctx.run_ui(input, |ui| {
+            action = show(ui, state, None, handles, false);
+        });
+        output.drop_without_applying_deltas();
+        action
+    }
+
+    #[test]
+    fn enter_sends_the_typed_command_and_up_recalls_history() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        std::fs::write(tmp.path().join("server.jar"), "").expect("jar");
+        std::fs::write(tmp.path().join("eula.txt"), "eula=true\n").expect("eula");
+        let cfg = Config::with_defaults(tmp.path().to_path_buf(), "server.jar".to_string());
+        let ctx = egui::Context::default();
+        let mut handles = worker::spawn(cfg, ctx.clone());
+        let mut state = DashboardState {
+            input: "say hi".to_string(),
+            ..DashboardState::default()
+        };
+
+        // Frame 1: Enter with focus → send + push history + clear input.
+        let action = command_frame(&ctx, &mut state, &mut handles, egui::Key::Enter);
+        assert_eq!(
+            action,
+            Some(Action::Send(EngineCmd::Raw("say hi".to_string())))
+        );
+        assert!(state.input.is_empty(), "input cleared after send");
+
+        // Frame 2: Up with focus → recall the sent command.
+        let action = command_frame(&ctx, &mut state, &mut handles, egui::Key::ArrowUp);
+        assert!(action.is_none(), "recall never dispatches");
+        assert_eq!(state.input, "say hi");
+
+        drop(handles);
     }
 }

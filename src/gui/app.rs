@@ -7,9 +7,12 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{load_settings, save_settings, settings_path, AppSettings, Config};
+use crate::process::ServerState;
 use crate::validation::Report;
 
-use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState};
+use super::dashboard::{
+    self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice,
+};
 use super::onboarding::{self, Action, Onboarding};
 use super::worker::{self, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
 
@@ -35,6 +38,9 @@ pub struct App {
     last_info: Option<String>,
     /// Close-while-running dialog state machine (ruling 8).
     close_flow: CloseFlow,
+    /// Engine state last rendered, so `last_info` is cleared on transitions
+    /// instead of showing a stale line (review fix).
+    last_state: Option<ServerState>,
     /// True while the settings-driven startup validation is in flight.
     awaiting_startup_validation: bool,
     /// Kept so Continue can respawn the worker against the new config.
@@ -60,6 +66,7 @@ impl App {
             dashboard: DashboardState::default(),
             last_info: None,
             close_flow: CloseFlow::default(),
+            last_state: None,
             awaiting_startup_validation: false,
             ctx,
         };
@@ -212,11 +219,14 @@ impl App {
 
     /// Draw the dashboard and apply the action it asks for.
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
+        // No stacked modals: the close flow owns the screen while it is up.
+        let suppress_confirm = self.close_flow.stopping() || self.close_flow.show_dialog();
         let action = dashboard::show(
             ui,
             &mut self.dashboard,
             self.last_info.as_deref(),
             &mut self.handles,
+            suppress_confirm,
         );
         match action {
             None => {}
@@ -236,10 +246,8 @@ impl App {
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         let engine_state = *self.handles.state.borrow_and_update();
-        match self.close_flow.on_frame(close_requested, engine_state) {
-            CloseTick::Nothing => {}
-            CloseTick::Veto => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
-            CloseTick::CloseNow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        if let Some(cmd) = close_viewport_command(self.close_flow.on_frame(close_requested, engine_state)) {
+            ctx.send_viewport_cmd(cmd);
         }
 
         if self.close_flow.show_dialog() {
@@ -248,10 +256,11 @@ impl App {
                     Some(CloseCommand::SendStop) => {
                         let cmd = EngineCmd::Lifecycle(Lifecycle::Stop);
                         if self.handles.cmds.send(cmd).is_err() {
-                            // Worker gone: no stop will ever complete —
-                            // surface it and close rather than hang forever.
+                            // Worker gone: the stop can never complete. Drop
+                            // the wait and re-open the 3-way dialog instead
+                            // of leaving the window unclosable.
+                            self.close_flow.abandon_stop();
                             self.alert = Some("Engine worker is not running".to_string());
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
                     Some(CloseCommand::SendClose) => {
@@ -262,23 +271,56 @@ impl App {
             }
         }
 
-        // Feedback while Stop-and-exit waits for OFFLINE (up to the
-        // engine's 45 s graceful-stop timeout).
+        // Feedback while Stop-and-exit waits for OFFLINE; past the deadline
+        // the user gets an escape so a failed/queued stop can't trap them.
         if self.close_flow.stopping() {
-            egui::Area::new(egui::Id::unique("close-stopping-note"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
-                .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label("Stopping server before exit…");
+            if self.close_flow.stopping_overdue(std::time::Instant::now()) {
+                if let Some(choice) = dashboard::stopping_dialog(ctx) {
+                    match choice {
+                        StoppingChoice::CloseAnyway => {
+                            if let Some(CloseCommand::SendClose) = self.close_flow.close_anyway() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        StoppingChoice::KeepWaiting => self.close_flow.keep_waiting(),
+                    }
+                }
+            } else {
+                egui::Area::new(egui::Id::unique("close-stopping-note"))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label("Stopping server before exit…");
+                        });
                     });
-                });
+            }
         }
+    }
+}
+
+/// Map a close tick to the viewport command the shell sends (ruling 8).
+/// Extracted so the wiring is unit-testable without a window.
+fn close_viewport_command(tick: CloseTick) -> Option<egui::ViewportCommand> {
+    match tick {
+        CloseTick::Nothing => None,
+        CloseTick::Veto => Some(egui::ViewportCommand::CancelClose),
+        CloseTick::CloseNow => Some(egui::ViewportCommand::Close),
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_messages();
+        // Console keeps filling on every screen (review fix): lines logged
+        // while the wizard is open are not lost.
+        dashboard::drain_logs(&mut self.dashboard.console, &mut self.handles.logs);
+        // Clear the transient Info line when the engine state actually
+        // changes, so it can never show a lying state (review fix).
+        let engine_state = *self.handles.state.borrow();
+        if self.last_state != Some(engine_state) {
+            self.last_state = Some(engine_state);
+            self.last_info = None;
+        }
         let ctx = ui.ctx().clone();
         // Ruling 7: keep a rolling 500 ms repaint so uptime/telemetry
         // advance even when nothing else is happening.
@@ -664,5 +706,18 @@ mod tests {
         );
         assert!(app.alert.is_none());
         assert_eq!(app.screen, Screen::Dashboard);
+    }
+
+    #[test]
+    fn close_tick_maps_to_the_right_viewport_command() {
+        assert_eq!(close_viewport_command(CloseTick::Nothing), None);
+        assert_eq!(
+            close_viewport_command(CloseTick::Veto),
+            Some(egui::ViewportCommand::CancelClose)
+        );
+        assert_eq!(
+            close_viewport_command(CloseTick::CloseNow),
+            Some(egui::ViewportCommand::Close)
+        );
     }
 }
