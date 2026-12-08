@@ -164,6 +164,23 @@ impl App {
             self.alert = Some(format!("Could not save settings: {err:#}"));
             return;
         }
+        if same_server_target(
+            &self.cfg.server_dir,
+            &self.cfg.jar_name,
+            &settings.server_dir,
+            &settings.jar_name,
+        ) {
+            // Same folder + jar: keep the live worker (PID, uptime, console,
+            // lists) instead of respawning against identical settings.
+            self.cfg.apply_settings(&settings);
+            if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
+                self.alert = Some("Engine worker is not running".to_string());
+                return;
+            }
+            self.alert = None;
+            self.screen = Screen::Dashboard;
+            return;
+        }
         self.cfg.apply_settings(&settings);
         // The worker's Supervisor is pinned to its spawn-time config, so the
         // repoint happens by respawn: dropping the old handles closes the
@@ -215,6 +232,13 @@ impl App {
     /// the report/pick state reset. The worker is **not** respawned here —
     /// no config changed; Continue does the respawn.
     fn change_server(&mut self) {
+        // Belt and braces: the button is disabled while the engine is not
+        // OFFLINE, but the shell must never route away from a live server.
+        let engine_state = *self.handles.state.borrow();
+        if engine_state != ServerState::Offline {
+            self.alert = Some("Stop the server before switching directories".to_string());
+            return;
+        }
         let path = self.cfg.server_dir.to_string_lossy().into_owned();
         self.onboarding.path = path;
         self.onboarding.report = None;
@@ -336,6 +360,24 @@ fn close_viewport_command(tick: CloseTick) -> Option<egui::ViewportCommand> {
         CloseTick::Nothing => None,
         CloseTick::Veto => Some(egui::ViewportCommand::CancelClose),
         CloseTick::CloseNow => Some(egui::ViewportCommand::Close),
+    }
+}
+
+/// True when two (folder, jar) pairs point at the same server. Canonicalizes
+/// when both paths exist so a trailing separator or a different spelling of
+/// the same folder still counts as "no change" (and keeps the live worker).
+fn same_server_target(
+    a_dir: &std::path::Path,
+    a_jar: &str,
+    b_dir: &std::path::Path,
+    b_jar: &str,
+) -> bool {
+    if a_jar != b_jar {
+        return false;
+    }
+    match (a_dir.canonicalize(), b_dir.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a_dir == b_dir,
     }
 }
 
@@ -611,6 +653,69 @@ mod tests {
                 );
             }
             other => panic!("expected Lists, got {other:?}"),
+        }
+    }
+
+    // -- Same-folder Continue is a no-op (user safeguard) ------------------
+
+    #[test]
+    fn same_server_target_matches_canonical_paths_and_jars() {
+        let dir = tempfile::tempdir().unwrap();
+        let spelled_differently = dir.path().join(".");
+        assert!(
+            same_server_target(dir.path(), "server.jar", &spelled_differently, "server.jar"),
+            "same folder spelled differently must count as unchanged"
+        );
+        assert!(
+            !same_server_target(dir.path(), "server.jar", dir.path(), "paper.jar"),
+            "a different jar is a different target"
+        );
+        let other = tempfile::tempdir().unwrap();
+        assert!(
+            !same_server_target(dir.path(), "server.jar", other.path(), "server.jar"),
+            "a different folder is a different target"
+        );
+    }
+
+    #[test]
+    fn continue_on_the_same_folder_keeps_the_live_worker() {
+        let tmp = tempfile::tempdir().expect("cfg dir");
+        let folder = tmp.path().join("server");
+        fs::create_dir_all(&folder).expect("server dir");
+        fs::write(folder.join("server.jar"), "").expect("server.jar");
+        fs::write(folder.join("eula.txt"), "eula=true\n").expect("eula.txt");
+
+        // No settings yet: the worker spawns on the folder we then pick.
+        let cfg = Config::with_defaults(folder.clone(), "server.jar".to_string());
+        let mut app = App::build(cfg, egui::Context::default());
+        app.onboarding.path = folder.to_string_lossy().into_owned();
+        app.onboarding.busy = true;
+        app.send_validate();
+        pump(&mut app, |a| !a.onboarding.busy);
+        assert!(!app
+            .onboarding
+            .report
+            .as_ref()
+            .expect("report")
+            .has_blocking_failures());
+
+        // A reply in flight on the CURRENT worker proves Continue did not
+        // respawn it — a respawn would drop the receiver holding the reply.
+        app.handles
+            .cmds
+            .send(EngineCmd::RefreshState)
+            .expect("worker alive");
+        app.continue_onboarding();
+        assert_eq!(app.screen, Screen::Dashboard);
+
+        let msg = app
+            .handles
+            .msgs
+            .recv_timeout(WAIT)
+            .expect("the original worker still answers → no respawn");
+        match msg {
+            WorkerMsg::Info(s) => assert_eq!(s, "OFFLINE"),
+            other => panic!("expected Info from the original worker, got {other:?}"),
         }
     }
 

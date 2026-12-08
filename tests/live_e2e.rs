@@ -17,12 +17,33 @@ use std::time::{Duration, Instant};
 use mc_supervisor::config::Config;
 use mc_supervisor::gui::worker::{self, EngineCmd, Lifecycle, WorkerMsg};
 use mc_supervisor::process::ServerState;
+use tokio::sync::broadcast;
 
 fn recv_msg(h: &worker::WorkerHandles, timeout: Duration) -> WorkerMsg {
     match h.msgs.recv_timeout(timeout) {
         Ok(msg) => msg,
         Err(RecvTimeoutError::Timeout) => panic!("no worker message within {timeout:?}"),
         Err(RecvTimeoutError::Disconnected) => panic!("worker died"),
+    }
+}
+
+/// Drain the console stream until a line contains `needle`.
+fn wait_for_log(h: &mut worker::WorkerHandles, needle: &str, timeout: Duration) {
+    let start = Instant::now();
+    loop {
+        match h.logs.try_recv() {
+            Ok(line) if line.text.contains(needle) => return,
+            Ok(_) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => {
+                assert!(
+                    start.elapsed() < timeout,
+                    "console line containing {needle:?} not seen within {timeout:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Closed) => panic!("log stream closed"),
+        }
     }
 }
 
@@ -115,6 +136,28 @@ fn live_validate_start_command_stop() {
     wait_for_state(&handles, ServerState::Online, Duration::from_secs(240));
     println!("state: ONLINE");
 
+    // 3b. Tunnel agent auto-detected in the server folder and started with
+    //     the server (bounded batch).
+    wait_for_log(&mut handles, "[playit] agent started", Duration::from_secs(15));
+    println!("playit: agent started");
+
+    // 3c. Double-start guard: a second Start while running must be rejected.
+    handles
+        .cmds
+        .send(EngineCmd::Lifecycle(Lifecycle::Start))
+        .expect("worker alive");
+    let err = loop {
+        match recv_msg(&handles, Duration::from_secs(10)) {
+            WorkerMsg::Error(e) => break e,
+            WorkerMsg::Info(_) | WorkerMsg::Lists { .. } | WorkerMsg::Validation(_) => continue,
+        }
+    };
+    assert!(
+        err.contains("already running"),
+        "second start must be rejected, got: {err}"
+    );
+    println!("guard: second start rejected ({err})");
+
     // 4. A harmless console command through the same channel the command
     //    box uses.
     handles
@@ -134,6 +177,10 @@ fn live_validate_start_command_stop() {
         .expect("worker alive");
     wait_for_state(&handles, ServerState::Offline, Duration::from_secs(120));
     println!("state: OFFLINE");
+
+    // 5b. The tunnel agent is stopped with the server, not left orphaned.
+    wait_for_log(&mut handles, "[playit] agent stopped", Duration::from_secs(15));
+    println!("playit: agent stopped");
 
     drop(handles);
 }

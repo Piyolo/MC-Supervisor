@@ -22,6 +22,15 @@ java_bin = "java"
 # Raise these only if the machine has RAM to spare.
 java_args = ["-Xms1G", "-Xmx3G"]
 
+# --- Tunnel agent (playit.gg) ----------------------------------------------
+# Started hidden right after the server and stopped whenever the server stops
+# (including restarts). Its output appears in the console prefixed [playit].
+# Leave playit_command empty to auto-detect "playit.exe" inside server_dir
+# (or "playit" on Linux/macOS); a relative path is resolved against server_dir.
+# A missing agent is only a warning — the server always runs.
+# playit_command = ""
+# playit_args = []
+
 # Where staged updates live until the next restart/drain-restart applies them.
 # Relative paths are resolved against this config file's folder.
 updates_dir = "updates"

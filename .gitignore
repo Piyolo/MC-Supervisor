@@ -1,3 +1,4 @@
 target/
 .superpowers/
 *.log
+app_settings.toml

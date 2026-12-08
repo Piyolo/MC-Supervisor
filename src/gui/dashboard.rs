@@ -154,7 +154,7 @@ pub fn show(
     let engine_state = *handles.state.borrow_and_update();
     let telemetry = handles.telemetry.borrow_and_update().clone();
 
-    header(ui, &mut action);
+    header(ui, engine_state, &mut action);
     status_strip(ui, engine_state, &telemetry);
 
     control_bar(ui, state, engine_state, &mut action);
@@ -176,11 +176,18 @@ pub fn show(
 }
 
 /// Title row with the **Change server** button pinned top-right (ruling 9).
-fn header(ui: &mut egui::Ui, action: &mut Option<Action>) {
+/// Guarded while the engine is not OFFLINE: switching folders mid-run would
+/// orphan the live process (user safeguard).
+fn header(ui: &mut egui::Ui, engine_state: ServerState, action: &mut Option<Action>) {
     ui.horizontal(|ui| {
         ui.heading("Dashboard");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Change server…").clicked() {
+            let can_change = engine_state == ServerState::Offline;
+            let response = ui.add_enabled(can_change, egui::Button::new("Change server…"));
+            if response
+                .on_disabled_hover_text("Stop the server before switching directories")
+                .clicked()
+            {
                 *action = Some(Action::ChangeServer);
             }
         });

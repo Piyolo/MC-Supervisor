@@ -16,6 +16,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,9 @@ struct Inner {
     pid: Option<u32>,
     started_at: Option<Instant>,
     players: BTreeSet<String>,
+    /// Tunnel agent (playit) child, tied to this server run. Started after
+    /// Java and killed by the reaper when Java exits (stop, restart, crash).
+    playit: Option<tokio::process::Child>,
 }
 
 impl Inner {
@@ -95,6 +99,7 @@ impl Inner {
             pid: None,
             started_at: None,
             players: BTreeSet::new(),
+            playit: None,
         }
     }
 
@@ -270,6 +275,75 @@ impl Supervisor {
         });
     }
 
+    /// Start the tunnel agent (playit) when one is configured or auto-detected
+    /// inside the server folder. Its output is tagged `[playit]` in the shared
+    /// console. A missing/failing agent is logged, never fatal: the server
+    /// must run even when the tunnel cannot.
+    async fn spawn_playit(self: &Arc<Self>) {
+        let Some(exe) = self.cfg.resolved_playit_command() else {
+            return;
+        };
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(&self.cfg.playit_args)
+            .current_dir(&self.cfg.server_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_console_window(&mut cmd);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(out) = child.stdout.take() {
+                    self.spawn_playit_reader(out, false);
+                }
+                if let Some(err) = child.stderr.take() {
+                    self.spawn_playit_reader(err, true);
+                }
+                let mut inner = self.inner.lock().await;
+                // Java can exit while we are spawning the agent; never leave
+                // an orphan tunnel behind.
+                if inner.pid.is_none() {
+                    drop(inner);
+                    let _ = child.start_kill();
+                    return;
+                }
+                inner.playit = Some(child);
+                drop(inner);
+                let _ = self.log_tx.send(LogLine {
+                    from_stderr: false,
+                    text: format!("[playit] agent started ({})", exe.display()),
+                });
+            }
+            Err(e) => {
+                let _ = self.log_tx.send(LogLine {
+                    from_stderr: true,
+                    text: format!(
+                        "[playit] could not start '{}': {e} — the server keeps running without the tunnel",
+                        exe.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    fn spawn_playit_reader(
+        self: &Arc<Self>,
+        reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        from_stderr: bool,
+    ) {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = sup.log_tx.send(LogLine {
+                    from_stderr,
+                    text: format!("[playit] {line}"),
+                });
+            }
+        });
+    }
+
     fn spawn_telemetry(self: &Arc<Self>, pid: u32) {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
@@ -312,12 +386,24 @@ impl Supervisor {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
             let outcome = child.wait().await;
-            let mut inner = sup.inner.lock().await;
-            inner.stdin = None;
-            inner.pid = None;
-            inner.started_at = None;
-            inner.players.clear();
-            drop(inner);
+            let playit = {
+                let mut inner = sup.inner.lock().await;
+                inner.stdin = None;
+                inner.pid = None;
+                inner.started_at = None;
+                inner.players.clear();
+                inner.playit.take()
+            };
+            // The server is gone, so the tunnel must go with it — whether
+            // this was a clean stop, a restart, or a crash.
+            if let Some(mut playit) = playit {
+                let _ = playit.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(5), playit.wait()).await;
+                let _ = sup.log_tx.send(LogLine {
+                    from_stderr: false,
+                    text: "[playit] agent stopped".to_string(),
+                });
+            }
 
             let _ = sup.telemetry_tx.send(Telemetry::default());
             let _ = sup.marker_tx.send(false);
@@ -393,6 +479,53 @@ fn fmt_uptime(d: Duration) -> String {
     }
 }
 
+/// Windows: keep a console child from opening its own console window. The
+/// GUI is a windows-subsystem binary, so without this every `java` (and
+/// playit) child pops a floating terminal — and closing that window kills the
+/// process. Output still reaches us through the piped stdout/stderr.
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut Command) {}
+
+/// Windows `ERROR_LOCK_VIOLATION`: `fs2` surfaces lock contention as a raw
+/// OS error rather than `ErrorKind::WouldBlock`.
+const WINDOWS_LOCK_VIOLATION: i32 = 33;
+
+/// True when another process holds `<server_dir>/world/session.lock`.
+///
+/// The probe opens the file, tries an exclusive lock, and **drops the handle
+/// before returning** — well before `start()` spawns Java — so the probe can
+/// never be what locks the server out. A missing file (fresh world) or a file
+/// we cannot open means "free": a probe error must never block a start.
+fn world_lock_held(server_dir: &Path) -> bool {
+    let path = server_dir.join("world").join("session.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    else {
+        return false;
+    };
+    let held = match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {
+            let _ = fs2::FileExt::unlock(&file);
+            false
+        }
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::WouldBlock
+                || e.raw_os_error() == Some(WINDOWS_LOCK_VIOLATION)
+                || e.raw_os_error() == Some(11) // EAGAIN (Unix)
+        }
+    };
+    drop(file);
+    held
+}
+
 impl Supervisor {
     /// Spawn the server process and wire up streaming + telemetry.
     pub async fn start(self: Arc<Self>) -> Result<()> {
@@ -400,6 +533,14 @@ impl Supervisor {
             bail!("server is already running");
         }
         self.cfg.validate()?;
+        // Second layer (user safeguard): the world itself is locked while a
+        // server is up, even if that server is not ours (stale CLI instance,
+        // another supervisor). Probe and drop the handle before spawning.
+        if world_lock_held(&self.cfg.server_dir) {
+            bail!(
+                "world/session.lock is held by another process — is this server already running?"
+            );
+        }
 
         let mut cmd = Command::new(&self.cfg.java_bin);
         cmd.args(&self.cfg.java_args)
@@ -410,6 +551,7 @@ impl Supervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        hide_console_window(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -437,6 +579,9 @@ impl Supervisor {
             self.spawn_telemetry(pid);
         }
         self.spawn_reaper(child);
+        // Tunnel agent rides the server lifecycle: start it after Java, kill
+        // it in the reaper (so stop/restart/crash all clean it up).
+        self.spawn_playit().await;
 
         let name = &self.cfg.server_name;
         let jar = &self.cfg.jar_name;
@@ -765,6 +910,41 @@ mod tests {
         assert!(text.contains("State    : OFFLINE"), "got: {text}");
         assert!(text.contains("PID      : —"), "got: {text}");
         assert!(text.contains("Players  : 0 online"), "got: {text}");
+    }
+
+    // -- session.lock double-start guard (bounded batch) -------------------
+
+    #[test]
+    fn world_lock_probe_treats_a_missing_lock_file_as_free() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !world_lock_held(dir.path()),
+            "fresh world (no session.lock) must not block a start"
+        );
+    }
+
+    #[test]
+    fn world_lock_probe_detects_contention_and_releases_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("world")).unwrap();
+        let path = dir.path().join("world").join("session.lock");
+        std::fs::write(&path, b"\x00\x00\x00\x00").unwrap();
+
+        assert!(!world_lock_held(dir.path()), "an unlocked file is free");
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&holder).unwrap();
+        assert!(world_lock_held(dir.path()), "a held lock must be detected");
+
+        fs2::FileExt::unlock(&holder).unwrap();
+        assert!(
+            !world_lock_held(dir.path()),
+            "the probe must not keep holding the lock"
+        );
     }
 }
 

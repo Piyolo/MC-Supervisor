@@ -11,6 +11,10 @@ anyhow = "1"
 # enable glow as well and select eframe::Renderer::Glow in src/gui/mod.rs.
 eframe = { version = "0.38.0", features = ["glow"] }
 egui = "0.38.0"
+# Cross-platform advisory file locks: the Start guard probes
+# world/session.lock so a second Java instance can never attach to a live
+# world. Pure Rust (Win32 LockFileEx / Unix flock), no C toolchain.
+fs2 = "0.4"
 # default-features off + native-tls: reqwest's default TLS (rustls/aws-lc-rs)
 # compiles C code via cl.exe, which this machine's MSVC installs can't do
 # (partial VS 2026 install, no CRT headers). native-tls uses the Windows

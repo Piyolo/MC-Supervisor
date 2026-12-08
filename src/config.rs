@@ -74,6 +74,16 @@ pub struct Config {
     #[serde(default = "default_minecraft_version")]
     pub minecraft_version: String,
 
+    /// Optional tunnel agent (playit.gg or similar), started and stopped with
+    /// the server. Empty means "auto-detect the agent inside `server_dir`";
+    /// a relative path is resolved against `server_dir`.
+    #[serde(default)]
+    pub playit_command: String,
+
+    /// Extra arguments for the tunnel agent (empty = none).
+    #[serde(default)]
+    pub playit_args: Vec<String>,
+
     /// Directory the config file was loaded from; used to resolve relative paths.
     #[serde(skip)]
     pub config_dir: PathBuf,
@@ -173,8 +183,32 @@ impl Config {
             drain_timeout_secs: default_drain_timeout(),
             paper_project: default_paper_project(),
             minecraft_version: default_minecraft_version(),
+            playit_command: String::new(),
+            playit_args: Vec::new(),
             config_dir,
         }
+    }
+
+    /// Resolve the tunnel agent binary, or `None` when the feature is off.
+    ///
+    /// An explicit `playit_command` wins; a relative path is resolved against
+    /// `server_dir` (that is where the agent usually lives). When it is empty
+    /// we auto-detect the conventional binary name inside `server_dir`, so a
+    /// server folder that already ships `playit.exe` works with no config at
+    /// all.
+    pub fn resolved_playit_command(&self) -> Option<PathBuf> {
+        let explicit = self.playit_command.trim();
+        if !explicit.is_empty() {
+            let p = PathBuf::from(explicit);
+            return Some(if p.is_absolute() {
+                p
+            } else {
+                self.server_dir.join(p)
+            });
+        }
+        let name = if cfg!(windows) { "playit.exe" } else { "playit" };
+        let candidate = self.server_dir.join(name);
+        candidate.is_file().then_some(candidate)
     }
 
     /// Overlay the remembered GUI choices onto this config. Touches ONLY
@@ -445,5 +479,50 @@ mod tests {
     fn config_search_returns_none_when_nothing_exists() {
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(find_config_in(Some(empty.path()), Some(empty.path())), None);
+    }
+
+    // -- playit agent resolution (bounded batch) ---------------------------
+
+    #[test]
+    fn playit_auto_detects_the_agent_inside_the_server_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::with_defaults(dir.path().to_path_buf(), "server.jar".into());
+        assert_eq!(cfg.playit_command, "", "default = auto-detect");
+        assert!(cfg.playit_args.is_empty());
+        assert_eq!(cfg.resolved_playit_command(), None, "nothing to detect yet");
+
+        let name = if cfg!(windows) { "playit.exe" } else { "playit" };
+        std::fs::write(dir.path().join(name), "").unwrap();
+        assert_eq!(cfg.resolved_playit_command(), Some(dir.path().join(name)));
+    }
+
+    #[test]
+    fn playit_explicit_command_wins_and_relative_paths_resolve_against_server_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_defaults(dir.path().to_path_buf(), "server.jar".into());
+
+        cfg.playit_command = "bin/playit".to_string();
+        assert_eq!(
+            cfg.resolved_playit_command(),
+            Some(dir.path().join("bin/playit")),
+            "relative → server_dir"
+        );
+
+        let elsewhere = dir.path().join("tools").join("playit-elsewhere.exe");
+        cfg.playit_command = elsewhere.to_string_lossy().into_owned();
+        assert_eq!(cfg.resolved_playit_command(), Some(elsewhere));
+    }
+
+    #[test]
+    fn playit_keys_parse_from_toml() {
+        let text = r#"
+            server_dir = "C:/servers/test"
+            jar_name = "server.jar"
+            playit_command = "C:/tools/playit.exe"
+            playit_args = ["--secret", "x"]
+        "#;
+        let cfg = Config::parse_toml(text, std::path::Path::new("C:/cfg")).unwrap();
+        assert_eq!(cfg.playit_command, "C:/tools/playit.exe");
+        assert_eq!(cfg.playit_args, vec!["--secret".to_string(), "x".to_string()]);
     }
 }
