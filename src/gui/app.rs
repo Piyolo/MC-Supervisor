@@ -1,6 +1,7 @@
 //! Application shell: screen routing, worker message polling, and the alert
 //! line. The onboarding wizard lives in [`super::onboarding`]; the dashboard
-//! is a placeholder here until the dashboard task fills it in.
+//! (status strip, controls, console, command box, close dialog) lives in
+//! [`super::dashboard`] and is routed through [`App::ui_dashboard`].
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{load_settings, save_settings, settings_path, AppSettings, Config};
 use crate::validation::Report;
 
+use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState};
 use super::onboarding::{self, Action, Onboarding};
-use super::worker::{self, EngineCmd, WorkerHandles, WorkerMsg};
+use super::worker::{self, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
 
 /// Which screen the shell is drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,12 @@ pub struct App {
     pub handles: WorkerHandles,
     pub alert: Option<String>,
     pub onboarding: Onboarding,
+    /// Dashboard screen state (console, history, input, confirm dialog…).
+    dashboard: DashboardState,
+    /// Last `WorkerMsg::Info`, rendered as the dashboard's status line.
+    last_info: Option<String>,
+    /// Close-while-running dialog state machine (ruling 8).
+    close_flow: CloseFlow,
     /// True while the settings-driven startup validation is in flight.
     awaiting_startup_validation: bool,
     /// Kept so Continue can respawn the worker against the new config.
@@ -49,6 +57,9 @@ impl App {
             handles,
             alert: None,
             onboarding: Onboarding::default(),
+            dashboard: DashboardState::default(),
+            last_info: None,
+            close_flow: CloseFlow::default(),
             awaiting_startup_validation: false,
             ctx,
         };
@@ -82,8 +93,18 @@ impl App {
         while let Ok(msg) = self.handles.msgs.try_recv() {
             match msg {
                 WorkerMsg::Validation(report) => self.on_validation(report),
-                // Consumed by the dashboard (later task); no alert content.
-                WorkerMsg::Lists { .. } | WorkerMsg::Info(_) => {}
+                WorkerMsg::Lists {
+                    whitelist_on,
+                    whitelist,
+                    banned,
+                } => {
+                    // Consumed by Task 9's rail; stored as it arrives.
+                    self.dashboard.lists.on = whitelist_on;
+                    self.dashboard.lists.whitelist = whitelist;
+                    self.dashboard.lists.banned = banned;
+                }
+                // Transient status line under the control bar (ruling 6).
+                WorkerMsg::Info(msg) => self.last_info = Some(msg),
                 WorkerMsg::Error(err) => self.alert = Some(err),
             }
         }
@@ -176,23 +197,98 @@ impl App {
             }
         }
     }
-}
 
-/// Placeholder dashboard — the status strip, controls, and console arrive
-/// with the dashboard task, the players rail with the one after. No logic.
-fn dashboard_stub(ui: &mut egui::Ui) {
-    ui.heading("Dashboard");
-    ui.label(egui::RichText::new("The dashboard arrives in the next task.").weak());
+    /// Ruling 9: back to the wizard with the current folder prefilled and
+    /// the report/pick state reset. The worker is **not** respawned here —
+    /// no config changed; Continue does the respawn.
+    fn change_server(&mut self) {
+        let path = self.cfg.server_dir.to_string_lossy().into_owned();
+        self.onboarding.path = path;
+        self.onboarding.report = None;
+        self.onboarding.picked_jar = None;
+        self.onboarding.busy = false;
+        self.screen = Screen::Onboarding;
+    }
+
+    /// Draw the dashboard and apply the action it asks for.
+    fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
+        let action = dashboard::show(
+            ui,
+            &mut self.dashboard,
+            self.last_info.as_deref(),
+            &mut self.handles,
+        );
+        match action {
+            None => {}
+            Some(dashboard::Action::Send(cmd)) => {
+                if self.handles.cmds.send(cmd).is_err() {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+            }
+            Some(dashboard::Action::ChangeServer) => self.change_server(),
+        }
+    }
+
+    /// Ruling 8: veto a close while the engine isn't OFFLINE and offer the
+    /// three-way dialog; the single-close guard lives in [`CloseFlow`].
+    /// Runs every frame on both screens — the server can be running while
+    /// the wizard is open (Change server doesn't stop it).
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let engine_state = *self.handles.state.borrow_and_update();
+        match self.close_flow.on_frame(close_requested, engine_state) {
+            CloseTick::Nothing => {}
+            CloseTick::Veto => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+            CloseTick::CloseNow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+
+        if self.close_flow.show_dialog() {
+            if let Some(choice) = dashboard::close_dialog(ctx) {
+                match self.close_flow.choose(choice) {
+                    Some(CloseCommand::SendStop) => {
+                        let cmd = EngineCmd::Lifecycle(Lifecycle::Stop);
+                        if self.handles.cmds.send(cmd).is_err() {
+                            // Worker gone: no stop will ever complete —
+                            // surface it and close rather than hang forever.
+                            self.alert = Some("Engine worker is not running".to_string());
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    Some(CloseCommand::SendClose) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // Feedback while Stop-and-exit waits for OFFLINE (up to the
+        // engine's 45 s graceful-stop timeout).
+        if self.close_flow.stopping() {
+            egui::Area::new(egui::Id::unique("close-stopping-note"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label("Stopping server before exit…");
+                    });
+                });
+        }
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_messages();
+        let ctx = ui.ctx().clone();
+        // Ruling 7: keep a rolling 500 ms repaint so uptime/telemetry
+        // advance even when nothing else is happening.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        self.handle_close_request(&ctx);
         egui::CentralPanel::default().show(ui, |ui| {
             self.alert_banner(ui);
             match self.screen {
                 Screen::Onboarding => self.ui_onboarding(ui),
-                Screen::Dashboard => dashboard_stub(ui),
+                Screen::Dashboard => self.ui_dashboard(ui),
             }
         });
     }
@@ -466,5 +562,107 @@ mod tests {
             stamp.chars().all(|c| c.is_ascii_digit() || "TZ-:".contains(c)),
             "shape: {stamp}"
         );
+    }
+
+    // -- Change server (ruling 9) ------------------------------------------
+
+    /// A report with nothing in it — enough to prove it gets reset.
+    fn empty_report(dir: &std::path::Path) -> Report {
+        Report {
+            server_dir: dir.to_path_buf(),
+            checks: Vec::new(),
+            jar: None,
+            jar_candidates: Vec::new(),
+            java_version: None,
+            port: 25565,
+            xmx_mb: None,
+        }
+    }
+
+    #[test]
+    fn change_server_prefills_the_wizard_and_does_not_respawn_the_worker() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.screen = Screen::Dashboard;
+        app.onboarding.path = "stale/path".to_string();
+        app.onboarding.busy = true;
+        app.onboarding.report = Some(empty_report(cfg_dir.path()));
+        app.onboarding.picked_jar = Some("stale.jar".to_string());
+
+        // A message in flight on the CURRENT worker: if change_server
+        // respawned (it must not), the reply would land on the dropped old
+        // receiver and this recv would time out.
+        app.handles
+            .cmds
+            .send(EngineCmd::RefreshState)
+            .expect("worker alive");
+
+        app.change_server();
+
+        assert_eq!(app.screen, Screen::Onboarding);
+        assert_eq!(
+            app.onboarding.path,
+            app.cfg.server_dir.to_string_lossy().into_owned(),
+            "path prefilled from cfg.server_dir"
+        );
+        assert!(app.onboarding.report.is_none(), "report reset");
+        assert!(app.onboarding.picked_jar.is_none(), "jar pick reset");
+        assert!(!app.onboarding.busy, "nothing validating");
+
+        let msg = app
+            .handles
+            .msgs
+            .recv_timeout(WAIT)
+            .expect("the original worker still answers → no respawn");
+        match msg {
+            WorkerMsg::Info(s) => assert_eq!(s, "OFFLINE"),
+            other => panic!("expected Info from the original worker, got {other:?}"),
+        }
+    }
+
+    // -- Info → status line (ruling 6) -------------------------------------
+
+    #[test]
+    fn info_messages_surface_in_the_dashboard_status_line() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+
+        app.handles
+            .cmds
+            .send(EngineCmd::RefreshState)
+            .expect("worker alive");
+
+        pump(&mut app, |a| a.last_info.is_some());
+        assert_eq!(app.last_info.as_deref(), Some("OFFLINE"));
+    }
+
+    // -- Headless dashboard render (no window, no live server) -------------
+
+    #[test]
+    fn dashboard_renders_through_the_app_headless() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.screen = Screen::Dashboard;
+        app.dashboard.pending_confirm = Some(dashboard::ConfirmKind::Stop);
+        app.last_info = Some("state refreshed".to_string());
+
+        let ctx = app.ctx.clone();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.poll_messages();
+            app.handle_close_request(ui.ctx());
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.alert_banner(ui);
+                app.ui_dashboard(ui);
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        // Rendering alone never dispatches or dismisses anything.
+        assert_eq!(
+            app.dashboard.pending_confirm,
+            Some(dashboard::ConfirmKind::Stop)
+        );
+        assert!(app.alert.is_none());
+        assert_eq!(app.screen, Screen::Dashboard);
     }
 }

@@ -64,11 +64,21 @@ pub struct LogLine {
 }
 
 /// Latest sampled resource usage of the server process.
+///
+/// The dashboard's status strip reads every field from this one watch
+/// value, so the sampler fills `pid`/`uptime_secs`/`players` alongside the
+/// CPU/memory sample (same `inner` lock — no extra channels).
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
     pub cpu_percent: f32,
     pub mem_bytes: u64,
     pub total_mem_bytes: u64,
+    /// OS pid of the server process; `None` while offline.
+    pub pid: Option<u32>,
+    /// Seconds since the process started; `None` while offline.
+    pub uptime_secs: Option<u64>,
+    /// Online player names, sorted (empty while offline).
+    pub players: Vec<String>,
 }
 
 struct Inner {
@@ -85,6 +95,26 @@ impl Inner {
             pid: None,
             started_at: None,
             players: BTreeSet::new(),
+        }
+    }
+
+    /// Snapshot the process bookkeeping into a [`Telemetry`]. Callers hold
+    /// the `inner` lock; an offline `Inner` (no pid/started_at/players)
+    /// yields `None`/empty fields, and the `BTreeSet` iteration order keeps
+    /// the player list sorted.
+    fn snapshot_telemetry(
+        &self,
+        cpu_percent: f32,
+        mem_bytes: u64,
+        total_mem_bytes: u64,
+    ) -> Telemetry {
+        Telemetry {
+            cpu_percent,
+            mem_bytes,
+            total_mem_bytes,
+            pid: self.pid,
+            uptime_secs: self.started_at.map(|t| t.elapsed().as_secs()),
+            players: self.players.iter().cloned().collect(),
         }
     }
 }
@@ -261,13 +291,17 @@ impl Supervisor {
                     Some(p) => (p.cpu_usage(), p.memory()),
                     None => break, // process vanished
                 };
-                let _ = sup.telemetry_tx.send(Telemetry {
-                    cpu_percent: cpu,
-                    mem_bytes: mem,
-                    total_mem_bytes: sys.total_memory(),
-                });
-                if sup.inner.lock().await.pid != Some(pid) {
-                    break; // supervisor stopped tracking this process
+                let total = sys.total_memory();
+                {
+                    // Same `inner` lock as the rest of the process
+                    // bookkeeping: pid, uptime and the sorted player list
+                    // ride along with the CPU/memory sample (ruling: extend
+                    // Telemetry in place — no new channels).
+                    let inner = sup.inner.lock().await;
+                    if inner.pid != Some(pid) {
+                        break; // supervisor stopped tracking this process
+                    }
+                    let _ = sup.telemetry_tx.send(inner.snapshot_telemetry(cpu, mem, total));
                 }
             }
         });
@@ -652,6 +686,85 @@ impl Supervisor {
             ));
         }
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- Telemetry extension (Task 8 ruling 1) -----------------------------
+
+    #[test]
+    fn default_telemetry_is_offline_shaped() {
+        // The reaper resets to `Telemetry::default()` on exit, so Default
+        // must read as "no process": the dashboard's status strip keys off
+        // `pid == None` to show the offline placeholders.
+        let t = Telemetry::default();
+        assert_eq!(t.pid, None);
+        assert_eq!(t.uptime_secs, None);
+        assert!(t.players.is_empty());
+        assert_eq!(t.cpu_percent, 0.0);
+        assert_eq!(t.mem_bytes, 0);
+        assert_eq!(t.total_mem_bytes, 0);
+    }
+
+    #[test]
+    fn inner_snapshot_fills_pid_uptime_and_sorted_players() {
+        let mut inner = Inner::new();
+        inner.pid = Some(4242);
+        // `checked_sub` fails only on a machine up for under an hour —
+        // handle both so the test never flakes on uptime.
+        inner.started_at = Instant::now().checked_sub(Duration::from_secs(3661));
+        inner.players.insert("Steve".to_string());
+        inner.players.insert("Alex".to_string());
+
+        let t = inner.snapshot_telemetry(12.5, 100, 4096);
+
+        assert_eq!(t.pid, Some(4242));
+        assert_eq!(t.cpu_percent, 12.5);
+        assert_eq!(t.mem_bytes, 100);
+        assert_eq!(t.total_mem_bytes, 4096);
+        // BTreeSet iteration → sorted names.
+        assert_eq!(t.players, vec!["Alex".to_string(), "Steve".to_string()]);
+        match inner.started_at {
+            Some(_) => assert!(
+                (3661..3666).contains(&t.uptime_secs.expect("uptime filled")),
+                "uptime should be ≈3661s, got {:?}",
+                t.uptime_secs
+            ),
+            None => assert_eq!(t.uptime_secs, None, "no start time → no uptime"),
+        }
+    }
+
+    #[test]
+    fn inner_snapshot_of_an_offline_inner_stays_none_and_empty() {
+        let inner = Inner::new();
+        let t = inner.snapshot_telemetry(0.0, 0, 0);
+        assert_eq!(t.pid, None);
+        assert_eq!(t.uptime_secs, None);
+        assert!(t.players.is_empty());
+    }
+
+    // -- status_text is untouched (ruling: do not change its behavior) -----
+
+    #[test]
+    fn status_text_still_reads_the_old_telemetry_fields() {
+        // Regression guard: `status_text` consumes `mem_bytes`/`cpu_percent`
+        // through `self.telemetry()`; the extension must not break it.
+        let sup = Supervisor::new(Config::with_defaults(
+            std::env::temp_dir().join("mc-supervisor-status-text-test"),
+            "server.jar".to_string(),
+        ));
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let text = rt.block_on(sup.status_text());
+        assert!(text.contains("State    : OFFLINE"), "got: {text}");
+        assert!(text.contains("PID      : —"), "got: {text}");
+        assert!(text.contains("Players  : 0 online"), "got: {text}");
     }
 }
 

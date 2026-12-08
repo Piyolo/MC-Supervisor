@@ -2,9 +2,12 @@
 //!
 //! [`app::App`] owns routing (onboarding ↔ dashboard), worker message
 //! polling, and the alert line. The onboarding wizard ships in
-//! [`onboarding`]; the dashboard and players screens arrive in later tasks.
+//! [`onboarding`], the dashboard (status strip, controls, console, command
+//! box, close dialog) in [`dashboard`]; the players rail arrives in a later
+//! task.
 
 pub mod app;
+pub mod dashboard;
 pub mod onboarding;
 pub mod ui_state;
 pub mod worker;

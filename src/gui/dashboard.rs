@@ -1,0 +1,978 @@
+//! Dashboard screen: status strip, control bar with confirm dialogs, live
+//! console, command box, and the close-while-running flow.
+//!
+//! Like the onboarding wizard, [`show`] is a pure function of
+//! [`DashboardState`] plus the worker handles: it renders, returns the
+//! occasional [`Action`], and lets [`super::app`] own every side effect
+//! (dispatching engine commands, routing screens). Everything that doesn't
+//! need a window — the confirm-kind mapping, the command-box key logic, the
+//! close-flow state machine, uptime formatting, log draining — lives here as
+//! plain functions so it is unit-testable headlessly.
+//!
+//! The layout stays honest for Task 9: content is drawn inside the central
+//! panel only, so a `SidePanel::right` can be reserved later without
+//! fighting this column for width.
+
+use crate::process::{LogLine, ServerState, Telemetry};
+use super::ui_state::{controls_for, CommandHistory, LogBuffer};
+use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
+
+use egui::{Color32, RichText};
+use tokio::sync::broadcast;
+
+/// Console capacity: the newest 2000 lines survive, the oldest drop first
+/// (ruling: `LogBuffer` handles the cap, this is just the number).
+pub const CONSOLE_CAP: usize = 2000;
+
+/// Bytes per GiB (RAM is shown in GiB, like the CLI's `status`).
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+// State-light palette (ruling 10): grey = inactive (not an error), amber =
+// transitioning, green = healthy, orange = maintenance hold, purple = drain.
+const OFFLINE: Color32 = Color32::from_gray(128);
+const STARTING: Color32 = Color32::from_rgb(232, 178, 60);
+const ONLINE: Color32 = Color32::from_rgb(96, 187, 96);
+const PAUSED: Color32 = Color32::from_rgb(235, 130, 60);
+const DRAINING: Color32 = Color32::from_rgb(160, 110, 220);
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// The three lifecycle actions that ask for confirmation first (ruling 2).
+/// Pause/Resume/Start are instant; only these open the modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmKind {
+    Stop,
+    Restart,
+    DrainRestart,
+}
+
+impl ConfirmKind {
+    /// The question the confirm modal asks.
+    fn question(self) -> &'static str {
+        match self {
+            ConfirmKind::Stop => {
+                "Stop the server now? The world is saved first; players will be disconnected."
+            }
+            ConfirmKind::Restart => {
+                "Restart the server? It stops, applies staged updates, then boots again."
+            }
+            ConfirmKind::DrainRestart => {
+                "Drain and restart? Players are warned, the world saves, updates are applied, and the server reboots."
+            }
+        }
+    }
+
+    /// The lifecycle command dispatched once the user confirms.
+    fn lifecycle(self) -> Lifecycle {
+        match self {
+            ConfirmKind::Stop => Lifecycle::Stop,
+            ConfirmKind::Restart => Lifecycle::Restart,
+            ConfirmKind::DrainRestart => Lifecycle::DrainRestart,
+        }
+    }
+}
+
+/// Whitelist / bans / online-player data for Task 9's right-hand rail.
+/// The shell fills it when `WorkerMsg::Lists` arrives; the rail reads it.
+#[derive(Debug, Default)]
+#[allow(dead_code)] // written now, rendered by Task 9's rail
+pub struct ListsState {
+    pub on: Option<bool>,
+    pub whitelist: Vec<String>,
+    pub banned: Vec<String>,
+    pub players: Vec<String>,
+}
+
+/// Mutable state of the dashboard screen (brief's `DashboardState`).
+pub struct DashboardState {
+    pub console: LogBuffer,
+    pub history: CommandHistory,
+    pub input: String,
+    pub auto_scroll: bool,
+    /// Selected player row — Task 9's rail highlights it.
+    #[allow(dead_code)] // read by Task 9's rail
+    pub selected_player: Option<String>,
+    /// Player lists for Task 9's rail.
+    #[allow(dead_code)] // read by Task 9's rail
+    pub lists: ListsState,
+    pub pending_confirm: Option<ConfirmKind>,
+}
+
+impl Default for DashboardState {
+    fn default() -> Self {
+        DashboardState {
+            console: LogBuffer::new(CONSOLE_CAP),
+            history: CommandHistory::new(),
+            input: String::new(),
+            auto_scroll: true,
+            selected_player: None,
+            lists: ListsState::default(),
+            pending_confirm: None,
+        }
+    }
+}
+
+/// Side effects the shell performs when the dashboard asks for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Dispatch an engine command (lifecycle or raw console line).
+    Send(EngineCmd),
+    /// Back to the onboarding wizard (the shell prefills the path).
+    ChangeServer,
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+/// Draw the dashboard; returns the action the shell must perform, if any.
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut DashboardState,
+    last_info: Option<&str>,
+    handles: &mut WorkerHandles,
+) -> Option<Action> {
+    let mut action = None;
+
+    // Non-blocking watch reads: `borrow_and_update` marks the value seen,
+    // draining whatever changed this frame — no channel, no poll command.
+    let engine_state = *handles.state.borrow_and_update();
+    let telemetry = handles.telemetry.borrow_and_update().clone();
+
+    header(ui, &mut action);
+    status_strip(ui, engine_state, &telemetry);
+
+    control_bar(ui, state, engine_state, &mut action);
+
+    // Last `WorkerMsg::Info`, kept until replaced (ruling 6 — no timer),
+    // rendered as a small status line under the control bar.
+    if let Some(info) = last_info {
+        ui.label(RichText::new(info).small().weak());
+    }
+
+    confirm_modal(ui, state, &mut action);
+
+    // Console: drain this frame's log lines first so new output shows now.
+    drain_logs(&mut state.console, &mut handles.logs);
+    console_panel(ui, state);
+    command_box(ui, state, &mut action);
+
+    action
+}
+
+/// Title row with the **Change server** button pinned top-right (ruling 9).
+fn header(ui: &mut egui::Ui, action: &mut Option<Action>) {
+    ui.horizontal(|ui| {
+        ui.heading("Dashboard");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Change server…").clicked() {
+                *action = Some(Action::ChangeServer);
+            }
+        });
+    });
+}
+
+/// State light + `PID · uptime · CPU · RAM · players`, driven purely by the
+/// state/telemetry watch values (ruling 10).
+fn status_strip(ui: &mut egui::Ui, state: ServerState, tel: &Telemetry) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("●").color(state_light(state)).strong());
+        ui.label(RichText::new(state.as_str()).strong());
+
+        let mut parts: Vec<String> = Vec::new();
+        match tel.pid {
+            Some(pid) => {
+                parts.push(format!("PID {pid}"));
+                parts.push(format!(
+                    "up {}",
+                    tel.uptime_secs
+                        .map(fmt_uptime)
+                        .unwrap_or_else(|| "—".to_string())
+                ));
+                parts.push(format!("CPU {:.1}%", tel.cpu_percent));
+                parts.push(format!(
+                    "RAM {:.2}/{:.2} GiB",
+                    tel.mem_bytes as f64 / GIB,
+                    tel.total_mem_bytes as f64 / GIB
+                ));
+            }
+            None => {
+                parts.push("PID —".to_string());
+                parts.push("up —".to_string());
+            }
+        }
+        ui.label(format!(" · {}", parts.join(" · ")));
+        ui.label(format!(" · {}", players_text(&tel.players)));
+    });
+}
+
+/// Six buttons. Enable flags come **only** from [`controls_for`] (ruling 3),
+/// via [`controls_table`] — there is no hand-rolled per-button condition.
+fn control_bar(
+    ui: &mut egui::Ui,
+    state: &mut DashboardState,
+    engine_state: ServerState,
+    action: &mut Option<Action>,
+) {
+    ui.horizontal(|ui| {
+        for (label, enabled, click) in controls_table(engine_state) {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                match click {
+                    ControlClick::Lifecycle(l) => {
+                        *action = Some(Action::Send(EngineCmd::Lifecycle(l)));
+                    }
+                    ControlClick::Confirm(kind) => state.pending_confirm = Some(kind),
+                }
+            }
+        }
+    });
+}
+
+/// What a control-bar click does: dispatch immediately, or ask first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlClick {
+    Lifecycle(Lifecycle),
+    Confirm(ConfirmKind),
+}
+
+/// The control bar's six buttons for `state`: `(label, enabled, click)`.
+/// Built exclusively from [`controls_for`]'s matrix — the single source of
+/// truth for what is clickable (ruling 3).
+fn controls_table(state: ServerState) -> [(&'static str, bool, ControlClick); 6] {
+    let c = controls_for(state);
+    [
+        ("Start", c.start, ControlClick::Lifecycle(Lifecycle::Start)),
+        ("Stop", c.stop, ControlClick::Confirm(ConfirmKind::Stop)),
+        (
+            "Restart",
+            c.restart,
+            ControlClick::Confirm(ConfirmKind::Restart),
+        ),
+        ("Pause", c.pause, ControlClick::Lifecycle(Lifecycle::Pause)),
+        ("Resume", c.resume, ControlClick::Lifecycle(Lifecycle::Resume)),
+        (
+            "Drain-restart",
+            c.drain,
+            ControlClick::Confirm(ConfirmKind::DrainRestart),
+        ),
+    ]
+}
+
+/// The confirm modal for Stop / Restart / Drain-restart (ruling 2): a small
+/// centered [`egui::Modal`] with Confirm/Cancel; backdrop click or Esc
+/// cancels. Pause/Resume/Start never reach here.
+fn confirm_modal(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
+    let Some(kind) = state.pending_confirm else {
+        return;
+    };
+    let mut confirmed = false;
+    let mut dismissed = false;
+    let response = egui::Modal::new(egui::Id::unique("dashboard-confirm")).show(ui.ctx(), |ui| {
+        ui.set_min_width(340.0);
+        ui.heading("Confirm");
+        ui.label(kind.question());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Confirm").clicked() {
+                confirmed = true;
+            }
+            if ui.button("Cancel").clicked() {
+                dismissed = true;
+            }
+        });
+    });
+    if confirmed || dismissed || response.should_close() {
+        state.pending_confirm = None;
+        if confirmed {
+            *action = Some(Action::Send(EngineCmd::Lifecycle(kind.lifecycle())));
+        }
+    }
+}
+
+/// Drain the log broadcast into the console buffer: skip `Lagged` (dropped
+/// lines) and keep draining until empty/closed — non-blocking, once per frame.
+fn drain_logs(console: &mut LogBuffer, logs: &mut broadcast::Receiver<LogLine>) {
+    loop {
+        match logs.try_recv() {
+            Ok(line) => console.push(line),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Closed) => break,
+        }
+    }
+}
+
+/// Console toolbar (auto-scroll toggle, default on + Clear) and the scrolling
+/// log itself, monospace, with CLI-style stream prefixes.
+fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
+        if ui.button("Clear").clicked() {
+            state.console.clear();
+        }
+        ui.label(
+            RichText::new(format!("{} lines", state.console.len()))
+                .small()
+                .weak(),
+        );
+    });
+
+    // Reserve the command row below, then let the console eat the rest.
+    let command_row = ui.spacing().interact_size.y + 14.0; // TextEdit frame
+    let console_height =
+        (ui.available_height() - command_row - ui.spacing().item_spacing.y).max(120.0);
+    let auto_scroll = state.auto_scroll;
+    egui::ScrollArea::vertical()
+        .stick_to_bottom(auto_scroll)
+        .auto_shrink([false, false])
+        .max_height(console_height)
+        .show(ui, |ui| {
+            for line in state.console.iter() {
+                // The engine never prefixes `LogLine::text` (verified in
+                // process.rs: `handle_line` forwards raw lines), so the
+                // dashboard adds the CLI marker once, by source stream:
+                // `|` stdout, `!` stderr. No supervisor-tagged lines exist
+                // in the stream, so no `>` double-prefix either.
+                let prefix = if line.from_stderr { "! " } else { "| " };
+                let base = RichText::new(format!("{prefix}{}", line.text)).monospace();
+                let text = if line.from_stderr {
+                    base.color(ui.visuals().error_fg_color)
+                } else {
+                    base
+                };
+                ui.label(text);
+            }
+        });
+}
+
+/// Single-line command box: Enter sends, Up/Down recall history while
+/// focused. Engine errors surface through the shell's alert banner.
+fn command_box(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut state.input)
+            .hint_text("Type a command, press Enter to send…")
+            .desired_width(f32::INFINITY),
+    );
+
+    // Focus flags must be read BEFORE `ui.input(...)`: both call back into
+    // the context, and `Context::input` takes a write lock — nesting one
+    // inside the other's closure self-deadlocks.
+    let has_focus = response.has_focus();
+    let lost_focus = response.lost_focus();
+
+    // `TextEdit::singleline` documents that Enter makes it lose focus, so
+    // the Enter frame is detected through `lost_focus()` + the raw key
+    // event (`key_pressed` sees events regardless of widget consumption).
+    let key = ui.input(|i| {
+        if i.key_pressed(egui::Key::Enter) && (has_focus || lost_focus) {
+            CmdKey::Enter
+        } else if has_focus && i.key_pressed(egui::Key::ArrowUp) {
+            CmdKey::Up
+        } else if has_focus && i.key_pressed(egui::Key::ArrowDown) {
+            CmdKey::Down
+        } else {
+            CmdKey::None
+        }
+    });
+
+    if let Some(cmd) = apply_command_key(state, key) {
+        *action = Some(Action::Send(EngineCmd::Raw(cmd)));
+    }
+    if key == CmdKey::Enter {
+        // Keep focus after Enter so consecutive commands type straight in.
+        response.request_focus();
+    }
+}
+
+/// What the command box does with this frame's key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdKey {
+    None,
+    Enter,
+    Up,
+    Down,
+}
+
+/// Apply a command-box key to the state. Returns the command to dispatch:
+/// Enter with non-empty input pushes onto [`CommandHistory`], clears the
+/// field, and hands the trimmed command back (blanks are never sent).
+/// Up/Down rewrite the field from history; Down past the newest clears it
+/// (back at the prompt).
+fn apply_command_key(state: &mut DashboardState, key: CmdKey) -> Option<String> {
+    match key {
+        CmdKey::None => None,
+        CmdKey::Enter => {
+            let cmd = state.input.trim().to_string();
+            if cmd.is_empty() {
+                return None;
+            }
+            state.history.push(cmd.clone());
+            state.input.clear();
+            Some(cmd)
+        }
+        CmdKey::Up => {
+            if let Some(prev) = state.history.prev() {
+                state.input = prev.to_string();
+            }
+            None
+        }
+        CmdKey::Down => {
+            state.input = state.history.next().map(str::to_string).unwrap_or_default();
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+/// Status-light colour for a state (ruling 10's palette).
+fn state_light(state: ServerState) -> Color32 {
+    match state {
+        ServerState::Offline => OFFLINE,
+        ServerState::Starting => STARTING,
+        ServerState::Online => ONLINE,
+        ServerState::Paused => PAUSED,
+        ServerState::Draining => DRAINING,
+    }
+}
+
+/// Dashboard uptime format: `1h 04m` / `23m` / `45s`.
+///
+/// `process.rs` has a private `fmt_uptime` with seconds granularity (its
+/// `status_text` is out of scope for edits), so the dashboard keeps its own
+/// minutes-granularity copy in the same style.
+fn fmt_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// `Players: 0` or `Players: 2 → Alice, Bob` (names already sorted by the
+/// engine's `BTreeSet`).
+fn players_text(players: &[String]) -> String {
+    if players.is_empty() {
+        "Players: 0".to_string()
+    } else {
+        format!("Players: {} → {}", players.len(), players.join(", "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Close-while-running flow (ruling 8)
+// ---------------------------------------------------------------------------
+
+/// The three-way dialog's choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseChoice {
+    StopAndExit,
+    LeaveRunning,
+    Cancel,
+}
+
+/// Side effects the shell must apply for the close flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseCommand {
+    /// Dispatch `Lifecycle(Stop)`, then wait for OFFLINE before closing.
+    SendStop,
+    /// Close the viewport right now.
+    SendClose,
+}
+
+/// What the shell should do about the viewport close request this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTick {
+    /// Nothing to do (no request, already closing, or offline+allowed).
+    Nothing,
+    /// Veto the close: send `ViewportCommand::CancelClose`.
+    Veto,
+    /// The awaited stop finished (OFFLINE): close the viewport now.
+    CloseNow,
+}
+
+/// State machine behind the close-while-running dialog.
+///
+/// `close_sent` is the single-close guard: once `Close` has been sent (or
+/// the offline path let eframe close by itself), no later frame can send a
+/// second one. Pure logic — fully unit-tested without a window.
+#[derive(Debug, Default)]
+pub struct CloseFlow {
+    /// The 3-way dialog is open.
+    pending: bool,
+    /// Stop-and-exit in flight: waiting for OFFLINE.
+    stopping: bool,
+    /// `ViewportCommand::Close` was sent — never send it again.
+    close_sent: bool,
+}
+
+impl CloseFlow {
+    /// Decide what to do about the viewport close request. Called once per
+    /// frame with the raw `close_requested()` flag and the engine state.
+    pub fn on_frame(&mut self, close_requested: bool, state: ServerState) -> CloseTick {
+        if self.close_sent {
+            return CloseTick::Nothing; // closing already — single-close guard
+        }
+        if self.stopping {
+            if state == ServerState::Offline {
+                self.close_sent = true;
+                return CloseTick::CloseNow;
+            }
+            // Keep vetoing any further close requests while the stop runs;
+            // the dialog stays hidden (the stop *is* the chosen action).
+            return if close_requested {
+                CloseTick::Veto
+            } else {
+                CloseTick::Nothing
+            };
+        }
+        if close_requested && state != ServerState::Offline {
+            self.pending = true;
+            return CloseTick::Veto;
+        }
+        // Offline (or no request): let eframe close normally.
+        CloseTick::Nothing
+    }
+
+    /// Is the 3-way dialog due for rendering this frame?
+    pub fn show_dialog(&self) -> bool {
+        self.pending && !self.stopping
+    }
+
+    /// True while waiting for the engine to reach OFFLINE after
+    /// Stop-and-exit (the shell shows a "stopping…" note).
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// Apply the user's dialog choice; returns the command to dispatch.
+    pub fn choose(&mut self, choice: CloseChoice) -> Option<CloseCommand> {
+        match choice {
+            CloseChoice::StopAndExit => {
+                self.pending = false;
+                self.stopping = true;
+                Some(CloseCommand::SendStop)
+            }
+            CloseChoice::LeaveRunning => {
+                self.pending = false;
+                self.close_sent = true;
+                Some(CloseCommand::SendClose)
+            }
+            CloseChoice::Cancel => {
+                self.pending = false;
+                None
+            }
+        }
+    }
+}
+
+/// Render the three-way close-while-running dialog; returns the choice the
+/// user made (backdrop click / Esc count as [`CloseChoice::Cancel`]).
+pub fn close_dialog(ctx: &egui::Context) -> Option<CloseChoice> {
+    let mut choice = None;
+    let response = egui::Modal::new(egui::Id::unique("close-while-running")).show(ctx, |ui| {
+        ui.set_min_width(340.0);
+        ui.heading("Server is still running");
+        ui.label("The supervised server hasn't stopped yet. What should happen?");
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            if ui.button("Stop server and exit").clicked() {
+                choice = Some(CloseChoice::StopAndExit);
+            }
+            if ui.button("Leave running").clicked() {
+                choice = Some(CloseChoice::LeaveRunning);
+            }
+            if ui.button("Cancel").clicked() {
+                choice = Some(CloseChoice::Cancel);
+            }
+        });
+    });
+    if choice.is_none() && response.should_close() {
+        choice = Some(CloseChoice::Cancel);
+    }
+    choice
+}
+
+// ---------------------------------------------------------------------------
+// Tests — everything above is window-free by construction
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::gui::worker;
+
+    fn line(text: &str, from_stderr: bool) -> LogLine {
+        LogLine {
+            from_stderr,
+            text: text.to_string(),
+        }
+    }
+
+    fn name(s: &str) -> String {
+        s.to_string()
+    }
+
+    // -- Defaults (brief's DashboardState interface) -----------------------
+
+    #[test]
+    fn default_state_is_a_2000_cap_console_with_autoscroll_and_no_confirm() {
+        let mut state = DashboardState::default();
+        assert!(state.auto_scroll, "auto-scroll defaults to ON");
+        assert!(state.pending_confirm.is_none());
+        assert!(state.input.is_empty());
+        // Cap check: push past CONSOLE_CAP — the oldest must drop.
+        for i in 0..(CONSOLE_CAP + 50) {
+            state.console.push(line(&format!("#{i}"), false));
+        }
+        assert_eq!(state.console.len(), CONSOLE_CAP, "console cap = 2000");
+        assert_eq!(
+            state.console.iter().next().map(|l| l.text.as_str()),
+            Some("#50"),
+            "oldest lines dropped first"
+        );
+    }
+
+    // -- Status strip helpers (ruling 10) ----------------------------------
+
+    #[test]
+    fn uptime_formats_like_the_brief() {
+        assert_eq!(fmt_uptime(0), "0s");
+        assert_eq!(fmt_uptime(45), "45s");
+        assert_eq!(fmt_uptime(60), "1m");
+        assert_eq!(fmt_uptime(65), "1m");
+        assert_eq!(fmt_uptime(3661), "1h 01m");
+        assert_eq!(fmt_uptime(3840), "1h 04m", "the brief's example format");
+        assert_eq!(fmt_uptime(3_600_000), "1000h 00m");
+    }
+
+    #[test]
+    fn state_lights_follow_the_ruling_palette() {
+        assert_eq!(state_light(ServerState::Offline), OFFLINE);
+        assert_eq!(state_light(ServerState::Starting), STARTING);
+        assert_eq!(state_light(ServerState::Online), ONLINE);
+        assert_eq!(state_light(ServerState::Paused), PAUSED);
+        assert_eq!(state_light(ServerState::Draining), DRAINING);
+        // Distinct hues — a stuck amber and a healthy green must not match.
+        let lights = [
+            OFFLINE,
+            STARTING,
+            ONLINE,
+            PAUSED,
+            DRAINING,
+        ];
+        for (i, a) in lights.iter().enumerate() {
+            for b in lights.iter().skip(i + 1) {
+                assert_ne!(a, b, "state lights must be pairwise distinct");
+            }
+        }
+    }
+
+    #[test]
+    fn players_line_counts_then_lists_names() {
+        assert_eq!(players_text(&[]), "Players: 0");
+        assert_eq!(
+            players_text(&[name("Steve"), name("Alex")]),
+            "Players: 2 → Steve, Alex"
+        );
+    }
+
+    // -- Control bar: enable matrix ONLY from controls_for (ruling 3) ------
+
+    #[test]
+    fn control_bar_enable_flags_are_exactly_controls_for() {
+        for state in [
+            ServerState::Offline,
+            ServerState::Starting,
+            ServerState::Online,
+            ServerState::Paused,
+            ServerState::Draining,
+        ] {
+            let c = controls_for(state);
+            let table = controls_table(state);
+            let expected = [c.start, c.stop, c.restart, c.pause, c.resume, c.drain];
+            let labels = ["Start", "Stop", "Restart", "Pause", "Resume", "Drain-restart"];
+            for (i, (label, enabled, _)) in table.iter().enumerate() {
+                assert_eq!(*label, labels[i], "button order");
+                assert_eq!(
+                    *enabled, expected[i],
+                    "controls_for({state:?}).{} enable for {label}",
+                    ["start", "stop", "restart", "pause", "resume", "drain"][i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_stop_restart_and_drain_ask_for_confirmation() {
+        // Across every state, the confirm set is exactly Stop/Restart/
+        // DrainRestart; Start/Pause/Resume dispatch immediately (ruling 2).
+        let mut confirms = Vec::new();
+        for state in [
+            ServerState::Offline,
+            ServerState::Starting,
+            ServerState::Online,
+            ServerState::Paused,
+            ServerState::Draining,
+        ] {
+            for (_, _, click) in controls_table(state) {
+                if let ControlClick::Confirm(kind) = click {
+                    confirms.push(kind);
+                }
+            }
+        }
+        confirms.sort_by_key(|k| match k {
+            ConfirmKind::Stop => 0,
+            ConfirmKind::Restart => 1,
+            ConfirmKind::DrainRestart => 2,
+        });
+        confirms.dedup();
+        assert_eq!(
+            confirms,
+            vec![
+                ConfirmKind::Stop,
+                ConfirmKind::Restart,
+                ConfirmKind::DrainRestart
+            ]
+        );
+        assert_eq!(ConfirmKind::Stop.lifecycle(), Lifecycle::Stop);
+        assert_eq!(ConfirmKind::Restart.lifecycle(), Lifecycle::Restart);
+        assert_eq!(
+            ConfirmKind::DrainRestart.lifecycle(),
+            Lifecycle::DrainRestart
+        );
+    }
+
+    // -- Console drain (brief Step 3 / ruling 4) ---------------------------
+
+    #[test]
+    fn console_drain_pulls_every_pending_line_into_the_buffer() {
+        let (tx, mut rx) = broadcast::channel::<LogLine>(64);
+        for i in 0..5 {
+            tx.send(line(&format!("#{i}"), i % 2 == 1)).expect("receiver alive");
+        }
+        let mut buf = LogBuffer::new(CONSOLE_CAP);
+        drain_logs(&mut buf, &mut rx);
+        assert_eq!(buf.len(), 5, "all pending lines drained");
+        let texts: Vec<&str> = buf.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["#0", "#1", "#2", "#3", "#4"], "insertion order");
+        // Idempotent: a second drain finds nothing.
+        drain_logs(&mut buf, &mut rx);
+        assert_eq!(buf.len(), 5);
+
+        // Closed channel: drain stops, never panics.
+        drop(tx);
+        drain_logs(&mut buf, &mut rx);
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn console_drain_skips_lagged_lines_and_keeps_the_tail() {
+        // Capacity 4, 10 sends without a receive → the first try_recv
+        // reports Lagged; the drain must skip it and keep going (ruling 4).
+        let (tx, mut rx) = broadcast::channel::<LogLine>(4);
+        for i in 0..10 {
+            tx.send(line(&format!("#{i}"), false)).expect("receiver alive");
+        }
+        let mut buf = LogBuffer::new(CONSOLE_CAP);
+        drain_logs(&mut buf, &mut rx);
+        assert_eq!(buf.len(), 4, "Lagged must not stop the drain");
+        let texts: Vec<&str> = buf.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts.first().copied(), Some("#6"), "oldest survivor");
+        assert_eq!(texts.last().copied(), Some("#9"), "newest line kept");
+    }
+
+    // -- Command box (brief Step 4 / ruling 5) -----------------------------
+
+    #[test]
+    fn enter_sends_the_trimmed_command_and_resets_the_field() {
+        let mut state = DashboardState {
+            input: "  say hi  ".to_string(),
+            ..DashboardState::default()
+        };
+        let cmd = apply_command_key(&mut state, CmdKey::Enter);
+        assert_eq!(cmd.as_deref(), Some("say hi"), "trimmed, non-empty");
+        assert!(state.input.is_empty(), "field cleared after send");
+        // Recorded in history → recallable next.
+        assert_eq!(state.history.prev(), Some("say hi"));
+    }
+
+    #[test]
+    fn enter_never_sends_blank_input() {
+        let mut state = DashboardState {
+            input: "   ".to_string(),
+            ..DashboardState::default()
+        };
+        assert_eq!(apply_command_key(&mut state, CmdKey::Enter), None);
+        assert_eq!(state.input, "   ", "blank input left alone");
+        assert_eq!(state.history.prev(), None, "nothing pushed");
+    }
+
+    #[test]
+    fn up_and_down_walk_history_into_the_field() {
+        let mut state = DashboardState::default();
+        state.history.push("say hi".to_string());
+        state.history.push("list".to_string());
+
+        apply_command_key(&mut state, CmdKey::Up);
+        assert_eq!(state.input, "list", "Up recalls the newest first");
+        apply_command_key(&mut state, CmdKey::Up);
+        assert_eq!(state.input, "say hi");
+        apply_command_key(&mut state, CmdKey::Up);
+        assert_eq!(state.input, "say hi", "stays at the oldest");
+        apply_command_key(&mut state, CmdKey::Down);
+        assert_eq!(state.input, "list");
+        apply_command_key(&mut state, CmdKey::Down);
+        assert_eq!(state.input, "", "past the newest → back to the prompt");
+        apply_command_key(&mut state, CmdKey::Down);
+        assert_eq!(state.input, "", "still at the prompt");
+        assert_eq!(apply_command_key(&mut state, CmdKey::None), None);
+    }
+
+    // -- Close-while-running (ruling 8) ------------------------------------
+
+    #[test]
+    fn offline_close_is_allowed_without_a_dialog() {
+        let mut flow = CloseFlow::default();
+        assert_eq!(
+            flow.on_frame(true, ServerState::Offline),
+            CloseTick::Nothing,
+            "offline → eframe closes normally"
+        );
+        assert!(!flow.show_dialog());
+    }
+
+    #[test]
+    fn running_close_is_vetoed_and_opens_the_dialog() {
+        for state in [
+            ServerState::Starting,
+            ServerState::Online,
+            ServerState::Paused,
+            ServerState::Draining,
+        ] {
+            let mut flow = CloseFlow::default();
+            assert_eq!(flow.on_frame(true, state), CloseTick::Veto, "{state:?}");
+            assert!(flow.show_dialog(), "{state:?} → dialog up");
+        }
+        // No request → nothing happens.
+        let mut flow = CloseFlow::default();
+        assert_eq!(flow.on_frame(false, ServerState::Online), CloseTick::Nothing);
+        assert!(!flow.show_dialog());
+    }
+
+    #[test]
+    fn cancel_dismisses_and_the_next_request_vetoes_again() {
+        let mut flow = CloseFlow::default();
+        assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Veto);
+        assert_eq!(flow.choose(CloseChoice::Cancel), None);
+        assert!(!flow.show_dialog(), "dialog dismissed");
+        assert_eq!(flow.on_frame(false, ServerState::Online), CloseTick::Nothing);
+        // Clicking X again re-opens it.
+        assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Veto);
+        assert!(flow.show_dialog());
+    }
+
+    #[test]
+    fn stop_and_exit_waits_for_offline_then_closes_exactly_once() {
+        let mut flow = CloseFlow::default();
+        flow.on_frame(true, ServerState::Online);
+        assert_eq!(
+            flow.choose(CloseChoice::StopAndExit),
+            Some(CloseCommand::SendStop)
+        );
+        assert!(!flow.show_dialog(), "dialog hides while the stop runs");
+        assert!(flow.stopping());
+
+        // Still running → wait (and veto any extra X clicks).
+        assert_eq!(flow.on_frame(false, ServerState::Online), CloseTick::Nothing);
+        assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Veto);
+        assert!(!flow.show_dialog(), "no second dialog mid-stop");
+
+        // OFFLINE → close once…
+        assert_eq!(
+            flow.on_frame(false, ServerState::Offline),
+            CloseTick::CloseNow
+        );
+        // …and never again, even if another close request slips through.
+        assert_eq!(flow.on_frame(true, ServerState::Offline), CloseTick::Nothing);
+        assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Nothing);
+    }
+
+    #[test]
+    fn leave_running_closes_immediately_and_only_once() {
+        let mut flow = CloseFlow::default();
+        flow.on_frame(true, ServerState::Online);
+        assert_eq!(
+            flow.choose(CloseChoice::LeaveRunning),
+            Some(CloseCommand::SendClose)
+        );
+        assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Nothing);
+        assert_eq!(
+            flow.on_frame(true, ServerState::Offline),
+            CloseTick::Nothing,
+            "single-close guard: never send Close twice"
+        );
+        assert!(!flow.show_dialog());
+    }
+
+    #[test]
+    fn stop_and_exit_on_an_already_offline_engine_still_closes() {
+        // The server died between dialog show and the Stop click: the stop
+        // command will error, but the flow must still reach CloseNow.
+        let mut flow = CloseFlow::default();
+        flow.on_frame(true, ServerState::Online);
+        flow.choose(CloseChoice::StopAndExit);
+        assert_eq!(
+            flow.on_frame(false, ServerState::Offline),
+            CloseTick::CloseNow,
+            "already offline → close immediately"
+        );
+    }
+
+    // -- Headless render smoke (no window, no live server) -----------------
+
+    #[test]
+    fn dashboard_and_close_dialog_render_headless() {
+        // Real render pass through egui's test harness: status strip,
+        // control bar, console, command box, the confirm modal, and the
+        // close dialog — no eframe window, no server process.
+        let tmp = tempfile::tempdir().expect("temp dir");
+        std::fs::write(tmp.path().join("server.jar"), "").expect("jar");
+        std::fs::write(tmp.path().join("eula.txt"), "eula=true\n").expect("eula");
+        let cfg = Config::with_defaults(tmp.path().to_path_buf(), "server.jar".to_string());
+
+        let ctx = egui::Context::default();
+        let mut state = DashboardState {
+            pending_confirm: Some(ConfirmKind::Stop), // exercise the modal
+            input: "list".to_string(),
+            ..DashboardState::default()
+        };
+        state.console.push(line("hello console", false));
+        state.console.push(line("boom", true));
+        let mut handles = worker::spawn(cfg, ctx.clone());
+
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let action = show(ui, &mut state, Some("state refreshed"), &mut handles);
+            assert!(action.is_none(), "no clicks → no action");
+            // Close dialog renders too (no click → no choice).
+            assert_eq!(close_dialog(ui.ctx()), None);
+        });
+        output.drop_without_applying_deltas();
+
+        // Modal dismissed by the render pass? pending_confirm is only
+        // cleared by a decision — still pending here.
+        assert_eq!(state.pending_confirm, Some(ConfirmKind::Stop));
+        assert_eq!(state.console.len(), 2, "console untouched by rendering");
+
+        drop(handles); // worker thread exits
+    }
+}
