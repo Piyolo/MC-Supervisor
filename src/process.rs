@@ -142,6 +142,14 @@ impl Supervisor {
         self.log_tx.subscribe()
     }
 
+    /// Fresh watch receiver for state transitions; a new subscriber always
+    /// sees the current state (tokio watch guarantees it).
+    pub fn state_watch(&self) -> watch::Receiver<ServerState> { self.state_tx.subscribe() }
+
+    /// Fresh watch receiver for resource telemetry (current value visible
+    /// immediately on subscribe).
+    pub fn telemetry_watch(&self) -> watch::Receiver<Telemetry> { self.telemetry_tx.subscribe() }
+
     pub fn telemetry(&self) -> Telemetry {
         self.telemetry_tx.borrow().clone()
     }

@@ -5,6 +5,7 @@
 //! players screens arrive in later tasks.
 
 pub mod ui_state;
+pub mod worker;
 
 use crate::Config;
 
