@@ -1,9 +1,11 @@
 //! GUI shell — the eframe window that hosts the supervisor's screens.
 //!
-//! This task ships only the skeleton: a window with a single label, proving
-//! the library and eframe link and run together. Onboarding, dashboard, and
-//! players screens arrive in later tasks.
+//! [`app::App`] owns routing (onboarding ↔ dashboard), worker message
+//! polling, and the alert line. The onboarding wizard ships in
+//! [`onboarding`]; the dashboard and players screens arrive in later tasks.
 
+pub mod app;
+pub mod onboarding;
 pub mod ui_state;
 pub mod worker;
 
@@ -25,19 +27,6 @@ pub fn run(cfg: Config) -> eframe::Result {
     eframe::run_native(
         "mc-supervisor",
         options,
-        Box::new(move |_cc| Ok(Box::new(GuiApp { _cfg: cfg }))),
+        Box::new(move |cc| Ok(Box::new(app::App::build(cfg, cc.egui_ctx.clone())))),
     )
-}
-
-/// Skeleton app window; the loaded config is held for later tasks.
-struct GuiApp {
-    _cfg: Config,
-}
-
-impl eframe::App for GuiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.label("mc-supervisor");
-        });
-    }
 }

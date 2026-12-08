@@ -31,7 +31,7 @@ fn default_minecraft_version() -> String {
 }
 
 /// The raw shape of `supervisor.toml`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_server_name")]

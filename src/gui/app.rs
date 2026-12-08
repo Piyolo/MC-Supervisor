@@ -1,0 +1,386 @@
+//! Application shell: screen routing, worker message polling, and the alert
+//! line. The onboarding wizard lives in [`super::onboarding`]; the dashboard
+//! is a placeholder here until the dashboard task fills it in.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::{load_settings, save_settings, settings_path, AppSettings, Config};
+use crate::validation::Report;
+
+use super::onboarding::{self, Action, Onboarding};
+use super::worker::{self, EngineCmd, WorkerHandles, WorkerMsg};
+
+/// Which screen the shell is drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Onboarding,
+    Dashboard,
+}
+
+/// The eframe application: routing, message polling, alert, and the
+/// settings-backed config it persists.
+pub struct App {
+    /// Loaded `supervisor.toml`, overlaid with remembered GUI settings.
+    pub cfg: Config,
+    pub screen: Screen,
+    pub handles: WorkerHandles,
+    pub alert: Option<String>,
+    pub onboarding: Onboarding,
+    /// True while the settings-driven startup validation is in flight.
+    awaiting_startup_validation: bool,
+}
+
+impl App {
+    /// Build the shell: overlay remembered settings onto the loaded config,
+    /// spawn the engine worker, and — when settings exist — kick off the
+    /// startup re-validation that decides the first screen (ruling 3).
+    pub fn build(mut cfg: Config, ctx: egui::Context) -> App {
+        let settings = load_settings(&settings_path(&cfg.config_dir));
+        if let Some(settings) = &settings {
+            cfg.apply_settings(settings);
+        }
+        let handles = worker::spawn(cfg.clone(), ctx);
+        let mut app = App {
+            cfg,
+            screen: Screen::Onboarding,
+            handles,
+            alert: None,
+            onboarding: Onboarding::default(),
+            awaiting_startup_validation: false,
+        };
+        if let Some(settings) = settings {
+            app.onboarding.path = settings.server_dir.to_string_lossy().into_owned();
+            app.onboarding.busy = true;
+            app.awaiting_startup_validation = true;
+            app.send_validate();
+        }
+        app
+    }
+
+    /// Send `EngineCmd::Validate` for the path in the box. `busy` is already
+    /// on (set by the button or by [`App::build`]); if the worker is gone,
+    /// surface that instead of spinning forever.
+    fn send_validate(&mut self) {
+        let cmd = EngineCmd::Validate {
+            server_dir: PathBuf::from(self.onboarding.path.trim()),
+            java_bin: self.cfg.java_bin.clone(),
+            java_args: self.cfg.java_args.clone(),
+        };
+        if self.handles.cmds.send(cmd).is_err() {
+            self.onboarding.busy = false;
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Drain everything the worker said since the last frame — non-blocking,
+    /// once per frame, in [`eframe::App::ui`].
+    fn poll_messages(&mut self) {
+        while let Ok(msg) = self.handles.msgs.try_recv() {
+            match msg {
+                WorkerMsg::Validation(report) => self.on_validation(report),
+                // Consumed by the dashboard (later task); no alert content.
+                WorkerMsg::Lists { .. } | WorkerMsg::Info(_) => {}
+                WorkerMsg::Error(err) => self.alert = Some(err),
+            }
+        }
+    }
+
+    fn on_validation(&mut self, report: Report) {
+        let passes = !report.has_blocking_failures();
+        self.onboarding.picked_jar = report.jar.clone();
+        self.onboarding.report = Some(report);
+        self.onboarding.busy = false;
+        self.alert = None; // a completed action clears any stale alert
+        if self.awaiting_startup_validation {
+            self.awaiting_startup_validation = false;
+            if passes {
+                self.screen = Screen::Dashboard;
+            }
+            // else: stay on onboarding — the path is already prefilled
+        }
+    }
+
+    /// Ruling 4: persist the wizard's choices, overlay them onto the config,
+    /// fetch the player lists, and move to the dashboard.
+    fn continue_onboarding(&mut self) {
+        let settings = {
+            let report = match self.onboarding.report.as_ref() {
+                Some(report) if onboarding::continue_enabled(Some(report)) => report,
+                _ => return, // belt and braces: the button is disabled anyway
+            };
+            let Some(jar) = onboarding::selected_jar(&self.onboarding) else {
+                return;
+            };
+            AppSettings {
+                server_dir: report.server_dir.clone(),
+                jar_name: jar.to_string(),
+                validated_at: now_rfc3339(),
+            }
+        };
+        if let Err(err) = save_settings(&settings_path(&self.cfg.config_dir), &settings) {
+            self.alert = Some(format!("Could not save settings: {err:#}"));
+            return;
+        }
+        self.cfg.apply_settings(&settings);
+        let _ = self.handles.cmds.send(EngineCmd::FetchLists);
+        self.alert = None;
+        self.screen = Screen::Dashboard;
+    }
+
+    /// Error banner, drawn at the top of whichever screen is active.
+    /// Dismissible; also cleared by the next successful action (ruling 6).
+    fn alert_banner(&mut self, ui: &mut egui::Ui) {
+        let mut dismiss = false;
+        if let Some(msg) = &self.alert {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, "⚠");
+                    ui.label(msg);
+                    if ui.small_button("×").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        }
+        if dismiss {
+            self.alert = None;
+        }
+    }
+
+    fn ui_onboarding(&mut self, ui: &mut egui::Ui) {
+        if let Some(action) = onboarding::show(ui, &mut self.onboarding) {
+            match action {
+                Action::Validate => self.send_validate(),
+                Action::Continue => self.continue_onboarding(),
+            }
+        }
+    }
+}
+
+/// Placeholder dashboard — the status strip, controls, and console arrive
+/// with the dashboard task, the players rail with the one after. No logic.
+fn dashboard_stub(ui: &mut egui::Ui) {
+    ui.heading("Dashboard");
+    ui.label(egui::RichText::new("The dashboard arrives in the next task.").weak());
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_messages();
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.alert_banner(ui);
+            match self.screen {
+                Screen::Onboarding => self.ui_onboarding(ui),
+                Screen::Dashboard => dashboard_stub(ui),
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// validated_at timestamp (no date crate)
+// ---------------------------------------------------------------------------
+
+/// UTC timestamp in RFC 3339 shape (`2026-12-08T14:03:05Z`) for
+/// `AppSettings::validated_at`. Chrono-free by design: `SystemTime` →
+/// civil days via Howard Hinnant's `civil_from_days`, then hand-formatted.
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0); // clock before 1970 — degenerate but never panics
+    format_rfc3339(secs)
+}
+
+/// Format unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+fn format_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let (hour, min, sec) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Days since 1970-01-01 → (year, month, day); the inverse of Hinnant's
+/// `days_from_civil` (integer division truncates toward zero, matching the
+/// reference algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Generous but finite: pump loops turn a hang into a panic.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A folder that passes every deterministic check (java is on PATH here).
+    fn valid_folder() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        fs::write(tmp.path().join("server.jar"), "").expect("write server.jar");
+        fs::write(tmp.path().join("eula.txt"), "eula=true\n").expect("write eula.txt");
+        tmp
+    }
+
+    fn settings(server_dir: &std::path::Path) -> AppSettings {
+        AppSettings {
+            server_dir: server_dir.to_path_buf(),
+            jar_name: "server.jar".to_string(),
+            validated_at: "2026-12-08T00:00:00Z".to_string(),
+        }
+    }
+
+    /// Config whose `config_dir` is `cfg_dir`: `with_defaults` derives
+    /// config_dir from the server folder's parent, so fixtures nest the
+    /// (possibly nonexistent) server folder inside it.
+    fn config_in(cfg_dir: &std::path::Path) -> Config {
+        Config::with_defaults(cfg_dir.join("server"), "server.jar".to_string())
+    }
+
+    /// Drain worker messages until `done` holds or WAIT elapses.
+    fn pump(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            app.poll_messages();
+            if done(app) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not answer within {WAIT:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // -- Startup routing (plan Step 1 / ruling 3) --------------------------
+
+    #[test]
+    fn no_settings_opens_onboarding_immediately() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        // No app_settings.toml anywhere near config_dir.
+
+        let app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+
+        assert_eq!(app.screen, Screen::Onboarding);
+        assert!(!app.onboarding.busy, "nothing to validate yet");
+        assert!(app.onboarding.report.is_none());
+        assert!(app.onboarding.path.is_empty());
+        assert!(!app.awaiting_startup_validation);
+    }
+
+    #[test]
+    fn passing_startup_settings_route_straight_to_dashboard() {
+        let folder = valid_folder();
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let cfg = config_in(cfg_dir.path());
+        save_settings(&settings_path(&cfg.config_dir), &settings(folder.path()))
+            .expect("write settings");
+
+        let mut app = App::build(cfg, egui::Context::default());
+        // The startup re-validation is shown as a brief pass first…
+        assert_eq!(app.screen, Screen::Onboarding);
+        assert!(app.onboarding.busy);
+        assert_eq!(
+            app.onboarding.path,
+            folder.path().to_string_lossy().into_owned(),
+            "path prefilled from settings"
+        );
+
+        pump(&mut app, |a| !a.onboarding.busy);
+
+        assert_eq!(
+            app.screen,
+            Screen::Dashboard,
+            "a passing report must route straight to the dashboard"
+        );
+        let report = app.onboarding.report.as_ref().expect("report arrives");
+        assert!(!report.has_blocking_failures());
+        assert!(onboarding::continue_enabled(Some(report)));
+    }
+
+    #[test]
+    fn failing_startup_settings_fall_back_to_prefilled_onboarding() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let missing = cfg_dir.path().join("no-such-server");
+        let cfg = config_in(cfg_dir.path());
+        save_settings(&settings_path(&cfg.config_dir), &settings(&missing))
+            .expect("write settings");
+
+        let mut app = App::build(cfg, egui::Context::default());
+        pump(&mut app, |a| !a.onboarding.busy);
+
+        assert_eq!(app.screen, Screen::Onboarding, "failing checks → onboarding");
+        assert_eq!(
+            app.onboarding.path,
+            missing.to_string_lossy().into_owned(),
+            "path prefilled from settings"
+        );
+        let report = app.onboarding.report.as_ref().expect("report arrives");
+        assert!(report.has_blocking_failures());
+        assert!(
+            !onboarding::continue_enabled(Some(report)),
+            "Continue must stay disabled on blocking failures"
+        );
+    }
+
+    // -- Alert line (ruling 6) ---------------------------------------------
+
+    #[test]
+    fn worker_errors_surface_in_the_alert_line() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        // server folder doesn't exist → Lifecycle(Start) fails its config
+        // validation immediately, answering with WorkerMsg::Error.
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+
+        app.handles
+            .cmds
+            .send(EngineCmd::Lifecycle(worker::Lifecycle::Start))
+            .expect("worker alive");
+
+        pump(&mut app, |a| a.alert.is_some());
+        assert!(!app.alert.as_deref().unwrap_or_default().is_empty());
+    }
+
+    // -- validated_at timestamp --------------------------------------------
+
+    #[test]
+    fn rfc3339_timestamps_match_known_epochs() {
+        assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_rfc3339(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(format_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_rfc3339(1_704_067_200), "2024-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn now_rfc3339_is_well_formed() {
+        let stamp = now_rfc3339();
+        let bytes = stamp.as_bytes();
+        assert_eq!(stamp.len(), 20, "shape: {stamp}");
+        assert_eq!(bytes[10], b'T', "shape: {stamp}");
+        assert!(stamp.ends_with('Z'), "shape: {stamp}");
+        assert!(
+            stamp.chars().all(|c| c.is_ascii_digit() || "TZ-:".contains(c)),
+            "shape: {stamp}"
+        );
+    }
+}
