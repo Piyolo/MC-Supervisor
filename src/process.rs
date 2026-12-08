@@ -8,6 +8,7 @@
 //! Everything server-specific (messages, drain command, marker) comes from
 //! `Config` — this module contains zero server branding or hardcoded hooks.
 
+use crate::ansi;
 use crate::config::Config;
 use crate::server_files;
 use crate::updater;
@@ -20,10 +21,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use std::process::Stdio;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use std::process::Stdio;
 use tokio::sync::{broadcast, watch, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -179,11 +180,15 @@ impl Supervisor {
 
     /// Fresh watch receiver for state transitions; a new subscriber always
     /// sees the current state (tokio watch guarantees it).
-    pub fn state_watch(&self) -> watch::Receiver<ServerState> { self.state_tx.subscribe() }
+    pub fn state_watch(&self) -> watch::Receiver<ServerState> {
+        self.state_tx.subscribe()
+    }
 
     /// Fresh watch receiver for resource telemetry (current value visible
     /// immediately on subscribe).
-    pub fn telemetry_watch(&self) -> watch::Receiver<Telemetry> { self.telemetry_tx.subscribe() }
+    pub fn telemetry_watch(&self) -> watch::Receiver<Telemetry> {
+        self.telemetry_tx.subscribe()
+    }
 
     pub fn telemetry(&self) -> Telemetry {
         self.telemetry_tx.borrow().clone()
@@ -216,20 +221,23 @@ fn payload_of(line: &str) -> &str {
 
 fn is_valid_username(s: &str) -> bool {
     let len = s.chars().count();
-    (3..=16).contains(&len)
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    (3..=16).contains(&len) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 impl Supervisor {
-    async fn handle_line(self: &Arc<Self>, line: &str, from_stderr: bool) {
+    async fn handle_line(self: &Arc<Self>, raw: &str, from_stderr: bool) {
+        let line = ansi::strip_ansi(raw);
+        if line.trim().is_empty() {
+            return; // pure TUI control output (cursor redraws, blank lines)
+        }
         let _ = self.log_tx.send(LogLine {
             from_stderr,
-            text: line.to_string(),
+            text: line.clone(),
         });
         if from_stderr {
             return; // only stdout carries the structured game log
         }
+        let line = line.as_str();
 
         // 1. Drain-ready marker (configured via supervisor.toml).
         let marker = &self.cfg.drain_ready_marker;
@@ -238,7 +246,9 @@ impl Supervisor {
         }
 
         // 2. Server ready: "Done (93.030s)! For help, type \"help\""
-        if line.contains("Done (") && line.contains(")!") && *self.state_tx.borrow() == ServerState::Starting
+        if line.contains("Done (")
+            && line.contains(")!")
+            && *self.state_tx.borrow() == ServerState::Starting
         {
             self.set_state(ServerState::Online);
         }
@@ -265,7 +275,11 @@ impl Supervisor {
         }
     }
 
-    fn spawn_reader(self: &Arc<Self>, reader: impl tokio::io::AsyncRead + Unpin + Send + 'static, from_stderr: bool) {
+    fn spawn_reader(
+        self: &Arc<Self>,
+        reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        from_stderr: bool,
+    ) {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
@@ -284,8 +298,17 @@ impl Supervisor {
             return;
         };
 
+        // The agent's default UI is a full-screen TUI: alternate buffer,
+        // cursor-positioning escapes, no newlines per frame. That cannot be
+        // rendered in a log view (one giant wrapped line of box art), so ask
+        // for plain stdout logging. Same agent, same tunnel, readable lines.
+        let mut args = self.cfg.playit_args.clone();
+        if !args.iter().any(|a| a == "--stdout" || a == "-s") {
+            args.insert(0, "--stdout".to_string());
+        }
+
         let mut cmd = Command::new(&exe);
-        cmd.args(&self.cfg.playit_args)
+        cmd.args(&args)
             .current_dir(&self.cfg.server_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -335,7 +358,12 @@ impl Supervisor {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            while let Ok(Some(raw)) = lines.next_line().await {
+                let line = ansi::strip_ansi(&raw);
+                let line = line.trim();
+                if line.is_empty() {
+                    continue; // TUI cursor/redraw noise
+                }
                 let _ = sup.log_tx.send(LogLine {
                     from_stderr,
                     text: format!("[playit] {line}"),
@@ -347,7 +375,9 @@ impl Supervisor {
     fn spawn_telemetry(self: &Arc<Self>, pid: u32) {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
-            let Ok(mut sys) = System::new() else { return; };
+            let Ok(mut sys) = System::new() else {
+                return;
+            };
             let target = Pid::from_u32(pid);
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -375,7 +405,9 @@ impl Supervisor {
                     if inner.pid != Some(pid) {
                         break; // supervisor stopped tracking this process
                     }
-                    let _ = sup.telemetry_tx.send(inner.snapshot_telemetry(cpu, mem, total));
+                    let _ = sup
+                        .telemetry_tx
+                        .send(inner.snapshot_telemetry(cpu, mem, total));
                 }
             }
         });
@@ -450,7 +482,10 @@ impl Supervisor {
             .write_all(b"\n")
             .await
             .context("failed to write newline to server stdin")?;
-        stdin.flush().await.context("failed to flush server stdin")?;
+        stdin
+            .flush()
+            .await
+            .context("failed to flush server stdin")?;
         Ok(())
     }
 
@@ -684,10 +719,7 @@ impl Supervisor {
 
         let mut kicked = 0usize;
         for p in players {
-            if whitelist
-                .iter()
-                .any(|w| w.eq_ignore_ascii_case(&p))
-            {
+            if whitelist.iter().any(|w| w.eq_ignore_ascii_case(&p)) {
                 continue;
             }
             let cmd = if kick_msg.is_empty() {
@@ -947,4 +979,3 @@ mod tests {
         );
     }
 }
-

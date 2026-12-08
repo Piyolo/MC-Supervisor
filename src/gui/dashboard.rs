@@ -13,9 +13,13 @@
 //! panel only, so a `SidePanel::right` can be reserved later without
 //! fighting this column for width.
 
-use crate::process::{LogLine, ServerState, Telemetry};
-use super::ui_state::{controls_for, CommandHistory, LogBuffer};
+use super::theme;
+use super::ui_state::{
+    controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
+    LogLevel, PlayitInfo,
+};
 use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
+use crate::process::{LogLine, ServerState, Telemetry};
 
 use std::time::{Duration, Instant};
 
@@ -76,10 +80,9 @@ impl ConfirmKind {
     }
 }
 
-/// Whitelist / bans data for the right-hand rail (Task 9). The shell fills
-/// it when `WorkerMsg::Lists` arrives; the rail reads it. The online player
-/// list lives in `Telemetry::players` (live join/leave tracking) instead of
-/// being duplicated here.
+/// Whitelist / bans data for the Players & Access cards. The shell fills it
+/// when `WorkerMsg::Lists` arrives; the online player list lives in
+/// `Telemetry::players` (live join/leave tracking).
 #[derive(Debug, Default)]
 pub struct ListsState {
     pub on: Option<bool>,
@@ -87,21 +90,83 @@ pub struct ListsState {
     pub banned: Vec<String>,
 }
 
-/// Mutable state of the dashboard screen (brief's `DashboardState`).
+/// Sidebar tabs. Versions/Content/Settings are ready-made homes for the next
+/// passes; they render explanatory placeholders today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Overview,
+    Players,
+    Versions,
+    Content,
+    Settings,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 5] = [
+        Tab::Overview,
+        Tab::Players,
+        Tab::Versions,
+        Tab::Content,
+        Tab::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Overview => "Console & Overview",
+            Tab::Players => "Players & Access",
+            Tab::Versions => "Versions",
+            Tab::Content => "Content",
+            Tab::Settings => "Settings",
+        }
+    }
+
+    /// One-line description used by the placeholder cards.
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Tab::Overview => "Live console, telemetry and quick controls.",
+            Tab::Players => "Online players, whitelist and bans.",
+            Tab::Versions => {
+                "Pick a Paper version and stage safe updates. The version picker arrives in the next pass."
+            }
+            Tab::Content => {
+                "Plugins, datapacks and resource packs. Content management arrives after the version picker."
+            }
+            Tab::Settings => {
+                "Server properties, JVM memory/arguments and the playit agent. Editing arrives in a later pass."
+            }
+        }
+    }
+}
+
+/// Mutable state of the dashboard screen.
 pub struct DashboardState {
     pub console: LogBuffer,
     pub history: CommandHistory,
     pub input: String,
     pub auto_scroll: bool,
-    /// Selected player row — the rail's action buttons act on it.
+    /// Selected player row — the per-player actions act on it.
     pub selected_player: Option<String>,
-    /// Player lists for the rail.
+    /// Player lists for the access cards.
     pub lists: ListsState,
-    /// Rail's "add to whitelist" name field.
+    /// Whitelist add-by-name field.
     pub whitelist_input: String,
-    /// Rail's "ban player" name field.
+    /// Ban add-by-name field.
     pub ban_input: String,
     pub pending_confirm: Option<ConfirmKind>,
+    /// Active sidebar tab.
+    pub tab: Tab,
+    /// Console filter pill.
+    pub log_filter: LogFilter,
+    /// Console search query (case-insensitive substring).
+    pub log_search: String,
+    /// Playit status folded from console lines.
+    pub playit: PlayitInfo,
+    /// Header card metadata (filled by the shell).
+    pub server_name: String,
+    pub server_dir: String,
+    pub max_players: u32,
+    pub minecraft_version: String,
 }
 
 impl Default for DashboardState {
@@ -116,6 +181,14 @@ impl Default for DashboardState {
             whitelist_input: String::new(),
             ban_input: String::new(),
             pending_confirm: None,
+            tab: Tab::Overview,
+            log_filter: LogFilter::All,
+            log_search: String::new(),
+            playit: PlayitInfo::default(),
+            server_name: String::new(),
+            server_dir: String::new(),
+            max_players: 20,
+            minecraft_version: String::new(),
         }
     }
 }
@@ -149,13 +222,9 @@ pub fn show(
 ) -> Option<Action> {
     let mut action = None;
 
-    // Non-blocking watch reads: `borrow_and_update` marks the value seen,
+    // Non-blocking watch read: `borrow_and_update` marks the value seen,
     // draining whatever changed this frame — no channel, no poll command.
     let engine_state = *handles.state.borrow_and_update();
-    let telemetry = handles.telemetry.borrow_and_update().clone();
-
-    header(ui, engine_state, &mut action);
-    status_strip(ui, engine_state, &telemetry);
 
     control_bar(ui, state, engine_state, &mut action);
 
@@ -169,76 +238,195 @@ pub fn show(
         confirm_modal(ui, state, &mut action);
     }
 
-    console_panel(ui, state);
-    command_box(ui, state, &mut action);
+    // Pin the command bar to the bottom edge of the tab first, then hand the
+    // rest of the height to the console. Laying the console out first made it
+    // overflow by its own frame margin, pushing the command bar past the
+    // window edge.
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        command_box(ui, state, &mut action);
+        ui.add_space(8.0);
+
+        let body_rect = ui.available_rect_before_wrap();
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        console_panel(&mut body, state);
+    });
 
     action
 }
 
-/// Title row with the **Change server** button pinned top-right (ruling 9).
-/// Guarded while the engine is not OFFLINE: switching folders mid-run would
-/// orphan the live process (user safeguard).
-fn header(ui: &mut egui::Ui, engine_state: ServerState, action: &mut Option<Action>) {
-    ui.horizontal(|ui| {
-        ui.heading("Dashboard");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let can_change = engine_state == ServerState::Offline;
-            let response = ui.add_enabled(can_change, egui::Button::new("Change server…"));
-            if response
-                .on_disabled_hover_text("Stop the server before switching directories")
-                .clicked()
-            {
-                *action = Some(Action::ChangeServer);
-            }
+/// Top status header card: server identity, folder badge, status pill,
+/// metric chips and the playit tunnel chip (spec: structured header bar).
+pub fn header_card(
+    ui: &mut egui::Ui,
+    state: &DashboardState,
+    engine_state: ServerState,
+    tel: &Telemetry,
+    action: &mut Option<Action>,
+) {
+    theme::card().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let name = if state.server_name.trim().is_empty() {
+                        "Minecraft Server"
+                    } else {
+                        state.server_name.as_str()
+                    };
+                    ui.label(RichText::new(name).size(20.0).strong());
+                    status_pill(ui, engine_state);
+                });
+                ui.add_space(2.0);
+                let path = if state.server_dir.is_empty() {
+                    "No server folder selected".to_string()
+                } else {
+                    state.server_dir.clone()
+                };
+                ui.label(
+                    RichText::new(path)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_change = engine_state == ServerState::Offline;
+                let response = ui.add_enabled(can_change, egui::Button::new("Change server…"));
+                if response
+                    .on_disabled_hover_text("Stop the server before switching directories")
+                    .clicked()
+                {
+                    *action = Some(Action::ChangeServer);
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            theme::chip(
+                ui,
+                "PID",
+                tel.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+            );
+            theme::chip(
+                ui,
+                "UPTIME",
+                tel.uptime_secs
+                    .map(fmt_uptime)
+                    .unwrap_or_else(|| "—".into()),
+            );
+            theme::chip(
+                ui,
+                "PLAYERS",
+                format!("{}/{}", tel.players.len(), state.max_players.max(1)),
+            );
+            theme::chip(
+                ui,
+                "CPU",
+                if tel.pid.is_some() {
+                    format!("{:.1}%", tel.cpu_percent)
+                } else {
+                    "—".into()
+                },
+            );
+            theme::chip(
+                ui,
+                "RAM",
+                if tel.pid.is_some() {
+                    format!("{:.2} GiB", tel.mem_bytes as f64 / GIB)
+                } else {
+                    "—".into()
+                },
+            );
+            playit_chip(ui, &state.playit);
         });
     });
 }
 
-/// State light + `PID · uptime · CPU · RAM · players`, driven purely by the
-/// state/telemetry watch values (ruling 10).
-fn status_strip(ui: &mut egui::Ui, state: ServerState, tel: &Telemetry) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("●").color(state_light(state)).strong());
-        ui.label(RichText::new(state.as_str()).strong());
+/// High-contrast status pill (spec: OFFLINE gray, STARTING amber, ONLINE green).
+fn status_pill(ui: &mut egui::Ui, state: ServerState) {
+    let color = state_light(state);
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.16))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
+        .corner_radius(egui::CornerRadius::same(20))
+        .inner_margin(egui::Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(9.0).color(color));
+                ui.label(
+                    RichText::new(state.as_str())
+                        .size(11.0)
+                        .strong()
+                        .color(color),
+                );
+            });
+        });
+}
 
-        let mut parts: Vec<String> = Vec::new();
-        match tel.pid {
-            Some(pid) => {
-                parts.push(format!("PID {pid}"));
-                parts.push(format!(
-                    "up {}",
-                    tel.uptime_secs
-                        .map(fmt_uptime)
-                        .unwrap_or_else(|| "—".to_string())
-                ));
-                parts.push(format!("CPU {:.1}%", tel.cpu_percent));
-                parts.push(format!(
-                    "RAM {:.2}/{:.2} GiB",
-                    tel.mem_bytes as f64 / GIB,
-                    tel.total_mem_bytes as f64 / GIB
-                ));
-            }
-            None => {
-                parts.push("PID —".to_string());
-                parts.push("up —".to_string());
-            }
-        }
-        ui.label(format!(" · {}", parts.join(" · ")));
-        ui.label(format!(" · {}", players_text(&tel.players)));
-    });
+/// Tunnel status chip: dot + PLAYIT + address/state.
+fn playit_chip(ui: &mut egui::Ui, playit: &PlayitInfo) {
+    let (color, full) = if playit.error.is_some() {
+        (theme::RED, "error".to_string())
+    } else if playit.running {
+        (
+            theme::GREEN,
+            playit.address.clone().unwrap_or_else(|| "connected".into()),
+        )
+    } else if playit.configured {
+        (theme::MUTED, "off".to_string())
+    } else {
+        (theme::MUTED, "not configured".to_string())
+    };
+    // Long tunnel addresses must not push the chip past the card edge.
+    let value = if full.chars().count() > 34 {
+        format!("{}…", full.chars().take(33).collect::<String>())
+    } else {
+        full.clone()
+    };
+    let response = egui::Frame::new()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(9.0).color(color));
+                ui.label(RichText::new("PLAYIT").size(9.5).strong().color(color));
+                ui.label(
+                    RichText::new(&value)
+                        .monospace()
+                        .size(12.0)
+                        .color(theme::TEXT),
+                );
+            });
+        })
+        .response;
+    if let Some(err) = &playit.error {
+        response.on_hover_text(err);
+    } else if full != value {
+        response.on_hover_text(&full);
+    }
 }
 
 /// Six buttons. Enable flags come **only** from [`controls_for`] (ruling 3),
 /// via [`controls_table`] — there is no hand-rolled per-button condition.
+/// Visual order puts the primary pair first; Stop is last and muted red.
 fn control_bar(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
     engine_state: ServerState,
     action: &mut Option<Action>,
 ) {
-    ui.horizontal(|ui| {
-        for (label, enabled, click) in controls_table(engine_state) {
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+    const VISUAL_ORDER: [usize; 6] = [0, 2, 5, 3, 4, 1];
+    let table = controls_table(engine_state);
+    ui.horizontal_wrapped(|ui| {
+        for index in VISUAL_ORDER {
+            let (label, enabled, click) = table[index];
+            if ui.add_enabled(enabled, styled_control(label)).clicked() {
                 match click {
                     ControlClick::Lifecycle(l) => {
                         *action = Some(Action::Send(EngineCmd::Lifecycle(l)));
@@ -248,6 +436,17 @@ fn control_bar(
             }
         }
     });
+}
+
+/// Colour-coded control buttons: Start emerald, Stop muted red, the rest
+/// secondary surface buttons.
+fn styled_control(label: &'static str) -> egui::Button<'static> {
+    let text = RichText::new(label).strong();
+    match label {
+        "Start" => egui::Button::new(text.color(theme::BG)).fill(theme::GREEN),
+        "Stop" => egui::Button::new(text.color(theme::RED)).fill(theme::RED.gamma_multiply(0.16)),
+        _ => egui::Button::new(text.color(theme::TEXT)).fill(theme::SURFACE),
+    }
 }
 
 /// What a control-bar click does: dispatch immediately, or ask first.
@@ -271,7 +470,11 @@ fn controls_table(state: ServerState) -> [(&'static str, bool, ControlClick); 6]
             ControlClick::Confirm(ConfirmKind::Restart),
         ),
         ("Pause", c.pause, ControlClick::Lifecycle(Lifecycle::Pause)),
-        ("Resume", c.resume, ControlClick::Lifecycle(Lifecycle::Resume)),
+        (
+            "Resume",
+            c.resume,
+            ControlClick::Lifecycle(Lifecycle::Resume),
+        ),
         (
             "Drain-restart",
             c.drain,
@@ -315,6 +518,10 @@ fn confirm_modal(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Opt
 /// lines) and keep draining until empty/closed — non-blocking, called once
 /// per frame by the shell (every screen, so nothing logged while the wizard
 /// is open is lost).
+/// Drain the log broadcast into the console buffer: skip `Lagged` (dropped
+/// lines) and keep draining until empty/closed — non-blocking. Test seam;
+/// the shell uses [`drain_logs_observed`].
+#[cfg(test)]
 pub(crate) fn drain_logs(console: &mut LogBuffer, logs: &mut broadcast::Receiver<LogLine>) {
     loop {
         match logs.try_recv() {
@@ -326,87 +533,340 @@ pub(crate) fn drain_logs(console: &mut LogBuffer, logs: &mut broadcast::Receiver
     }
 }
 
-/// Console toolbar (auto-scroll toggle, default on + Clear) and the scrolling
-/// log itself, monospace, with CLI-style stream prefixes.
-fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
-        if ui.button("Clear").clicked() {
-            state.console.clear();
+/// Drain the console while folding playit lifecycle/address lines into
+/// `state.playit`. The shell calls this every frame on every screen so the
+/// tunnel chip is correct even before the dashboard is first drawn.
+pub(crate) fn drain_logs_observed(
+    state: &mut DashboardState,
+    logs: &mut broadcast::Receiver<LogLine>,
+) {
+    loop {
+        match logs.try_recv() {
+            Ok(line) => {
+                state.playit.observe(&line.text);
+                state.console.push(line);
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Closed) => break,
         }
+    }
+}
+
+/// Left navigation rail (spec: a home for upcoming features).
+pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("mc-supervisor").size(15.0).strong());
+    ui.label(
+        RichText::new("SERVER CONTROL")
+            .size(9.0)
+            .strong()
+            .color(theme::MUTED),
+    );
+    ui.add_space(18.0);
+
+    for tab in Tab::ALL {
+        let selected = state.tab == tab;
+        let label = tab.label();
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 31.0), egui::Sense::click());
+        // These rows are painted by hand, so declare the widget for
+        // accessibility tools (and UI automation) explicitly.
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+
+        if selected || response.hovered() {
+            let fill = if selected {
+                theme::ACCENT.gamma_multiply(0.14)
+            } else {
+                theme::SURFACE.gamma_multiply(0.45)
+            };
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(7), fill);
+        }
+        if selected {
+            let bar = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(0.0, 6.0),
+                egui::vec2(3.0, rect.height() - 12.0),
+            );
+            ui.painter()
+                .rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+        }
+
+        let color = if selected { theme::TEXT } else { theme::MUTED };
+        ui.painter().text(
+            rect.left_center() + egui::vec2(12.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            tab.label(),
+            egui::FontId::proportional(12.5),
+            color,
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            state.tab = tab;
+        }
+        ui.add_space(1.0);
+    }
+
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("{} lines", state.console.len()))
-                .small()
-                .weak(),
+            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .size(9.5)
+                .color(theme::MUTED),
         );
     });
+}
 
-    // Reserve the command row below, then let the console eat the rest.
-    let command_row = ui.spacing().interact_size.y + 14.0; // TextEdit frame
-    let console_height =
-        (ui.available_height() - command_row - ui.spacing().item_spacing.y).max(120.0);
-    let auto_scroll = state.auto_scroll;
+/// Players & Access tab: online players, whitelist and bans as distinct cards.
+pub fn players_tab(
+    ui: &mut egui::Ui,
+    state: &mut DashboardState,
+    engine_state: ServerState,
+    players: &[String],
+    commands: &mut Vec<EngineCmd>,
+) {
+    let enabled = controls_for(engine_state).moderation;
     egui::ScrollArea::vertical()
-        .stick_to_bottom(auto_scroll)
         .auto_shrink([false, false])
-        .max_height(console_height)
         .show(ui, |ui| {
-            for line in state.console.iter() {
-                // The engine never prefixes `LogLine::text` (verified in
-                // process.rs: `handle_line` forwards raw lines), so the
-                // dashboard adds the CLI marker once, by source stream:
-                // `|` stdout, `!` stderr. No supervisor-tagged lines exist
-                // in the stream, so no `>` double-prefix either.
-                let prefix = if line.from_stderr { "! " } else { "| " };
-                let base = RichText::new(format!("{prefix}{}", line.text)).monospace();
-                let text = if line.from_stderr {
-                    base.color(ui.visuals().error_fg_color)
-                } else {
-                    base
-                };
-                ui.label(text);
-            }
+            super::rail::players_card(ui, state, engine_state, players, commands);
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                super::rail::whitelist_card(&mut cols[0], state, enabled, commands);
+                super::rail::bans_card(&mut cols[1], state, enabled, commands);
+            });
         });
 }
 
-/// Single-line command box: Enter sends, Up/Down recall history while
-/// focused. Engine errors surface through the shell's alert banner.
-fn command_box(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
-    let response = ui.add(
-        egui::TextEdit::singleline(&mut state.input)
-            .id(egui::Id::unique("command-input"))
-            .hint_text("Type a command, press Enter to send…")
-            .desired_width(f32::INFINITY),
-    );
+/// Versions / Content / Settings placeholder cards, shaped like the features
+/// that will replace them.
+pub fn placeholder(ui: &mut egui::Ui, tab: Tab, state: &DashboardState) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            theme::card().show(ui, |ui| {
+                ui.label(RichText::new(tab.label()).size(18.0).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new(tab.blurb()).color(theme::MUTED));
+                ui.add_space(12.0);
 
-    // Focus flags must be read BEFORE `ui.input(...)`: both call back into
-    // the context, and `Context::input` takes a write lock — nesting one
-    // inside the other's closure self-deadlocks.
-    let has_focus = response.has_focus();
-    let lost_focus = response.lost_focus();
+                match tab {
+                    Tab::Versions => {
+                        let version = if state.minecraft_version.trim().is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            state.minecraft_version.clone()
+                        };
+                        theme::chip(ui, "CURRENT TARGET", format!("Paper {version}"));
+                        ui.add_space(8.0);
+                        for line in [
+                            "Browse Paper builds and pick a version",
+                            "Verify the download and stage it safely",
+                            "Apply on the next restart or drain-restart",
+                        ] {
+                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
+                        }
+                    }
+                    Tab::Content => {
+                        for (title, desc) in [
+                            ("Plugins", "Drop .jar files into /plugins"),
+                            ("Datapacks", "Install into the world's datapacks folder"),
+                            ("Resource Packs", "Upload a .zip or paste a URL + SHA-1"),
+                        ] {
+                            egui::Frame::new()
+                                .fill(theme::SURFACE.gamma_multiply(0.45))
+                                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(title).strong());
+                                    ui.label(RichText::new(desc).size(11.0).color(theme::MUTED));
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                    Tab::Settings => {
+                        for line in [
+                            "server.properties — read-only; the supervisor never rewrites it",
+                            "JVM memory and arguments (currently set in supervisor.toml)",
+                            "playit agent path, arguments and auto-detection",
+                        ] {
+                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Editing controls arrive in a later pass.")
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    _ => {}
+                }
+            });
+        });
+}
 
-    // `TextEdit::singleline` documents that Enter makes it lose focus, so
-    // the Enter frame is detected through `lost_focus()` + the raw key
-    // event (`key_pressed` sees events regardless of widget consumption).
-    let key = ui.input(|i| {
-        if i.key_pressed(egui::Key::Enter) && (has_focus || lost_focus) {
-            CmdKey::Enter
-        } else if has_focus && i.key_pressed(egui::Key::ArrowUp) {
-            CmdKey::Up
-        } else if has_focus && i.key_pressed(egui::Key::ArrowDown) {
-            CmdKey::Down
-        } else {
-            CmdKey::None
+/// Console toolbar (filter pills, search, auto-scroll, clear) and the
+/// scrolling log well. ANSI is stripped by the engine; this layer only
+/// colours and filters.
+fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
+    ui.horizontal_wrapped(|ui| {
+        for filter in LogFilter::ALL {
+            if ui
+                .selectable_label(
+                    state.log_filter == filter,
+                    RichText::new(filter.label()).size(12.0),
+                )
+                .clicked()
+            {
+                state.log_filter = filter;
+            }
         }
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.log_search)
+                .hint_text("Search logs…")
+                .desired_width(170.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Clear").clicked() {
+                state.console.clear();
+            }
+            ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
+            ui.label(
+                RichText::new(format!("{} lines", state.console.len()))
+                    .size(10.5)
+                    .color(theme::MUTED),
+            );
+        });
     });
+    ui.add_space(6.0);
 
-    if let Some(cmd) = apply_command_key(state, key) {
-        *action = Some(Action::Send(EngineCmd::Raw(cmd)));
+    // The console fills whatever height the shell gave this panel (the
+    // command bar is already reserved below it), minus the frame's padding.
+    let auto_scroll = state.auto_scroll;
+    let query = state.log_search.trim().to_lowercase();
+    let filter = state.log_filter;
+    theme::console_frame().show(ui, |ui| {
+        let body_height = ui.available_height().max(120.0);
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(auto_scroll)
+            .auto_shrink([false, false])
+            .max_height(body_height)
+            .show(ui, |ui| {
+                let mut shown = 0usize;
+                for line in state.console.iter() {
+                    if !filter.matches(line) {
+                        continue;
+                    }
+                    if !query.is_empty() && !line.text.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    shown += 1;
+                    console_line(ui, line);
+                }
+                if shown == 0 {
+                    let message = if state.console.is_empty() {
+                        "Console is empty — start the server to see output."
+                    } else {
+                        "No log lines match this filter."
+                    };
+                    ui.label(RichText::new(message).size(12.0).color(theme::MUTED));
+                }
+            });
+    });
+}
+
+/// One console row: playit gets a teal badge; server lines are coloured by
+/// level (INFO default, WARN amber, ERROR red, unlevelled muted).
+fn console_line(ui: &mut egui::Ui, line: &LogLine) {
+    if is_playit(&line.text) {
+        let body_color = match log_level(&line.text) {
+            LogLevel::Error => theme::RED,
+            LogLevel::Warn => theme::AMBER,
+            _ => theme::ACCENT_SOFT,
+        };
+        ui.horizontal_wrapped(|ui| {
+            theme::badge(ui, "PLAYIT", theme::ACCENT);
+            ui.label(
+                RichText::new(playit_body(&line.text))
+                    .monospace()
+                    .size(12.0)
+                    .color(body_color),
+            );
+        });
+        return;
     }
-    if key == CmdKey::Enter {
-        // Keep focus after Enter so consecutive commands type straight in.
-        response.request_focus();
-    }
+    let color = match log_level(&line.text) {
+        LogLevel::Info => theme::TEXT,
+        LogLevel::Warn => theme::AMBER,
+        LogLevel::Error => theme::RED,
+        LogLevel::Other => theme::MUTED,
+    };
+    ui.label(
+        RichText::new(&line.text)
+            .monospace()
+            .size(12.0)
+            .color(color),
+    );
+}
+
+/// Command bar: `›` prompt, padded input, Send button. Enter sends, Up/Down
+/// recall history while focused. Engine errors surface in the alert banner.
+fn command_box(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
+    let mut send_clicked = false;
+    theme::input_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("›")
+                    .monospace()
+                    .size(17.0)
+                    .strong()
+                    .color(theme::ACCENT),
+            );
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut state.input)
+                    .id(egui::Id::unique("command-input"))
+                    .hint_text("Type a command and press Enter…")
+                    .frame(egui::Frame::NONE)
+                    .desired_width((ui.available_width() - 68.0).max(120.0)),
+            );
+            send_clicked = ui
+                .add(
+                    egui::Button::new(RichText::new("Send").strong().color(theme::BG))
+                        .fill(theme::ACCENT)
+                        .min_size(egui::vec2(56.0, 26.0)),
+                )
+                .clicked();
+
+            // Focus flags must be read BEFORE `ui.input(...)`: both call back
+            // into the context and `Context::input` takes a write lock.
+            let has_focus = response.has_focus();
+            let lost_focus = response.lost_focus();
+            let key = ui.input(|i| {
+                if send_clicked || (i.key_pressed(egui::Key::Enter) && (has_focus || lost_focus)) {
+                    CmdKey::Enter
+                } else if has_focus && i.key_pressed(egui::Key::ArrowUp) {
+                    CmdKey::Up
+                } else if has_focus && i.key_pressed(egui::Key::ArrowDown) {
+                    CmdKey::Down
+                } else {
+                    CmdKey::None
+                }
+            });
+
+            if let Some(cmd) = apply_command_key(state, key) {
+                *action = Some(Action::Send(EngineCmd::Raw(cmd)));
+            }
+            if key == CmdKey::Enter {
+                // Keep focus after Enter so consecutive commands type straight in.
+                response.request_focus();
+            }
+        });
+    });
 }
 
 /// What the command box does with this frame's key press.
@@ -482,6 +942,7 @@ fn fmt_uptime(secs: u64) -> String {
 
 /// `Players: 0` or `Players: 2 → Alice, Bob` (names already sorted by the
 /// engine's `BTreeSet`).
+#[cfg(test)]
 fn players_text(players: &[String]) -> String {
     if players.is_empty() {
         "Players: 0".to_string()
@@ -686,9 +1147,7 @@ pub fn stopping_dialog(ctx: &egui::Context) -> Option<StoppingChoice> {
     let response = egui::Modal::new(egui::Id::unique("close-still-stopping")).show(ctx, |ui| {
         ui.set_min_width(340.0);
         ui.heading("Still stopping…");
-        ui.label(
-            "The server hasn't reached OFFLINE yet. You can keep waiting, or close anyway.",
-        );
+        ui.label("The server hasn't reached OFFLINE yet. You can keep waiting, or close anyway.");
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Close anyway").clicked() {
@@ -767,13 +1226,7 @@ mod tests {
         assert_eq!(state_light(ServerState::Paused), PAUSED);
         assert_eq!(state_light(ServerState::Draining), DRAINING);
         // Distinct hues — a stuck amber and a healthy green must not match.
-        let lights = [
-            OFFLINE,
-            STARTING,
-            ONLINE,
-            PAUSED,
-            DRAINING,
-        ];
+        let lights = [OFFLINE, STARTING, ONLINE, PAUSED, DRAINING];
         for (i, a) in lights.iter().enumerate() {
             for b in lights.iter().skip(i + 1) {
                 assert_ne!(a, b, "state lights must be pairwise distinct");
@@ -804,11 +1257,19 @@ mod tests {
             let c = controls_for(state);
             let table = controls_table(state);
             let expected = [c.start, c.stop, c.restart, c.pause, c.resume, c.drain];
-            let labels = ["Start", "Stop", "Restart", "Pause", "Resume", "Drain-restart"];
+            let labels = [
+                "Start",
+                "Stop",
+                "Restart",
+                "Pause",
+                "Resume",
+                "Drain-restart",
+            ];
             for (i, (label, enabled, _)) in table.iter().enumerate() {
                 assert_eq!(*label, labels[i], "button order");
                 assert_eq!(
-                    *enabled, expected[i],
+                    *enabled,
+                    expected[i],
                     "controls_for({state:?}).{} enable for {label}",
                     ["start", "stop", "restart", "pause", "resume", "drain"][i]
                 );
@@ -862,7 +1323,8 @@ mod tests {
     fn console_drain_pulls_every_pending_line_into_the_buffer() {
         let (tx, mut rx) = broadcast::channel::<LogLine>(64);
         for i in 0..5 {
-            tx.send(line(&format!("#{i}"), i % 2 == 1)).expect("receiver alive");
+            tx.send(line(&format!("#{i}"), i % 2 == 1))
+                .expect("receiver alive");
         }
         let mut buf = LogBuffer::new(CONSOLE_CAP);
         drain_logs(&mut buf, &mut rx);
@@ -885,7 +1347,8 @@ mod tests {
         // reports Lagged; the drain must skip it and keep going (ruling 4).
         let (tx, mut rx) = broadcast::channel::<LogLine>(4);
         for i in 0..10 {
-            tx.send(line(&format!("#{i}"), false)).expect("receiver alive");
+            tx.send(line(&format!("#{i}"), false))
+                .expect("receiver alive");
         }
         let mut buf = LogBuffer::new(CONSOLE_CAP);
         drain_logs(&mut buf, &mut rx);
@@ -969,7 +1432,10 @@ mod tests {
         }
         // No request → nothing happens.
         let mut flow = CloseFlow::default();
-        assert_eq!(flow.on_frame(false, ServerState::Online), CloseTick::Nothing);
+        assert_eq!(
+            flow.on_frame(false, ServerState::Online),
+            CloseTick::Nothing
+        );
         assert!(!flow.show_dialog());
     }
 
@@ -979,7 +1445,10 @@ mod tests {
         assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Veto);
         assert_eq!(flow.choose(CloseChoice::Cancel), None);
         assert!(!flow.show_dialog(), "dialog dismissed");
-        assert_eq!(flow.on_frame(false, ServerState::Online), CloseTick::Nothing);
+        assert_eq!(
+            flow.on_frame(false, ServerState::Online),
+            CloseTick::Nothing
+        );
         // Clicking X again re-opens it.
         assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Veto);
         assert!(flow.show_dialog());
@@ -997,7 +1466,10 @@ mod tests {
         assert!(flow.stopping());
 
         // Still running → wait (and veto any extra X clicks).
-        assert_eq!(flow.on_frame(false, ServerState::Online), CloseTick::Nothing);
+        assert_eq!(
+            flow.on_frame(false, ServerState::Online),
+            CloseTick::Nothing
+        );
         assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Veto);
         assert!(!flow.show_dialog(), "no second dialog mid-stop");
 
@@ -1007,7 +1479,10 @@ mod tests {
             CloseTick::CloseNow
         );
         // …and never again, even if another close request slips through.
-        assert_eq!(flow.on_frame(true, ServerState::Offline), CloseTick::Nothing);
+        assert_eq!(
+            flow.on_frame(true, ServerState::Offline),
+            CloseTick::Nothing
+        );
         assert_eq!(flow.on_frame(true, ServerState::Online), CloseTick::Nothing);
     }
 
@@ -1125,7 +1600,10 @@ mod tests {
             flow.choose(CloseChoice::StopAndExit),
             Some(CloseCommand::SendStop)
         );
-        assert_eq!(flow.on_frame(false, ServerState::Offline), CloseTick::CloseNow);
+        assert_eq!(
+            flow.on_frame(false, ServerState::Offline),
+            CloseTick::CloseNow
+        );
     }
 
     // -- Command box keyboard wiring (review fix) ---------------------------

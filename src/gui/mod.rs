@@ -10,6 +10,7 @@ pub mod app;
 pub mod dashboard;
 pub mod onboarding;
 pub mod rail;
+pub mod theme;
 pub mod ui_state;
 pub mod worker;
 
@@ -31,6 +32,9 @@ pub fn run(cfg: Config) -> eframe::Result {
     eframe::run_native(
         "mc-supervisor",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::build(cfg, cc.egui_ctx.clone())))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(app::App::build(cfg, cc.egui_ctx.clone())))
+        }),
     )
 }

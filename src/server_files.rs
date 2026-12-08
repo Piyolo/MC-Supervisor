@@ -11,26 +11,33 @@ use std::path::Path;
 /// `None` when the file or the key is missing, or the value is not
 /// `true`/`false`.
 pub fn whitelist_enabled(server_dir: &Path) -> Option<bool> {
+    match property(server_dir, "white-list")?.as_str() {
+        v if v.eq_ignore_ascii_case("true") => Some(true),
+        v if v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// `max-players` from `server.properties` — the denominator of the
+/// dashboard's `players n/max` chip. `None` when missing or malformed.
+pub fn max_players(server_dir: &Path) -> Option<u32> {
+    property(server_dir, "max-players")?.parse().ok()
+}
+
+/// Trimmed value of `key` in `server.properties` (comments skipped).
+fn property(server_dir: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(server_dir.join("server.properties")).ok()?;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with('!') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((k, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() != "white-list" {
-            continue;
+        if k.trim() == key {
+            return Some(value.trim().to_string());
         }
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("true") {
-            return Some(true);
-        }
-        if value.eq_ignore_ascii_case("false") {
-            return Some(false);
-        }
-        return None;
     }
     None
 }
@@ -135,5 +142,20 @@ mod tests {
         .unwrap();
 
         assert_eq!(banned_players(tmp.path()), vec!["badkid123"]);
+    }
+
+    #[test]
+    fn max_players_reads_the_property() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("server.properties"),
+            "motd=hi\nmax-players=20\nwhite-list=false\n",
+        )
+        .unwrap();
+        assert_eq!(max_players(tmp.path()), Some(20));
+
+        fs::write(tmp.path().join("server.properties"), "max-players=oops\n").unwrap();
+        assert_eq!(max_players(tmp.path()), None, "malformed value");
+        assert_eq!(max_players(&tmp.path().join("missing")), None);
     }
 }

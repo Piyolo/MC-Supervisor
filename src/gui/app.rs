@@ -8,14 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{load_settings, save_settings, settings_path, AppSettings, Config};
 use crate::process::ServerState;
+use crate::server_files;
 use crate::validation::Report;
 
-use super::dashboard::{
-    self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice,
-};
+use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice};
 use super::onboarding::{self, Action, Onboarding};
-use super::rail;
-use super::ui_state::controls_for;
+use super::theme;
 use super::worker::{self, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
 
 /// Which screen the shell is drawing.
@@ -72,6 +70,7 @@ impl App {
             awaiting_startup_validation: false,
             ctx,
         };
+        app.refresh_dashboard_meta();
         if let Some(settings) = settings {
             app.onboarding.path = settings.server_dir.to_string_lossy().into_owned();
             app.onboarding.busy = true;
@@ -79,6 +78,16 @@ impl App {
             app.send_validate();
         }
         app
+    }
+
+    /// Keep the header card and access cards in sync with the loaded config
+    /// (server name/folder, player cap, playit availability, version).
+    fn refresh_dashboard_meta(&mut self) {
+        self.dashboard.server_name = self.cfg.server_name.clone();
+        self.dashboard.server_dir = self.cfg.server_dir.to_string_lossy().into_owned();
+        self.dashboard.max_players = server_files::max_players(&self.cfg.server_dir).unwrap_or(20);
+        self.dashboard.playit.configured = self.cfg.resolved_playit_command().is_some();
+        self.dashboard.minecraft_version = self.cfg.minecraft_version.clone();
     }
 
     /// Send `EngineCmd::Validate` for the path in the box. `busy` is already
@@ -173,6 +182,7 @@ impl App {
             // Same folder + jar: keep the live worker (PID, uptime, console,
             // lists) instead of respawning against identical settings.
             self.cfg.apply_settings(&settings);
+            self.refresh_dashboard_meta();
             if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
                 self.alert = Some("Engine worker is not running".to_string());
                 return;
@@ -182,6 +192,7 @@ impl App {
             return;
         }
         self.cfg.apply_settings(&settings);
+        self.refresh_dashboard_meta();
         // The worker's Supervisor is pinned to its spawn-time config, so the
         // repoint happens by respawn: dropping the old handles closes the
         // command channel (worker thread exits cleanly) and the new handles
@@ -247,42 +258,50 @@ impl App {
         self.screen = Screen::Onboarding;
     }
 
-    /// Task 9: the right-hand players / whitelist / bans rail (dashboard
-    /// only). Moderation is a server command, so its buttons follow
+    /// Dashboard: shared status header, then the selected sidebar tab.
+    /// Moderation is a server command, so its buttons follow
     /// `controls_for(state).moderation`; the lists themselves render while
     /// offline because they are just files.
-    fn rail_panel(&mut self, ui: &mut egui::Ui) {
-        if self.screen != Screen::Dashboard {
-            return;
-        }
-        let enabled = controls_for(*self.handles.state.borrow()).moderation;
-        let players = self.handles.telemetry.borrow().players.clone();
-        let dashboard = &mut self.dashboard;
-        let mut commands = Vec::new();
-        egui::Panel::right("rail")
-            .resizable(true)
-            .default_size(rail::RAIL_WIDTH)
-            .show(ui, |ui| {
-                commands = rail::show(ui, dashboard, enabled, &players);
-            });
-        for cmd in commands {
-            if self.handles.cmds.send(cmd).is_err() {
-                self.alert = Some("Engine worker is not running".to_string());
-            }
-        }
-    }
-
-    /// Draw the dashboard and apply the action it asks for.
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
-        // No stacked modals: the close flow owns the screen while it is up.
         let suppress_confirm = self.close_flow.stopping() || self.close_flow.show_dialog();
-        let action = dashboard::show(
-            ui,
-            &mut self.dashboard,
-            self.last_info.as_deref(),
-            &mut self.handles,
-            suppress_confirm,
-        );
+        let engine_state = *self.handles.state.borrow();
+        let telemetry = self.handles.telemetry.borrow().clone();
+
+        let mut action = None;
+        dashboard::header_card(ui, &self.dashboard, engine_state, &telemetry, &mut action);
+        ui.add_space(10.0);
+
+        match self.dashboard.tab {
+            dashboard::Tab::Overview => {
+                if let Some(asked) = dashboard::show(
+                    ui,
+                    &mut self.dashboard,
+                    self.last_info.as_deref(),
+                    &mut self.handles,
+                    suppress_confirm,
+                ) {
+                    action = Some(asked);
+                }
+            }
+            dashboard::Tab::Players => {
+                let players = telemetry.players.clone();
+                let mut commands = Vec::new();
+                dashboard::players_tab(
+                    ui,
+                    &mut self.dashboard,
+                    engine_state,
+                    &players,
+                    &mut commands,
+                );
+                for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+            }
+            tab => dashboard::placeholder(ui, tab, &self.dashboard),
+        }
+
         match action {
             None => {}
             Some(dashboard::Action::Send(cmd)) => {
@@ -301,7 +320,9 @@ impl App {
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         let engine_state = *self.handles.state.borrow_and_update();
-        if let Some(cmd) = close_viewport_command(self.close_flow.on_frame(close_requested, engine_state)) {
+        if let Some(cmd) =
+            close_viewport_command(self.close_flow.on_frame(close_requested, engine_state))
+        {
             ctx.send_viewport_cmd(cmd);
         }
 
@@ -385,8 +406,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_messages();
         // Console keeps filling on every screen (review fix): lines logged
-        // while the wizard is open are not lost.
-        dashboard::drain_logs(&mut self.dashboard.console, &mut self.handles.logs);
+        // while the wizard is open are not lost. Playit status is folded in
+        // from the same stream.
+        dashboard::drain_logs_observed(&mut self.dashboard, &mut self.handles.logs);
         // Clear the transient Info line when the engine state actually
         // changes, so it can never show a lying state (review fix).
         let engine_state = *self.handles.state.borrow();
@@ -399,14 +421,33 @@ impl eframe::App for App {
         // advance even when nothing else is happening.
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
         self.handle_close_request(&ctx);
-        self.rail_panel(ui);
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.alert_banner(ui);
-            match self.screen {
-                Screen::Onboarding => self.ui_onboarding(ui),
-                Screen::Dashboard => self.ui_dashboard(ui),
-            }
-        });
+        if self.screen == Screen::Dashboard {
+            egui::Panel::left("nav")
+                .resizable(false)
+                .default_size(198.0)
+                .min_size(198.0)
+                .max_size(198.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::NAV)
+                        .inner_margin(egui::Margin::symmetric(12, 12)),
+                )
+                .show(ui, |ui| dashboard::nav(ui, &mut self.dashboard));
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ui, |ui| {
+                self.alert_banner(ui);
+                match self.screen {
+                    Screen::Onboarding => self.ui_onboarding(ui),
+                    Screen::Dashboard => self.ui_dashboard(ui),
+                }
+            });
     }
 }
 
@@ -560,7 +601,11 @@ mod tests {
         let mut app = App::build(cfg, egui::Context::default());
         pump(&mut app, |a| !a.onboarding.busy);
 
-        assert_eq!(app.screen, Screen::Onboarding, "failing checks → onboarding");
+        assert_eq!(
+            app.screen,
+            Screen::Onboarding,
+            "failing checks → onboarding"
+        );
         assert_eq!(
             app.onboarding.path,
             missing.to_string_lossy().into_owned(),
@@ -738,7 +783,9 @@ mod tests {
         assert_eq!(bytes[10], b'T', "shape: {stamp}");
         assert!(stamp.ends_with('Z'), "shape: {stamp}");
         assert!(
-            stamp.chars().all(|c| c.is_ascii_digit() || "TZ-:".contains(c)),
+            stamp
+                .chars()
+                .all(|c| c.is_ascii_digit() || "TZ-:".contains(c)),
             "shape: {stamp}"
         );
     }

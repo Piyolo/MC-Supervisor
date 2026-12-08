@@ -1,19 +1,18 @@
-//! Right-hand players / whitelist / bans rail (Task 9).
+//! Players / whitelist / bans cards for the Players & Access tab.
 //!
-//! Like the rest of the GUI, [`show`] is a pure view: it renders from
-//! [`DashboardState`] plus the live player list, and returns the engine
+//! Like the rest of the GUI, these are pure views: they render from
+//! [`DashboardState`] plus the live player list, and return the engine
 //! commands the shell must dispatch. Every moderation action is an ordinary
 //! server command (`kick`, `ban`, `op`, `whitelist …`, `pardon`) followed by
-//! a `FetchLists` refresh so the rail reflects what the server actually
-//! wrote to disk.
+//! a `FetchLists` refresh so the cards reflect what the server wrote to disk.
 
 use super::dashboard::DashboardState;
+use super::theme;
+use super::ui_state::controls_for;
 use super::worker::EngineCmd;
+use crate::process::ServerState;
 
-use egui::{Color32, RichText};
-
-/// Default width of the rail in points (spec §5.5: ~260 px).
-pub const RAIL_WIDTH: f32 = 260.0;
+use egui::RichText;
 
 /// One moderation action on a named player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,166 +52,250 @@ pub fn whitelist_toggle(on: Option<bool>) -> &'static str {
     }
 }
 
-/// Draw the rail; returns the commands to dispatch, in order. Every
-/// moderation action appends a trailing [`EngineCmd::FetchLists`].
-///
-/// `enabled` is `controls_for(state).moderation` — moderation is a server
-/// command, so it is only available while the server is up (spec §5.6). The
-/// two lists still render while offline because they are just files.
+/// Backwards-compatible stacked view (used by the headless render tests).
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
-    enabled: bool,
+    engine_state: ServerState,
     players: &[String],
 ) -> Vec<EngineCmd> {
     let mut commands: Vec<EngineCmd> = Vec::new();
+    let enabled = controls_for(engine_state).moderation;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            players_section(ui, state, enabled, players, &mut commands);
-            ui.separator();
-            whitelist_section(ui, state, enabled, &mut commands);
-            ui.separator();
-            bans_section(ui, state, enabled, &mut commands);
+            players_card(ui, state, engine_state, players, &mut commands);
+            ui.add_space(10.0);
+            whitelist_card(ui, state, enabled, &mut commands);
+            ui.add_space(10.0);
+            bans_card(ui, state, enabled, &mut commands);
         });
     commands
 }
 
-fn players_section(
+/// Online players, selection, and the per-player actions. Actions stay
+/// hidden until a player is selected (no dead buttons).
+pub fn players_card(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
-    enabled: bool,
+    engine_state: ServerState,
     players: &[String],
     commands: &mut Vec<EngineCmd>,
 ) {
-    ui.heading(format!("Players ({})", players.len()));
-    if players.is_empty() {
-        ui.label(RichText::new("No players online").weak());
-    }
-    for name in players {
-        let whitelisted = state.lists.whitelist.iter().any(|w| w == name);
-        let label = if whitelisted {
-            format!("{name} ✦")
-        } else {
-            name.clone()
-        };
-        let selected = state.selected_player.as_deref() == Some(name.as_str());
-        if ui.selectable_label(selected, label).clicked() {
-            state.selected_player = Some(name.clone());
-        }
-    }
+    let enabled = controls_for(engine_state).moderation;
+    theme::card().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Online Players").size(15.0).strong());
+            theme::badge(ui, &players.len().to_string(), theme::GREEN);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Mirror the live engine state, not "offline" whenever the
+                // actions happen to be disabled (STARTING/STOPPING are not
+                // offline).
+                let color = match engine_state {
+                    ServerState::Online => theme::GREEN,
+                    ServerState::Starting | ServerState::Draining => theme::AMBER,
+                    _ => theme::MUTED,
+                };
+                ui.label(RichText::new(engine_state.as_str()).size(10.5).color(color));
+            });
+        });
+        ui.add_space(6.0);
 
-    ui.add_space(4.0);
-    let selected = state.selected_player.clone();
-    let can_act = enabled && selected.is_some();
-    let mut clicked: Option<ModAction> = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(can_act, egui::Button::new("Kick")).clicked() {
-            clicked = Some(ModAction::Kick);
+        if players.is_empty() {
+            ui.label(RichText::new("No players online").color(theme::MUTED));
         }
-        if ui.add_enabled(can_act, egui::Button::new("Ban")).clicked() {
-            clicked = Some(ModAction::Ban);
+        for name in players {
+            let whitelisted = state.lists.whitelist.iter().any(|w| w == name);
+            let label = if whitelisted {
+                format!("{name}   ✦")
+            } else {
+                name.clone()
+            };
+            let selected = state.selected_player.as_deref() == Some(name.as_str());
+            let response = ui.add_sized(
+                [ui.available_width(), 27.0],
+                egui::Button::new(RichText::new(label).monospace().size(12.5)).selected(selected),
+            );
+            if response.clicked() {
+                state.selected_player = Some(name.clone());
+            }
         }
-        if ui.add_enabled(can_act, egui::Button::new("Op")).clicked() {
-            clicked = Some(ModAction::Op);
-        }
-        if ui.add_enabled(can_act, egui::Button::new("Deop")).clicked() {
-            clicked = Some(ModAction::Deop);
-        }
-        if ui
-            .add_enabled(can_act, egui::Button::new("WL +"))
-            .clicked()
-        {
-            clicked = Some(ModAction::WhitelistAdd);
-        }
-        if ui
-            .add_enabled(can_act, egui::Button::new("WL −"))
-            .clicked()
-        {
-            clicked = Some(ModAction::WhitelistRemove);
+
+        ui.add_space(10.0);
+        let selected = state.selected_player.clone();
+        match selected {
+            None => {
+                ui.label(
+                    RichText::new("Select a player to manage their access")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            }
+            Some(name) => {
+                ui.horizontal(|ui| {
+                    theme::caption(ui, "MANAGE");
+                    ui.label(
+                        RichText::new(&name)
+                            .monospace()
+                            .strong()
+                            .color(theme::ACCENT_SOFT),
+                    );
+                });
+                ui.add_space(4.0);
+                let can_act = enabled;
+                let mut clicked: Option<ModAction> = None;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(can_act, egui::Button::new("Kick")).clicked() {
+                        clicked = Some(ModAction::Kick);
+                    }
+                    if ui
+                        .add_enabled(
+                            can_act,
+                            egui::Button::new("Ban").fill(theme::RED.gamma_multiply(0.18)),
+                        )
+                        .clicked()
+                    {
+                        clicked = Some(ModAction::Ban);
+                    }
+                    if ui.add_enabled(can_act, egui::Button::new("Op")).clicked() {
+                        clicked = Some(ModAction::Op);
+                    }
+                    if ui.add_enabled(can_act, egui::Button::new("Deop")).clicked() {
+                        clicked = Some(ModAction::Deop);
+                    }
+                    if ui
+                        .add_enabled(can_act, egui::Button::new("Whitelist +"))
+                        .clicked()
+                    {
+                        clicked = Some(ModAction::WhitelistAdd);
+                    }
+                    if ui
+                        .add_enabled(can_act, egui::Button::new("Whitelist −"))
+                        .clicked()
+                    {
+                        clicked = Some(ModAction::WhitelistRemove);
+                    }
+                });
+                if let Some(action) = clicked {
+                    commands.push(EngineCmd::Raw(action.command(&name)));
+                    commands.push(EngineCmd::FetchLists);
+                }
+            }
         }
     });
-    if let (Some(action), Some(name)) = (clicked, selected) {
-        commands.push(EngineCmd::Raw(action.command(&name)));
-        commands.push(EngineCmd::FetchLists);
-    }
 }
 
-fn whitelist_section(
+/// Whitelist state, toggle, add field, and removable entries.
+pub fn whitelist_card(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
     enabled: bool,
     commands: &mut Vec<EngineCmd>,
 ) {
-    ui.horizontal(|ui| {
-        ui.heading("Whitelist");
-        let (text, color) = match state.lists.on {
-            Some(true) => ("ON", Color32::from_rgb(96, 187, 96)),
-            Some(false) => ("OFF", Color32::from_gray(140)),
-            None => ("—", Color32::from_gray(140)),
-        };
-        ui.label(RichText::new(text).strong().color(color));
-        let toggle_label = if state.lists.on == Some(true) { "Turn off" } else { "Turn on" };
-        if ui
-            .add_enabled(enabled, egui::Button::new(toggle_label))
-            .clicked()
-        {
-            commands.push(EngineCmd::Raw(whitelist_toggle(state.lists.on).to_string()));
-            commands.push(EngineCmd::FetchLists);
+    theme::card().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Whitelist").size(15.0).strong());
+            let (text, color) = match state.lists.on {
+                Some(true) => ("ON", theme::GREEN),
+                Some(false) => ("OFF", theme::MUTED),
+                None => ("—", theme::MUTED),
+            };
+            theme::badge(ui, text, color);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle_label = if state.lists.on == Some(true) {
+                    "Turn off"
+                } else {
+                    "Turn on"
+                };
+                if ui
+                    .add_enabled(enabled, egui::Button::new(toggle_label))
+                    .clicked()
+                {
+                    commands.push(EngineCmd::Raw(whitelist_toggle(state.lists.on).to_string()));
+                    commands.push(EngineCmd::FetchLists);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        add_entry_row(
+            ui,
+            &mut state.whitelist_input,
+            "Add player…",
+            "+",
+            enabled,
+            commands,
+            |name| ModAction::WhitelistAdd.command(name),
+        );
+        ui.add_space(4.0);
+
+        let entries = state.lists.whitelist.clone();
+        if entries.is_empty() {
+            ui.label(RichText::new("No whitelisted players").color(theme::MUTED));
+        }
+        for name in &entries {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).monospace().size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("✕"))
+                        .on_hover_text("Remove from whitelist")
+                        .clicked()
+                    {
+                        commands.push(EngineCmd::Raw(ModAction::WhitelistRemove.command(name)));
+                        commands.push(EngineCmd::FetchLists);
+                    }
+                });
+            });
         }
     });
-
-    add_entry_row(ui, &mut state.whitelist_input, "Add player", "+", enabled, commands, |name| {
-        ModAction::WhitelistAdd.command(name)
-    });
-
-    let entries = state.lists.whitelist.clone();
-    if entries.is_empty() {
-        ui.label(RichText::new("No whitelisted players").weak());
-    }
-    for name in &entries {
-        ui.horizontal(|ui| {
-            ui.label(name);
-            if ui
-                .add_enabled(enabled, egui::Button::new("✕"))
-                .on_hover_text("Remove from whitelist")
-                .clicked()
-            {
-                commands.push(EngineCmd::Raw(ModAction::WhitelistRemove.command(name)));
-                commands.push(EngineCmd::FetchLists);
-            }
-        });
-    }
 }
 
-fn bans_section(
+/// Bans list with an add field and per-entry unban.
+pub fn bans_card(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
     enabled: bool,
     commands: &mut Vec<EngineCmd>,
 ) {
-    ui.heading(format!("Bans ({})", state.lists.banned.len()));
-    add_entry_row(ui, &mut state.ban_input, "Ban player", "Ban", enabled, commands, |name| {
-        ModAction::Ban.command(name)
-    });
-
-    let entries = state.lists.banned.clone();
-    if entries.is_empty() {
-        ui.label(RichText::new("No banned players").weak());
-    }
-    for name in &entries {
+    theme::card().show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(name);
-            if ui
-                .add_enabled(enabled, egui::Button::new("✕"))
-                .on_hover_text("Unban")
-                .clicked()
-            {
-                commands.push(EngineCmd::Raw(ModAction::Pardon.command(name)));
-                commands.push(EngineCmd::FetchLists);
-            }
+            ui.label(RichText::new("Bans").size(15.0).strong());
+            theme::badge(ui, &state.lists.banned.len().to_string(), theme::RED);
         });
-    }
+        ui.add_space(6.0);
+
+        add_entry_row(
+            ui,
+            &mut state.ban_input,
+            "Ban a player…",
+            "Ban",
+            enabled,
+            commands,
+            |name| ModAction::Ban.command(name),
+        );
+        ui.add_space(4.0);
+
+        let entries = state.lists.banned.clone();
+        if entries.is_empty() {
+            ui.label(RichText::new("No banned players").color(theme::MUTED));
+        }
+        for name in &entries {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).monospace().size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("✕"))
+                        .on_hover_text("Unban")
+                        .clicked()
+                    {
+                        commands.push(EngineCmd::Raw(ModAction::Pardon.command(name)));
+                        commands.push(EngineCmd::FetchLists);
+                    }
+                });
+            });
+        }
+    });
 }
 
 /// Shared "type a name + press button" row for whitelist-add and ban-add.
@@ -226,10 +309,11 @@ fn add_entry_row(
     build: impl Fn(&str) -> String,
 ) {
     ui.horizontal(|ui| {
+        let width = (ui.available_width() - 70.0).max(100.0);
         ui.add(
             egui::TextEdit::singleline(input)
                 .hint_text(hint)
-                .desired_width(140.0),
+                .desired_width(width),
         );
         let name = input.trim().to_string();
         if ui
@@ -283,7 +367,7 @@ mod tests {
 
         let mut commands = Vec::new();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            commands = show(ui, &mut state, true, &players);
+            commands = show(ui, &mut state, ServerState::Online, &players);
         });
         output.drop_without_applying_deltas();
 
