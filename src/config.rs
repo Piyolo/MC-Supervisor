@@ -221,21 +221,40 @@ pub fn save_settings(path: &Path, s: &AppSettings) -> Result<()> {
 }
 
 fn find_config() -> Result<PathBuf> {
-    let candidates = [
-        Some(PathBuf::from("supervisor.toml")),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("supervisor.toml"))),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if c.exists() {
-            return Ok(c);
-        }
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    if let Some(found) = find_config_in(cwd.as_deref(), exe_dir.as_deref()) {
+        return Ok(found);
     }
     bail!(
-        "supervisor.toml not found (searched current directory and the executable's \
-         directory). Create one next to the binary or pass --config <path>."
+        "supervisor.toml not found (searched the current directory, the executable's \
+         directory, and its parent directories). Create one next to the binary or \
+         pass --config <path>."
     );
+}
+
+/// Search order: `<cwd>/supervisor.toml`, then `<exe_dir>/supervisor.toml`,
+/// then each ancestor of `exe_dir`. The ancestor walk is what makes a
+/// double-clicked `target/release/mc-supervisor-gui.exe` find the project
+/// root's config (the shell's working directory is the exe's folder).
+fn find_config_in(cwd: Option<&Path>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(cwd) = cwd {
+        let candidate = cwd.join("supervisor.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut dir = exe_dir;
+    while let Some(d) = dir {
+        let candidate = d.join("supervisor.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = d.parent();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -391,5 +410,40 @@ mod tests {
         // sanity: the overlay itself was applied
         assert_eq!(cfg.server_dir, PathBuf::from("C:/servers/overlay"));
         assert_eq!(cfg.jar_name, "overlay.jar");
+    }
+
+    #[test]
+    fn config_search_walks_up_from_the_exe_directory() {
+        // Layout: root/supervisor.toml + root/target/release/ (the exe).
+        // Double-clicking the exe makes cwd = target/release; the ancestor
+        // walk must still find the project root's config.
+        let root = tempfile::tempdir().unwrap();
+        let exe_dir = root.path().join("target").join("release");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let cfg_path = root.path().join("supervisor.toml");
+        std::fs::write(&cfg_path, "server_dir = \"C:/servers/x\"\njar_name = \"server.jar\"\n")
+            .unwrap();
+
+        let found = find_config_in(Some(&exe_dir), Some(&exe_dir));
+        assert_eq!(found.as_deref(), Some(cfg_path.as_path()));
+    }
+
+    #[test]
+    fn config_search_prefers_the_current_directory() {
+        let cwd = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("supervisor.toml"), "x = 1").unwrap();
+        std::fs::write(exe.path().join("supervisor.toml"), "x = 2").unwrap();
+
+        assert_eq!(
+            find_config_in(Some(cwd.path()), Some(exe.path())),
+            Some(cwd.path().join("supervisor.toml"))
+        );
+    }
+
+    #[test]
+    fn config_search_returns_none_when_nothing_exists() {
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(find_config_in(Some(empty.path()), Some(empty.path())), None);
     }
 }
