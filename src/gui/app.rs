@@ -29,6 +29,8 @@ pub struct App {
     pub onboarding: Onboarding,
     /// True while the settings-driven startup validation is in flight.
     awaiting_startup_validation: bool,
+    /// Kept so Continue can respawn the worker against the new config.
+    ctx: egui::Context,
 }
 
 impl App {
@@ -40,7 +42,7 @@ impl App {
         if let Some(settings) = &settings {
             cfg.apply_settings(settings);
         }
-        let handles = worker::spawn(cfg.clone(), ctx);
+        let handles = worker::spawn(cfg.clone(), ctx.clone());
         let mut app = App {
             cfg,
             screen: Screen::Onboarding,
@@ -48,6 +50,7 @@ impl App {
             alert: None,
             onboarding: Onboarding::default(),
             awaiting_startup_validation: false,
+            ctx,
         };
         if let Some(settings) = settings {
             app.onboarding.path = settings.server_dir.to_string_lossy().into_owned();
@@ -91,7 +94,9 @@ impl App {
         self.onboarding.picked_jar = report.jar.clone();
         self.onboarding.report = Some(report);
         self.onboarding.busy = false;
-        self.alert = None; // a completed action clears any stale alert
+        // NOTE: never clear `alert` here — an Error drained after a
+        // Validation in the same poll loop would be wiped before rendering.
+        // The banner clears on dismissal or when Continue succeeds.
         if self.awaiting_startup_validation {
             self.awaiting_startup_validation = false;
             if passes {
@@ -104,17 +109,20 @@ impl App {
     /// Ruling 4: persist the wizard's choices, overlay them onto the config,
     /// fetch the player lists, and move to the dashboard.
     fn continue_onboarding(&mut self) {
+        let Some(jar) = onboarding::selected_jar(&self.onboarding).map(str::to_string) else {
+            // Defensive: Continue is disabled without a report/auto-pick, so
+            // this is unreachable — but never fail silently (review minor).
+            self.alert = Some("No server jar selected — run validation again".to_string());
+            return;
+        };
         let settings = {
             let report = match self.onboarding.report.as_ref() {
                 Some(report) if onboarding::continue_enabled(Some(report)) => report,
                 _ => return, // belt and braces: the button is disabled anyway
             };
-            let Some(jar) = onboarding::selected_jar(&self.onboarding) else {
-                return;
-            };
             AppSettings {
                 server_dir: report.server_dir.clone(),
-                jar_name: jar.to_string(),
+                jar_name: jar,
                 validated_at: now_rfc3339(),
             }
         };
@@ -123,13 +131,25 @@ impl App {
             return;
         }
         self.cfg.apply_settings(&settings);
-        let _ = self.handles.cmds.send(EngineCmd::FetchLists);
+        // The worker's Supervisor is pinned to its spawn-time config, so the
+        // repoint happens by respawn: dropping the old handles closes the
+        // command channel (worker thread exits cleanly) and the new handles
+        // carry fresh state/telemetry/logs receivers bound to folder B.
+        drop(std::mem::replace(
+            &mut self.handles,
+            worker::spawn(self.cfg.clone(), self.ctx.clone()),
+        ));
+        if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
+            self.alert = Some("Engine worker is not running".to_string());
+            return;
+        }
         self.alert = None;
         self.screen = Screen::Dashboard;
     }
 
     /// Error banner, drawn at the top of whichever screen is active.
-    /// Dismissible; also cleared by the next successful action (ruling 6).
+    /// Dismissible; also cleared when Continue succeeds (ruling 6). Never
+    /// auto-cleared by validation, so an Error always renders ≥1 frame.
     fn alert_banner(&mut self, ui: &mut egui::Ui) {
         let mut dismiss = false;
         if let Some(msg) = &self.alert {
@@ -358,6 +378,70 @@ mod tests {
 
         pump(&mut app, |a| a.alert.is_some());
         assert!(!app.alert.as_deref().unwrap_or_default().is_empty());
+    }
+
+    // -- Worker repoint at Continue (review fix) ---------------------------
+
+    /// First run: the worker spawns against folder A, the wizard picks
+    /// folder B. Continue must respawn the worker so `FetchLists` — and
+    /// every later lifecycle command — reads B, not the spawn-time A.
+    #[test]
+    fn continue_respawns_the_worker_so_lists_come_from_the_picked_folder() {
+        let tmp = tempfile::tempdir().expect("cfg dir");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(&a).expect("dir a");
+        fs::create_dir_all(&b).expect("dir b");
+        // Distinguishable whitelists: spawn-time A vs picked B.
+        fs::write(
+            a.join("whitelist.json"),
+            r#"[{"name":"OldWorld","uuid":"aaaaaaaa-0000-0000-0000-000000000000"}]"#,
+        )
+        .expect("write A whitelist");
+        fs::write(
+            b.join("whitelist.json"),
+            r#"[{"name":"RepointProof","uuid":"bbbbbbbb-0000-0000-0000-000000000000"}]"#,
+        )
+        .expect("write B whitelist");
+        // B must pass validation for Continue to be reachable.
+        fs::write(b.join("server.jar"), "").expect("write server.jar");
+        fs::write(b.join("eula.txt"), "eula=true\n").expect("write eula.txt");
+
+        // No app_settings.toml → first run: worker spawns on folder A.
+        let cfg = Config::with_defaults(a, "server.jar".to_string());
+        let mut app = App::build(cfg, egui::Context::default());
+
+        // The wizard validates folder B (real round-trip through the worker)…
+        app.onboarding.path = b.to_string_lossy().into_owned();
+        app.onboarding.busy = true;
+        app.send_validate();
+        pump(&mut app, |state| !state.onboarding.busy);
+        let report = app.onboarding.report.as_ref().expect("report for B");
+        assert_eq!(report.server_dir, b, "validated folder B");
+        assert!(!report.has_blocking_failures());
+
+        // …then Continues: settings saved, cfg repointed, worker respawned
+        // on B, FetchLists dispatched (ruling 4).
+        app.continue_onboarding();
+        assert_eq!(app.screen, Screen::Dashboard);
+
+        // The reply must come from folder B. Without the respawn the
+        // spawn-time worker would answer "OldWorld" from folder A.
+        let msg = app
+            .handles
+            .msgs
+            .recv_timeout(WAIT)
+            .expect("FetchLists reply");
+        match msg {
+            WorkerMsg::Lists { whitelist, .. } => {
+                assert_eq!(
+                    whitelist,
+                    vec!["RepointProof"],
+                    "lists must come from the picked folder B"
+                );
+            }
+            other => panic!("expected Lists, got {other:?}"),
+        }
     }
 
     // -- validated_at timestamp --------------------------------------------
