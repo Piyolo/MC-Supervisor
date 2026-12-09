@@ -125,6 +125,15 @@ pub fn apply_updates(cfg: &Config) -> Result<Vec<String>> {
     let staged_jar = cfg.updates_dir.join(&cfg.jar_name);
     let mut applied_msg: Option<String> = None;
     if staged_jar.is_file() {
+        // Full world backup when this swap changes the Minecraft version
+        // (unknown metadata → back up; same version → skip).
+        let staged_mc = crate::versions::read_sidecar(&crate::versions::staged_sidecar_path(cfg))
+            .map(|s| s.mc)
+            .unwrap_or_default();
+        if crate::worlds::backup_needed(cfg, &staged_mc) {
+            crate::worlds::backup_all(cfg)
+                .context("world backup failed before applying the staged jar")?;
+        }
         let live_jar = cfg.server_dir.join(&cfg.jar_name);
         if live_jar.is_file() {
             let backup_dir = cfg.updates_backup_dir();

@@ -503,6 +503,13 @@ pub fn install_from_file(
     verify_hash(target, src)?;
     let (change, target_version) = world_gate(cfg, src, acknowledge_world_change)?;
 
+    // Full world backup first: a switch to another Minecraft version must
+    // never touch the worlds without a copy on disk (same-version build
+    // swaps skip this — nothing about the world format changes).
+    if crate::worlds::backup_needed(cfg, &target.mc) {
+        crate::worlds::backup_all(cfg).context("world backup failed before the version switch")?;
+    }
+
     let live = cfg.server_dir.join(&cfg.jar_name);
     let mut backup = None;
     if live.is_file() {
