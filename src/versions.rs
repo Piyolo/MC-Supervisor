@@ -103,7 +103,7 @@ pub fn parse_versions(json: &serde_json::Value) -> Result<Vec<VersionGroup>> {
     }
     // serde_json maps are key-ordered, not API-ordered: sort newest-first by
     // the leading numeric components so 26.x sits above 1.21.
-    groups.sort_by(|a, b| version_key(&b.major).cmp(&version_key(&a.major)));
+    groups.sort_by_key(|g| std::cmp::Reverse(version_key(&g.major)));
     Ok(groups)
 }
 

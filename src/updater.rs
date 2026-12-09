@@ -2,22 +2,11 @@
 //! SHA-256 verification) and `apply_updates` (swap staged files on restart).
 
 use crate::config::Config;
+use crate::versions::{self, BuildSource};
 
 use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let out = hasher.finalize();
-    let mut s = String::with_capacity(out.len() * 2);
-    for b in out.iter() {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn stamp() -> u64 {
     SystemTime::now()
@@ -78,92 +67,48 @@ pub fn stage_plugin(cfg: &Config, src: &str) -> Result<String> {
 // update-paper
 // ---------------------------------------------------------------------------
 
-/// Query the PaperMC Fill API (v3) for the configured project/version,
-/// download the latest server jar, verify its SHA-256 and stage it.
+/// Resolve the newest stable build of the configured project/version through
+/// the Fill source, download it, verify its SHA-256 and stage it.
+///
+/// The CLI command is itself the acknowledgement: the user named the version.
 pub async fn update_paper(cfg: &Config) -> Result<String> {
-    let api_url = format!(
-        "https://fill.papermc.io/v3/projects/{}/versions/{}/builds/latest",
-        cfg.paper_project, cfg.minecraft_version
+    let src = versions::PaperSource::new(&cfg.paper_project)?;
+    let builds = src.builds(&cfg.minecraft_version).await?;
+    let build = versions::latest_stable(&builds).with_context(|| {
+        format!(
+            "no stable build for {} {}",
+            cfg.paper_project, cfg.minecraft_version
+        )
+    })?;
+    let target = versions::Target {
+        project: cfg.paper_project.clone(),
+        mc: cfg.minecraft_version.clone(),
+        build: build.id,
+        channel: build.channel,
+        sha256: build.sha256.clone(),
+    };
+
+    println!(
+        "> downloading {} build {}…",
+        cfg.minecraft_version, target.build
     );
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .user_agent("mc-supervisor (+local)")
-        .build()
-        .context("failed to build HTTP client")?;
-
-    println!("> querying {api_url}");
-    let resp = client
-        .get(&api_url)
-        .send()
-        .await
-        .with_context(|| format!("request failed: {api_url}"))?;
-    if !resp.status().is_success() {
-        bail!(
-            "Fill API returned {} for {} (check paper_project / minecraft_version in supervisor.toml)",
-            resp.status(),
-            api_url
-        );
-    }
-
-    let json: serde_json::Value = resp.json().await.context("invalid Fill API response")?;
-
-    // downloads."server:default" { name, url, checksums.sha256, size }
-    let downloads = json
-        .get("downloads")
-        .context("Fill response has no 'downloads'")?;
-    let entry = downloads
-        .get("server:default")
-        .or_else(|| downloads.as_object().and_then(|o| o.values().next()))
-        .context("Fill response has no server download entry")?;
-
-    let jar_name = entry
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("server.jar");
-    let dl_url = entry
-        .get("url")
-        .and_then(|v| v.as_str())
-        .context("Fill response is missing the download URL")?;
-    let expected_sha = entry
-        .get("checksums")
-        .and_then(|c| c.get("sha256"))
-        .and_then(|v| v.as_str())
-        .context("Fill response is missing sha256 checksum")?;
-    let build_id = json
-        .get("id")
-        .and_then(|v| v.as_u64())
-        .map(|b| b.to_string())
-        .unwrap_or_else(|| "latest".into());
-
-    println!("> downloading {jar_name} (build {build_id})…");
-    let dl = client
-        .get(dl_url)
-        .send()
-        .await
-        .with_context(|| format!("download failed: {dl_url}"))?;
-    if !dl.status().is_success() {
-        bail!("download failed with status {}", dl.status());
-    }
-    let bytes = dl.bytes().await.context("failed to read download body")?;
-
-    print!("> verifying SHA-256… ");
-    let actual_sha = sha256_hex(&bytes);
-    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-        println!("FAILED");
-        bail!("SHA-256 mismatch — expected {expected_sha}, got {actual_sha}. Download discarded.");
-    }
-    println!("ok");
-
-    std::fs::create_dir_all(&cfg.updates_dir)
-        .with_context(|| format!("cannot create {}", cfg.updates_dir.display()))?;
-    let dest = cfg.updates_dir.join(&cfg.jar_name);
-    std::fs::write(&dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
-
+    let mut last = 0u64;
+    let mut progress = |downloaded: u64, total: Option<u64>| {
+        if let Some(total) = total.filter(|t| *t > 0) {
+            let pct = downloaded * 100 / total;
+            if pct >= last + 10 {
+                last = pct;
+                print!("\r> {pct}%");
+            }
+        }
+    };
+    let staged = versions::stage(cfg, &src, &target, true, &mut progress).await?;
+    println!();
     Ok(format!(
-        "{jar_name} (build {build_id}, {} KiB) verified and staged as {} — applied on next restart",
-        bytes.len() / 1024,
-        dest.display()
+        "Paper {} build {} verified and staged as {} — applied on next restart",
+        target.mc,
+        target.build,
+        staged.path.display()
     ))
 }
 
