@@ -11,7 +11,8 @@ use std::time::Duration;
 // Model
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum Channel {
     Stable,
     Beta,
@@ -199,6 +200,175 @@ pub fn direction_from_order(
 }
 
 // ---------------------------------------------------------------------------
+// Jar metadata and sidecars
+// ---------------------------------------------------------------------------
+
+use crate::config::Config;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// What a jar's `version.json` says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JarVersion {
+    pub mc: String,
+    pub world_version: Option<u32>,
+}
+
+/// One sidecar file next to the staged/installed jar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sidecar {
+    pub project: String,
+    pub mc: String,
+    pub build: u64,
+    pub channel: Channel,
+    pub sha256: String,
+    pub world_version: Option<u32>,
+    pub stamped_at_unix: u64,
+}
+
+/// Read `version.json` from a Paper jar. Any unreadable jar yields `None`.
+pub fn read_jar_version(path: &Path) -> Option<JarVersion> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let entry = archive.by_name("version.json").ok()?;
+    let raw: serde_json::Value = serde_json::from_reader(entry).ok()?;
+    Some(JarVersion {
+        mc: raw.get("id")?.as_str()?.to_string(),
+        world_version: raw
+            .get("world_version")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+    })
+}
+
+pub fn read_sidecar(path: &Path) -> Option<Sidecar> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn write_sidecar(path: &Path, sidecar: &Sidecar) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let json = serde_json::to_vec_pretty(sidecar).context("failed to encode sidecar")?;
+    std::fs::write(path, json).with_context(|| format!("cannot write {}", path.display()))
+}
+
+pub fn staged_sidecar_path(cfg: &Config) -> PathBuf {
+    cfg.updates_dir.join("staged.json")
+}
+
+pub fn installed_sidecar_path(cfg: &Config) -> PathBuf {
+    cfg.updates_dir.join("installed.json")
+}
+
+fn sidecar_target(cfg: &Config, sidecar: Sidecar) -> Target {
+    Target {
+        project: sidecar.project,
+        mc: sidecar.mc,
+        build: sidecar.build,
+        channel: sidecar.channel,
+        sha256: sidecar.sha256,
+    }
+}
+
+fn jar_target(cfg: &Config, version: JarVersion) -> Target {
+    Target {
+        project: cfg.paper_project.clone(),
+        mc: version.mc,
+        build: 0,
+        channel: Channel::Unknown,
+        sha256: String::new(),
+    }
+}
+
+/// Target of a staged jar: sidecar first, then the jar itself.
+pub fn read_staged(cfg: &Config) -> Option<Target> {
+    if let Some(sidecar) = read_sidecar(&staged_sidecar_path(cfg)) {
+        return Some(sidecar_target(cfg, sidecar));
+    }
+    let jar = cfg.updates_dir.join(&cfg.jar_name);
+    if jar.is_file() {
+        if let Some(version) = read_jar_version(&jar) {
+            return Some(jar_target(cfg, version));
+        }
+    }
+    None
+}
+
+/// Target of the live jar: sidecar, then `version.json`, then
+/// `version_history.json`, then "unknown".
+pub fn read_installed(cfg: &Config) -> Option<Target> {
+    if let Some(sidecar) = read_sidecar(&installed_sidecar_path(cfg)) {
+        return Some(sidecar_target(cfg, sidecar));
+    }
+    let jar = cfg.server_dir.join(&cfg.jar_name);
+    let from_jar = read_jar_version(&jar);
+    let from_history = std::fs::read_to_string(cfg.server_dir.join("version_history.json"))
+        .ok()
+        .and_then(|text| parse_version_history(&text));
+    match (from_jar, from_history) {
+        (Some(version), Some((_, build))) => Some(Target {
+            build,
+            ..jar_target(cfg, version)
+        }),
+        (Some(version), None) => Some(jar_target(cfg, version)),
+        (None, Some((mc, build))) => Some(Target {
+            project: cfg.paper_project.clone(),
+            mc,
+            build,
+            channel: Channel::Unknown,
+            sha256: String::new(),
+        }),
+        (None, None) => None,
+    }
+}
+
+/// World format of the live jar: sidecar first, then `version.json`.
+pub fn installed_version(cfg: &Config) -> Option<JarVersion> {
+    if let Some(sidecar) = read_sidecar(&installed_sidecar_path(cfg)) {
+        if sidecar.world_version.is_some() {
+            return Some(JarVersion {
+                mc: sidecar.mc,
+                world_version: sidecar.world_version,
+            });
+        }
+    }
+    read_jar_version(&cfg.server_dir.join(&cfg.jar_name))
+}
+
+/// The two-layer world gate: only differing *formats* change anything.
+pub fn world_change(current: Option<&JarVersion>, target: &JarVersion) -> WorldChange {
+    let (Some(current), Some(target)) =
+        (current.and_then(|c| c.world_version), target.world_version)
+    else {
+        return WorldChange::Unknown;
+    };
+    if current == target {
+        WorldChange::Same
+    } else if target > current {
+        WorldChange::Upgrade
+    } else {
+        WorldChange::Downgrade
+    }
+}
+
+/// Best-effort build number from Paper's `version_history.json`, whose
+/// `currentVersion` looks like `1.21.11-132-c5eb079 (MC: 1.21.11)`.
+pub fn parse_version_history(text: &str) -> Option<(String, u64)> {
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    let value = json.get("currentVersion")?.as_str()?;
+    let mut parts = value.split(" (MC: ");
+    let stamp = parts.next()?;
+    let mc = parts.next()?.strip_suffix(')')?;
+    let mut stamp_parts = stamp.split('-');
+    stamp_parts.next()?;
+    let build = stamp_parts.next()?.parse::<u64>().ok()?;
+    Some((mc.to_string(), build))
+}
+
+// ---------------------------------------------------------------------------
 // Source
 // ---------------------------------------------------------------------------
 
@@ -379,5 +549,151 @@ mod tests {
             size: 1,
             url: format!("https://example/{id}.jar"),
         }
+    }
+
+    // -- Task 2 fixtures ----------------------------------------------------
+
+    use std::path::{Path, PathBuf};
+
+    pub(crate) fn test_jar(dir: &Path, mc: &str, world_version: u32) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join(format!("fixture-{mc}-{world_version}.jar"));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("version.json", opts).unwrap();
+        write!(
+            zip,
+            r#"{{"id":"{mc}","world_version":{world_version},"stable":true}}"#
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    pub(crate) fn cfg_in(tmp: &Path) -> crate::config::Config {
+        let mut cfg = crate::config::Config::with_defaults(tmp.join("server"), "server.jar".into());
+        cfg.updates_dir = tmp.join("updates");
+        cfg
+    }
+
+    #[test]
+    fn read_jar_version_reads_version_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = test_jar(tmp.path(), "1.21.11", 4671);
+        assert_eq!(read_jar_version(&jar).unwrap().mc, "1.21.11");
+        assert_eq!(read_jar_version(&jar).unwrap().world_version, Some(4671));
+        assert!(read_jar_version(&tmp.path().join("missing.jar")).is_none());
+    }
+
+    #[test]
+    fn sidecar_round_trips_and_tolerates_unknown_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("installed.json");
+        let s = Sidecar {
+            project: "paper".into(),
+            mc: "1.21.11".into(),
+            build: 132,
+            channel: Channel::Stable,
+            sha256: "abc".into(),
+            world_version: Some(4671),
+            stamped_at_unix: 1,
+        };
+        write_sidecar(&path, &s).unwrap();
+        assert_eq!(read_sidecar(&path).unwrap().build, 132);
+        std::fs::write(
+            &path,
+            r#"{"project":"paper","mc":"1.21.11","build":132,"channel":"STABLE",
+                "sha256":"abc","world_version":4671,"stamped_at_unix":1,
+                "future_field":true}"#,
+        )
+        .unwrap();
+        assert_eq!(read_sidecar(&path).unwrap().channel, Channel::Stable);
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(
+            read_sidecar(&path).is_none(),
+            "corrupt sidecar never panics"
+        );
+    }
+
+    #[test]
+    fn installed_target_falls_back_to_jar_then_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        assert!(read_installed(&cfg).is_none());
+        let jar = test_jar(tmp.path(), "1.21.11", 4671);
+        std::fs::copy(&jar, cfg.server_dir.join("server.jar")).unwrap();
+        let from_jar = read_installed(&cfg).unwrap();
+        assert_eq!(from_jar.mc, "1.21.11");
+        assert_eq!(from_jar.build, 0, "build unknown before any install");
+        std::fs::write(
+            cfg.server_dir.join("version_history.json"),
+            r#"{"currentVersion":"1.21.11-132-c5eb079 (MC: 1.21.11)"}"#,
+        )
+        .unwrap();
+        let from_history = read_installed(&cfg).unwrap();
+        assert_eq!(from_history.build, 132);
+        let sidecar = Sidecar {
+            project: "paper".into(),
+            mc: "1.21.11".into(),
+            build: 133,
+            channel: Channel::Stable,
+            sha256: "dd".into(),
+            world_version: Some(4671),
+            stamped_at_unix: 2,
+        };
+        write_sidecar(&installed_sidecar_path(&cfg), &sidecar).unwrap();
+        assert_eq!(read_installed(&cfg).unwrap().build, 133, "sidecar wins");
+    }
+
+    #[test]
+    fn world_change_matrix() {
+        let current = JarVersion {
+            mc: "1.21.11".into(),
+            world_version: Some(4671),
+        };
+        let same = JarVersion {
+            mc: "26.4".into(),
+            world_version: Some(4671),
+        };
+        let newer = JarVersion {
+            mc: "26.4".into(),
+            world_version: Some(4700),
+        };
+        let older = JarVersion {
+            mc: "1.21".into(),
+            world_version: Some(4600),
+        };
+        let cur = &current;
+        assert_eq!(world_change(Some(cur), &same), WorldChange::Same);
+        assert_eq!(world_change(Some(cur), &newer), WorldChange::Upgrade);
+        assert_eq!(world_change(Some(cur), &older), WorldChange::Downgrade);
+        assert_eq!(world_change(None, &newer), WorldChange::Unknown);
+        assert_eq!(
+            world_change(
+                Some(cur),
+                &JarVersion {
+                    mc: "x".into(),
+                    world_version: None
+                }
+            ),
+            WorldChange::Unknown
+        );
+    }
+
+    #[test]
+    fn version_history_parser_handles_real_and_garbage_values() {
+        assert_eq!(
+            parse_version_history(r#"{"currentVersion":"1.21.11-132-c5eb079 (MC: 1.21.11)"}"#),
+            Some(("1.21.11".into(), 132))
+        );
+        assert_eq!(
+            parse_version_history(r#"{"currentVersion":"26.4-53-abc (MC: 26.4)"}"#),
+            Some(("26.4".into(), 53))
+        );
+        assert_eq!(parse_version_history("not json"), None);
+        assert_eq!(parse_version_history(r#"{"currentVersion":"weird"}"#), None);
     }
 }
