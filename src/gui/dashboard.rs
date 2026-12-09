@@ -18,6 +18,7 @@ use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
     LogLevel, PlayitInfo,
 };
+use super::versions::VersionsState;
 use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
 use crate::process::{LogLine, ServerState, Telemetry};
 
@@ -136,7 +137,7 @@ impl Tab {
             Tab::Overview => "Live console, telemetry and quick controls.",
             Tab::Players => "Online players, whitelist and bans.",
             Tab::Versions => {
-                "Pick a Paper version and stage safe updates. The version picker arrives in the next pass."
+                "Browse Paper builds, verify the download, and install or stage it safely."
             }
             Tab::Content => {
                 "Plugins, datapacks and resource packs. Content management arrives after the version picker."
@@ -185,6 +186,8 @@ pub struct DashboardState {
     pub server_dir: String,
     pub max_players: u32,
     pub minecraft_version: String,
+    /// Versions tab state (selection, targets, gating).
+    pub versions: VersionsState,
 }
 
 impl Default for DashboardState {
@@ -207,6 +210,7 @@ impl Default for DashboardState {
             server_dir: String::new(),
             max_players: 20,
             minecraft_version: String::new(),
+            versions: VersionsState::default(),
         }
     }
 }
@@ -661,7 +665,7 @@ pub fn players_tab(
 
 /// Versions / Content / Settings placeholder cards, shaped like the features
 /// that will replace them.
-pub fn placeholder(ui: &mut egui::Ui, tab: Tab, state: &DashboardState) {
+pub fn placeholder(ui: &mut egui::Ui, tab: Tab, _state: &DashboardState) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -672,22 +676,9 @@ pub fn placeholder(ui: &mut egui::Ui, tab: Tab, state: &DashboardState) {
                 ui.add_space(12.0);
 
                 match tab {
-                    Tab::Versions => {
-                        let version = if state.minecraft_version.trim().is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            state.minecraft_version.clone()
-                        };
-                        theme::chip(ui, "CURRENT TARGET", format!("Paper {version}"));
-                        ui.add_space(8.0);
-                        for line in [
-                            "Browse Paper builds and pick a version",
-                            "Verify the download and stage it safely",
-                            "Apply on the next restart or drain-restart",
-                        ] {
-                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
-                        }
-                    }
+                    // The real Versions tab is routed in `App::ui_dashboard`
+                    // (Task 6); nothing to show if the placeholder is hit.
+                    Tab::Versions => {}
                     Tab::Content => {
                         for (title, desc) in [
                             ("Plugins", "Drop .jar files into /plugins"),

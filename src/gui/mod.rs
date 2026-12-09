@@ -12,6 +12,7 @@ pub mod onboarding;
 pub mod rail;
 pub mod theme;
 pub mod ui_state;
+pub mod versions;
 pub mod worker;
 
 use crate::Config;

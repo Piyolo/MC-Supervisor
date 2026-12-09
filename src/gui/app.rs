@@ -14,7 +14,7 @@ use crate::validation::Report;
 use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice};
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
-use super::worker::{self, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
+use super::worker::{self, EngineCmd, Lifecycle, VersionsEvent, WorkerHandles, WorkerMsg};
 
 /// Which screen the shell is drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +88,7 @@ impl App {
         self.dashboard.max_players = server_files::max_players(&self.cfg.server_dir).unwrap_or(20);
         self.dashboard.playit.configured = self.cfg.resolved_playit_command().is_some();
         self.dashboard.minecraft_version = self.cfg.minecraft_version.clone();
+        self.dashboard.versions.project = self.cfg.paper_project.clone();
     }
 
     /// Send `EngineCmd::Validate` for the path in the box. `busy` is already
@@ -124,8 +125,19 @@ impl App {
                 // Transient status line under the control bar (ruling 6).
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
                 WorkerMsg::Error(err) => self.alert = Some(err),
-                // Wired to DashboardState.versions in Task 5.
-                WorkerMsg::Versions(_) => {}
+                WorkerMsg::Versions(ev) => {
+                    // The header follows the real jar, not just the config.
+                    if let VersionsEvent::Targets {
+                        installed: Some(t), ..
+                    } = &ev
+                    {
+                        self.dashboard.minecraft_version = t.mc.clone();
+                    }
+                    if let VersionsEvent::Installed { target, .. } = &ev {
+                        self.dashboard.minecraft_version = target.mc.clone();
+                    }
+                    self.dashboard.versions.on_event(ev);
+                }
             }
         }
     }
@@ -300,6 +312,22 @@ impl App {
                         self.alert = Some("Engine worker is not running".to_string());
                     }
                 }
+            }
+            dashboard::Tab::Versions => {
+                // One-time startup commands, then a build request per
+                // selection; both are request-once inside the state.
+                for cmd in self.dashboard.versions.initial_commands() {
+                    if self.handles.cmds.send(EngineCmd::Versions(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                if let Some(cmd) = self.dashboard.versions.take_build_request() {
+                    if self.handles.cmds.send(EngineCmd::Versions(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                // Task 6 replaces this with the real versions_tab renderer.
+                dashboard::placeholder(ui, dashboard::Tab::Versions, &self.dashboard);
             }
             tab => dashboard::placeholder(ui, tab, &self.dashboard),
         }
