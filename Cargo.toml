@@ -20,6 +20,11 @@ fs2 = "0.4"
 # (partial VS 2026 install, no CRT headers). native-tls uses the Windows
 # schannel API instead — pure FFI, no C toolchain required.
 reqwest = { version = "0.13", default-features = false, features = ["json", "charset", "http2", "system-proxy", "native-tls"] }
+# SVG rasterizer for the app logo (window icon + nav rail). Pure Rust
+# (tiny-skia) — no C toolchain. Default features off: the logo is paths only
+# (no <text>, no raster images, not gzipped), so the font/image stacks would
+# be dead weight.
+resvg = { version = "0.51.0", default-features = false }
 # Native folder picker (onboarding Browse…) and the config-load error dialog.
 # Windows backend is pure Rust (Win32 COM dialogs) — no C toolchain needed.
 rfd = "0.18.0"

@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod dashboard;
+pub mod logo;
 pub mod onboarding;
 pub mod rail;
 pub mod theme;
@@ -22,11 +23,12 @@ pub fn run(cfg: Config) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
         .with_min_inner_size([780.0, 520.0]);
-    // The app logo (window title bar, taskbar, alt-tab). A broken asset must
-    // never stop the app from starting — fall back to the default icon.
-    match eframe::icon_data::from_png_bytes(include_bytes!("../../assets/logo.png")) {
-        Ok(icon) => viewport = viewport.with_icon(icon),
-        Err(err) => eprintln!("warning: assets/logo.png is unusable ({err})"),
+    // The app logo (window title bar, taskbar, alt-tab), rasterized from the
+    // embedded SVG at 256×256. A broken asset must never stop the app from
+    // starting — fall back to the default icon.
+    match logo::icon(256) {
+        Some(icon) => viewport = viewport.with_icon(icon),
+        None => eprintln!("warning: assets/logo.svg is unusable"),
     }
     let options = eframe::NativeOptions {
         // eframe's default wgpu backend hangs at startup on this machine

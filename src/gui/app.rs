@@ -12,6 +12,7 @@ use crate::server_files;
 use crate::validation::Report;
 
 use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice};
+use super::logo;
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
 use super::worker::{self, EngineCmd, Lifecycle, VersionsEvent, WorkerHandles, WorkerMsg};
@@ -47,15 +48,11 @@ pub struct App {
     ctx: egui::Context,
 }
 
-/// Decode `assets/logo.png` into a GPU texture for the nav rail, once at
+/// Rasterize `assets/logo.svg` into a GPU texture for the nav rail, once at
 /// startup. `None` (broken asset) simply hides the in-app logo; the window
 /// icon has its own fallback in [`super::run`].
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/logo.png")).ok()?;
-    let image = egui::ColorImage::from_rgba_unmultiplied(
-        [icon.width as usize, icon.height as usize],
-        &icon.rgba,
-    );
+    let image = logo::color_image(64)?;
     Some(ctx.load_texture("app-logo", image, egui::TextureOptions::LINEAR))
 }
 
