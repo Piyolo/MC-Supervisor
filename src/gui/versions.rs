@@ -159,12 +159,11 @@ impl VersionsState {
                 }
             }
             VersionsEvent::Targets { installed, staged } => {
-                if installed.is_some() {
-                    self.installed = installed;
-                    if let Some(t) = &self.installed {
-                        if self.selected_mc.is_none() {
-                            self.selected_mc = Some(t.mc.clone());
-                        }
+                // Store what is on disk — including "no known target".
+                self.installed = installed;
+                if let Some(t) = &self.installed {
+                    if self.selected_mc.is_none() {
+                        self.selected_mc = Some(t.mc.clone());
                     }
                 }
                 self.staged = staged;
