@@ -649,8 +649,16 @@ pub async fn stage<C: BuildSource>(
     acknowledge_world_change: bool,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<Staged> {
+    // Cache hit: serve it locally — no network, no progress events. The
+    // cached file is still hash-verified against `target` by stage_from_file.
+    if let Some(cached) = crate::cache::lookup(cfg, &target.mc, target.build) {
+        return stage_from_file(cfg, target, &cached.path, acknowledge_world_change);
+    }
     let build = resolve_build(src, target).await?;
     let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
+    // download_verified checked the SHA-256, so the bytes are worth keeping
+    // even if the world gate below rejects the swap.
+    let _ = crate::cache::store(cfg, target, &temp);
     let outcome = stage_from_file(cfg, target, &temp, acknowledge_world_change);
     let _ = std::fs::remove_file(&temp);
     outcome
@@ -664,8 +672,13 @@ pub async fn install_now<C: BuildSource>(
     acknowledge_world_change: bool,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<Installed> {
+    // Cache hit: instant switch, no download (see `stage`).
+    if let Some(cached) = crate::cache::lookup(cfg, &target.mc, target.build) {
+        return install_from_file(cfg, target, &cached.path, acknowledge_world_change);
+    }
     let build = resolve_build(src, target).await?;
     let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
+    let _ = crate::cache::store(cfg, target, &temp);
     let outcome = install_from_file(cfg, target, &temp, acknowledge_world_change);
     let _ = std::fs::remove_file(&temp);
     outcome
@@ -1032,6 +1045,52 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("SHA-256"), "{err}");
+    }
+
+    /// A source that fails the test if anything asks the network — the cache
+    /// branch must never reach it.
+    struct NoNetwork;
+    impl BuildSource for NoNetwork {
+        fn versions(&self) -> impl Future<Output = Result<Vec<VersionGroup>>> + Send {
+            async { unreachable!("network hit") }
+        }
+        fn builds(&self, _mc: &str) -> impl Future<Output = Result<Vec<Build>>> + Send {
+            async { unreachable!("network hit") }
+        }
+    }
+
+    #[tokio::test]
+    async fn install_and_stage_serve_from_cache_without_the_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let old = test_jar(&tmp.path().join("old"), "1.21.11", 4671);
+        std::fs::copy(&old, cfg.server_dir.join("server.jar")).unwrap();
+
+        let new = test_jar(&tmp.path().join("new"), "1.21.11", 4671);
+        let target = target_for(&new, "1.21.11", 133);
+        crate::cache::store(&cfg, &target, &new).unwrap();
+
+        install_now(&cfg, &NoNetwork, &target, false, &mut |_, _| {})
+            .await
+            .expect("install must be served from the cache");
+        assert_eq!(
+            std::fs::read(cfg.server_dir.join("server.jar")).unwrap(),
+            std::fs::read(&new).unwrap(),
+            "cached jar swapped in"
+        );
+        assert_eq!(read_installed(&cfg).unwrap().build, 133);
+
+        let newer = test_jar(&tmp.path().join("newer"), "1.21.11", 4671);
+        let target2 = target_for(&newer, "1.21.11", 134);
+        crate::cache::store(&cfg, &target2, &newer).unwrap();
+        let staged = stage(&cfg, &NoNetwork, &target2, false, &mut |_, _| {})
+            .await
+            .expect("stage must be served from the cache");
+        assert_eq!(
+            std::fs::read(&staged.path).unwrap(),
+            std::fs::read(&newer).unwrap()
+        );
     }
 
     #[test]

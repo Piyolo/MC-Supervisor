@@ -97,6 +97,10 @@ pub enum VersionsCmd {
     },
     /// Drop the staged jar.
     CancelStaged,
+    /// Re-read the jar cache (entries + total bytes).
+    ScanCache,
+    /// Remove one cached jar; answered with a fresh `Cache` event.
+    DeleteCached { mc: String, build: u64 },
 }
 
 /// Events flowing back to the Versions tab. The tab clears its busy state on
@@ -129,6 +133,11 @@ pub enum VersionsEvent {
         backup: Option<PathBuf>,
     },
     Cancelled,
+    /// The current contents of the local jar cache.
+    Cache {
+        entries: Vec<crate::cache::CacheEntry>,
+        bytes: u64,
+    },
     Failed(String),
 }
 
@@ -274,6 +283,29 @@ fn handle(
                         installed: versions::read_installed(cfg),
                         staged: versions::read_staged(cfg),
                     }));
+                }
+                VersionsCmd::ScanCache => {
+                    let idx = crate::cache::index(sup.config());
+                    let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Cache {
+                        entries: idx.entries,
+                        bytes: idx.bytes,
+                    }));
+                }
+                VersionsCmd::DeleteCached { mc, build } => {
+                    let outcome = crate::cache::delete(sup.config(), &mc, build);
+                    match outcome {
+                        Ok(_) => {
+                            let idx = crate::cache::index(sup.config());
+                            let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Cache {
+                                entries: idx.entries,
+                                bytes: idx.bytes,
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = msg_tx
+                                .send(WorkerMsg::Versions(VersionsEvent::Failed(e.to_string())));
+                        }
+                    }
                 }
                 other => start_versions_job(runtime, sup, other, jobs, ctx, msg_tx),
             }
@@ -579,7 +611,10 @@ async fn run_versions_job(
         }
 
         // Handled inline in `handle` — they never reach the spawned job.
-        VersionsCmd::RefreshTargets | VersionsCmd::CancelStaged => {}
+        VersionsCmd::RefreshTargets
+        | VersionsCmd::CancelStaged
+        | VersionsCmd::ScanCache
+        | VersionsCmd::DeleteCached { .. } => {}
     }
 }
 

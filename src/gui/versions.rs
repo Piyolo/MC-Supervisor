@@ -41,6 +41,10 @@ pub struct VersionsState {
     pub acknowledge_world_change: bool,
     /// Last job error (until the next attempt).
     pub error: Option<String>,
+    /// Local jar cache contents (Task 2).
+    pub cache: Vec<crate::cache::CacheEntry>,
+    /// Total size of the cache in bytes.
+    pub cache_bytes: u64,
 }
 
 /// The tab's one-time startup commands: refresh targets and the version list.
@@ -221,6 +225,10 @@ impl VersionsState {
                 self.progress = (0, None);
                 self.staged = None;
                 self.error = None;
+            }
+            VersionsEvent::Cache { entries, bytes } => {
+                self.cache = entries;
+                self.cache_bytes = bytes;
             }
             VersionsEvent::Failed(msg) => {
                 self.busy = false;
@@ -722,6 +730,23 @@ mod tests {
             }],
             ..VersionsState::default()
         }
+    }
+
+    #[test]
+    fn cache_event_is_folded() {
+        let mut state = VersionsState::default();
+        state.on_event(VersionsEvent::Cache {
+            entries: vec![crate::cache::CacheEntry {
+                mc: "1.21.11".into(),
+                build: 132,
+                sha256: "abcdef0123456789".into(),
+                path: std::path::PathBuf::from("x.jar"),
+                bytes: 1024,
+            }],
+            bytes: 1024,
+        });
+        assert_eq!(state.cache.len(), 1);
+        assert_eq!(state.cache_bytes, 1024);
     }
 
     #[test]
