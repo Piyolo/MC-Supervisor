@@ -2,6 +2,7 @@
 //! dispatch, and staged updates, shared by the CLI and GUI binaries.
 
 pub mod ansi;
+pub mod cache;
 pub mod commands;
 pub mod config;
 pub mod gui;
