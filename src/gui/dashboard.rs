@@ -90,8 +90,8 @@ pub struct ListsState {
     pub banned: Vec<String>,
 }
 
-/// Sidebar tabs. Versions/Content/Settings are ready-made homes for the next
-/// passes; they render explanatory placeholders today.
+/// Sidebar tabs. Versions/Content/Worlds/Files/Backups/Settings are ready-made
+/// homes for the next passes; they render explanatory placeholders today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
@@ -99,15 +99,21 @@ pub enum Tab {
     Players,
     Versions,
     Content,
+    Worlds,
+    Files,
+    Backups,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Overview,
         Tab::Players,
         Tab::Versions,
         Tab::Content,
+        Tab::Worlds,
+        Tab::Files,
+        Tab::Backups,
         Tab::Settings,
     ];
 
@@ -117,6 +123,9 @@ impl Tab {
             Tab::Players => "Players & Access",
             Tab::Versions => "Versions",
             Tab::Content => "Content",
+            Tab::Worlds => "Worlds",
+            Tab::Files => "Files",
+            Tab::Backups => "Backups",
             Tab::Settings => "Settings",
         }
     }
@@ -131,6 +140,15 @@ impl Tab {
             }
             Tab::Content => {
                 "Plugins, datapacks and resource packs. Content management arrives after the version picker."
+            }
+            Tab::Worlds => {
+                "Upload, download or regenerate the three world folders. Arrives after Content."
+            }
+            Tab::Files => {
+                "Browse and edit plugin and server configs without leaving the app. Arrives after Worlds."
+            }
+            Tab::Backups => {
+                "One-click zipped snapshots with restore support. Arrives after Files."
             }
             Tab::Settings => {
                 "Server properties, JVM memory/arguments and the playit agent. Editing arrives in a later pass."
@@ -686,6 +704,47 @@ pub fn placeholder(ui: &mut egui::Ui, tab: Tab, state: &DashboardState) {
                                     ui.label(RichText::new(desc).size(11.0).color(theme::MUTED));
                                 });
                             ui.add_space(6.0);
+                        }
+                    }
+                    Tab::Worlds => {
+                        ui.horizontal_wrapped(|ui| {
+                            for folder in ["world", "world_nether", "world_the_end"] {
+                                theme::chip(ui, "FOLDER", folder);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        for line in [
+                            "Upload a custom map .zip (great for PvP arenas)",
+                            "Download a world as a .zip archive",
+                            "Regenerate a world with a chosen seed and generator",
+                        ] {
+                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
+                        }
+                    }
+                    Tab::Files => {
+                        for line in [
+                            "Browse the server folder with sizes and modified times",
+                            "Edit text, YAML and JSON in-app (plugin and Paper configs)",
+                            "Open, save and re-read configs without leaving the app",
+                        ] {
+                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Examples: plugins/AuthMe/config.yml, config/paper-global.yml",
+                            )
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                    }
+                    Tab::Backups => {
+                        for line in [
+                            "One-click zip of the world or the whole server folder",
+                            "Restore from a snapshot, keeping a safety copy first",
+                            "Automatic .jar backup before a version change",
+                        ] {
+                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
                         }
                     }
                     Tab::Settings => {
