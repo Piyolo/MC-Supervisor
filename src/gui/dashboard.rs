@@ -18,6 +18,7 @@ use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
     LogLevel, PlayitInfo,
 };
+pub use super::versions::versions_tab;
 use super::versions::VersionsState;
 use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
 use crate::process::{LogLine, ServerState, Telemetry};

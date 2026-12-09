@@ -1,9 +1,15 @@
 //! Versions tab state — selection, targets and command gating (Task 5);
 //! rendering lands in Task 6.
 
-use super::worker::{VersionsCmd, VersionsEvent};
+use super::theme;
+use super::worker::{EngineCmd, VersionsCmd, VersionsEvent};
 use crate::process::ServerState;
-use crate::versions::{Build, Target, VersionGroup};
+use crate::versions::{
+    direction_from_order, is_experimental_version, latest_stable, Build, Target, VersionGroup,
+    WorldChange,
+};
+
+use egui::RichText;
 
 /// Everything the Versions tab needs to render and to decide which single
 /// primary command (install/stage) is available right now.
@@ -61,8 +67,8 @@ impl VersionsState {
     }
 
     /// Change the selected Minecraft version; the build list belongs to it.
-    pub fn select_mc(&mut self, mc: String) {
-        self.selected_mc = Some(mc);
+    pub fn select_mc(&mut self, mc: &str) {
+        self.selected_mc = Some(mc.to_string());
         self.selected_build = None;
         self.builds.clear();
         self.builds_for = None;
@@ -175,6 +181,7 @@ impl VersionsState {
                 self.busy = false;
                 self.progress = (0, None);
                 self.staged = Some(target);
+                self.acknowledge_world_change = false;
                 self.error = None;
             }
             VersionsEvent::Installed {
@@ -186,6 +193,7 @@ impl VersionsState {
                 self.progress = (0, None);
                 self.installed = Some(target);
                 self.staged = None;
+                self.acknowledge_world_change = false;
                 self.error = None;
             }
             VersionsEvent::Cancelled => {
@@ -221,6 +229,310 @@ pub fn visible_builds(builds: &[Build], show_experimental: bool) -> Vec<&Build> 
     } else {
         builds.iter().filter(|b| b.channel.is_stable()).collect()
     }
+}
+
+/// The Versions tab: header chips, version/build panes, safety gate and the
+/// primary action. Pure render — every side effect goes through `commands`.
+pub fn versions_tab(
+    ui: &mut egui::Ui,
+    state: &mut VersionsState,
+    engine_state: ServerState,
+    commands: &mut Vec<EngineCmd>,
+) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            theme::card().show(ui, |ui| {
+                ui.label(RichText::new("Versions").size(18.0).strong());
+                ui.add_space(6.0);
+
+                // --- header row ------------------------------------------------
+                ui.horizontal(|ui| {
+                    let current = match &state.installed {
+                        Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
+                        Some(t) => format!("{} (build unknown)", t.mc),
+                        None => "unknown".to_string(),
+                    };
+                    theme::chip(ui, "CURRENT TARGET", current);
+                    if let Some(s) = &state.staged {
+                        theme::chip(
+                            ui,
+                            "STAGED",
+                            format!("Paper {} build {}", s.mc, s.build),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+
+                // --- staged banner + cancel -------------------------------------
+                if let Some(s) = &state.staged {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Staged: Paper {} build {} — applies on next start/restart",
+                                s.mc, s.build
+                            ))
+                            .color(theme::ACCENT_SOFT),
+                        );
+                        if ui
+                            .add_enabled(!state.busy, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            commands.push(EngineCmd::Versions(VersionsCmd::CancelStaged));
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                if let Some(err) = &state.error {
+                    ui.label(RichText::new(err.as_str()).color(theme::RED));
+                    ui.add_space(6.0);
+                }
+
+                // --- two panes ---------------------------------------------------
+                ui.horizontal_top(|ui| {
+                    // Left: versions, grouped newest-first.
+                    ui.vertical(|ui| {
+                        ui.set_width(220.0);
+                        theme::caption(ui, "MINECRAFT VERSIONS");
+                        ui.add_space(4.0);
+                        if state.groups.is_empty() {
+                            ui.label(
+                                RichText::new("Loading version list…").color(theme::MUTED),
+                            );
+                        }
+                        // Defer the selection until after the immutable walk.
+                        let mut clicked: Option<String> = None;
+                        for group in &state.groups {
+                            ui.label(
+                                RichText::new(group.major.as_str())
+                                    .strong()
+                                    .color(theme::MUTED),
+                            );
+                            for version in &group.versions {
+                                if !state.show_experimental && is_experimental_version(version) {
+                                    continue;
+                                }
+                                let selected =
+                                    state.selected_mc.as_deref() == Some(version.as_str());
+                                let installed_here = state
+                                    .installed
+                                    .as_ref()
+                                    .is_some_and(|t| t.mc.as_str() == version.as_str());
+                                let label = if installed_here {
+                                    RichText::new(format!("● {version}")).color(theme::GREEN)
+                                } else {
+                                    RichText::new(version.as_str())
+                                };
+                                if ui.selectable_label(selected, label).clicked() && !selected {
+                                    clicked = Some(version.clone());
+                                }
+                            }
+                        }
+                        if let Some(mc) = clicked {
+                            state.select_mc(&mc);
+                        }
+                    });
+
+                    ui.separator();
+
+                    // Right: builds for the selected version.
+                    ui.vertical(|ui| {
+                        let toggled = ui.checkbox(
+                            &mut state.show_experimental,
+                            "Show experimental builds",
+                        );
+                        if toggled.changed() {
+                            // The recommended/visible set changes in place.
+                            ui.ctx().request_repaint();
+                        }
+                        ui.add_space(6.0);
+
+                        if state.selected_mc.is_none() {
+                            ui.label(
+                                RichText::new("Pick a Minecraft version on the left.")
+                                    .color(theme::MUTED),
+                            );
+                            return;
+                        }
+
+                        // Clone out of the borrow so the rows can mutate the
+                        // selection while they exist.
+                        let builds: Vec<Build> =
+                            visible_builds(&state.builds, state.show_experimental)
+                                .into_iter()
+                                .cloned()
+                                .collect();
+                        if builds.is_empty() {
+                            ui.label(
+                                RichText::new("Loading builds…").color(theme::MUTED),
+                            );
+                            return;
+                        }
+
+                        let recommended = latest_stable(&state.builds).map(|b| b.id);
+                        let selected_mc = state.selected_mc.clone().unwrap_or_default();
+                        for build in &builds {
+                            let is_selected = state.selected_build == Some(build.id);
+                            let is_current = state
+                                .installed
+                                .as_ref()
+                                .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
+                            let is_staged = state
+                                .staged
+                                .as_ref()
+                                .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
+
+                            let mut job = egui::text::LayoutJob::default();
+                            let plain = egui::TextFormat::default();
+                            let muted = egui::TextFormat {
+                                color: theme::MUTED,
+                                ..egui::TextFormat::default()
+                            };
+                            job.append(
+                                &format!("build {}  ", build.id),
+                                0.0,
+                                egui::TextFormat {
+                                    color: theme::TEXT,
+                                    ..egui::TextFormat::default()
+                                },
+                            );
+                            let channel_color = match build.channel {
+                                crate::versions::Channel::Stable => theme::GREEN,
+                                crate::versions::Channel::Beta => theme::AMBER,
+                                crate::versions::Channel::Alpha => theme::PURPLE,
+                                crate::versions::Channel::Unknown => theme::MUTED,
+                            };
+                            job.append(
+                                build.channel.label(),
+                                0.0,
+                                egui::TextFormat {
+                                    color: channel_color,
+                                    ..egui::TextFormat::default()
+                                },
+                            );
+                            if !build.published.is_empty() {
+                                let date = &build.published;
+                                let date = if date.len() >= 10 {
+                                    &date[..10]
+                                } else {
+                                    date.as_str()
+                                };
+                                job.append(&format!("  {date}"), 0.0, muted.clone());
+                            }
+                            job.append(
+                                &format!("  {:.1} MiB", build.size as f64 / 1_048_576.0),
+                                0.0,
+                                muted.clone(),
+                            );
+                            if recommended == Some(build.id) {
+                                job.append(
+                                    "  RECOMMENDED",
+                                    0.0,
+                                    egui::TextFormat {
+                                        color: theme::ACCENT,
+                                        ..plain.clone()
+                                    },
+                                );
+                            }
+                            if is_current {
+                                job.append(
+                                    "  CURRENT",
+                                    0.0,
+                                    egui::TextFormat {
+                                        color: theme::GREEN,
+                                        ..plain.clone()
+                                    },
+                                );
+                            }
+                            if is_staged {
+                                job.append(
+                                    "  STAGED",
+                                    0.0,
+                                    egui::TextFormat {
+                                        color: theme::AMBER,
+                                        ..plain.clone()
+                                    },
+                                );
+                            }
+
+                            let response = ui.selectable_label(is_selected, job);
+                            if response.clicked() {
+                                state.selected_build = Some(build.id);
+                                state.acknowledge_world_change = false;
+                            }
+                        }
+                    });
+                });
+
+                // --- footer: safety gate + primary action ------------------------
+                ui.add_space(10.0);
+                if let Some(target) = state.selected_target() {
+                    if state.requires_ack() {
+                        let direction = state
+                            .installed
+                            .as_ref()
+                            .map(|i| direction_from_order(&state.groups, &target.mc, &i.mc))
+                            .unwrap_or(WorldChange::Unknown);
+                        let warning = match direction {
+                            WorldChange::Upgrade => {
+                                "Worlds will be upgraded to the new format and cannot be downgraded"
+                            }
+                            WorldChange::Downgrade => {
+                                "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
+                            }
+                            WorldChange::Same => {
+                                "Current world version is unknown; confirm before installing"
+                            }
+                            WorldChange::Unknown => {
+                                "Current world version is unknown; confirm before installing"
+                            }
+                        };
+                        ui.colored_label(theme::AMBER, warning);
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut state.acknowledge_world_change, "I understand");
+                        ui.add_space(6.0);
+                    }
+
+                    let cmd = state.primary_command(engine_state);
+                    let label = if engine_state == ServerState::Offline {
+                        "Install"
+                    } else {
+                        "Stage"
+                    };
+                    if ui
+                        .add_enabled(cmd.is_some(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        if let Some(cmd) = cmd {
+                            commands.push(EngineCmd::Versions(cmd));
+                        }
+                    }
+                }
+
+                if state.busy {
+                    ui.add_space(8.0);
+                    let (downloaded, total) = state.progress;
+                    match total {
+                        Some(total) if total > 0 => {
+                            ui.add(
+                                egui::ProgressBar::new(downloaded as f32 / total as f32)
+                                    .show_percentage(),
+                            );
+                        }
+                        _ => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new());
+                                ui.label(format!(
+                                    "{:.1} MiB downloaded",
+                                    downloaded as f64 / 1_048_576.0
+                                ));
+                            });
+                        }
+                    }
+                }
+            });
+        });
 }
 
 #[cfg(test)]
@@ -339,6 +651,26 @@ mod tests {
         ];
         assert_eq!(visible_builds(&builds, false).len(), 1);
         assert_eq!(visible_builds(&builds, true).len(), 2);
+    }
+
+    #[test]
+    fn versions_tab_renders_headless_with_targets_and_builds() {
+        let ctx = egui::Context::default();
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![VersionGroup {
+            major: "1.21".into(),
+            versions: vec!["1.21.11".into()],
+        }];
+        state.builds_for = Some("1.21.11".into());
+        state.installed = Some(target("1.21.11", 132));
+        state.staged = Some(target("1.21.11", 134));
+        state.acknowledge_world_change = true;
+        let mut commands = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        output.drop_without_applying_deltas();
+        assert!(commands.is_empty(), "a headless frame clicks nothing");
     }
 
     fn build(id: u64) -> Build {

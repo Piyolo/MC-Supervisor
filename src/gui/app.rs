@@ -126,6 +126,10 @@ impl App {
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
                 WorkerMsg::Error(err) => self.alert = Some(err),
                 WorkerMsg::Versions(ev) => {
+                    let refresh_targets = matches!(
+                        ev,
+                        VersionsEvent::Staged { .. } | VersionsEvent::Installed { .. }
+                    );
                     // The header follows the real jar, not just the config.
                     if let VersionsEvent::Targets {
                         installed: Some(t), ..
@@ -137,6 +141,13 @@ impl App {
                         self.dashboard.minecraft_version = target.mc.clone();
                     }
                     self.dashboard.versions.on_event(ev);
+                    // A successful job re-reads the targets from disk so the
+                    // header/chips reflect what is actually installed.
+                    if refresh_targets {
+                        let _ = self.handles.cmds.send(EngineCmd::Versions(
+                            super::worker::VersionsCmd::RefreshTargets,
+                        ));
+                    }
                 }
             }
         }
@@ -326,8 +337,18 @@ impl App {
                         self.alert = Some("Engine worker is not running".to_string());
                     }
                 }
-                // Task 6 replaces this with the real versions_tab renderer.
-                dashboard::placeholder(ui, dashboard::Tab::Versions, &self.dashboard);
+                let mut commands = Vec::new();
+                dashboard::versions_tab(
+                    ui,
+                    &mut self.dashboard.versions,
+                    engine_state,
+                    &mut commands,
+                );
+                for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
             }
             tab => dashboard::placeholder(ui, tab, &self.dashboard),
         }
