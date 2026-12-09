@@ -230,6 +230,16 @@ pub fn visible_builds(builds: &[Build], show_experimental: bool) -> Vec<&Build> 
     }
 }
 
+/// Human label for a staged jar: `Paper <mc> build <n>`, or the spec's
+/// wording when the staged jar has no sidecar to identify it.
+fn staged_label(s: &Target) -> String {
+    if s.build > 0 {
+        format!("Paper {} build {}", s.mc, s.build)
+    } else {
+        "staged jar (unknown target)".to_string()
+    }
+}
+
 /// The Versions tab: header chips, version/build panes, safety gate and the
 /// primary action. Pure render — every side effect goes through `commands`.
 pub fn versions_tab(
@@ -254,11 +264,7 @@ pub fn versions_tab(
                     };
                     theme::chip(ui, "CURRENT TARGET", current);
                     if let Some(s) = &state.staged {
-                        theme::chip(
-                            ui,
-                            "STAGED",
-                            format!("Paper {} build {}", s.mc, s.build),
-                        );
+                        theme::chip(ui, "STAGED", staged_label(s));
                     }
                 });
                 ui.add_space(6.0);
@@ -268,8 +274,8 @@ pub fn versions_tab(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Staged: Paper {} build {} — applies on next start/restart",
-                                s.mc, s.build
+                                "Staged: {} — applies on next start/restart",
+                                staged_label(s)
                             ))
                             .color(theme::ACCENT_SOFT),
                         );

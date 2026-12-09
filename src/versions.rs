@@ -1090,6 +1090,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cross_format_stage_without_ack_is_refused_and_stages_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let old = test_jar(&tmp.path().join("old"), "1.21.11", 4671);
+        std::fs::copy(&old, cfg.server_dir.join("server.jar")).unwrap();
+        let new = test_jar(&tmp.path().join("new"), "26.4", 4700);
+        let target = target_for(&new, "26.4", 53);
+
+        let err = stage_from_file(&cfg, &target, &new, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("world format"), "{err}");
+        assert!(!cfg.updates_dir.join("server.jar").exists());
+        assert!(!staged_sidecar_path(&cfg).exists());
+
+        // With the acknowledgement the same stage succeeds.
+        stage_from_file(&cfg, &target, &new, true).unwrap();
+        assert!(read_staged(&cfg).is_some());
+    }
+
+    #[test]
     fn equal_world_version_across_mc_versions_needs_no_ack() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = cfg_in(tmp.path());
