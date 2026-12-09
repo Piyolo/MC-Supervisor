@@ -12,10 +12,13 @@ use crate::config::Config;
 use crate::process::{LogLine, ServerState, Supervisor, Telemetry};
 use crate::server_files;
 use crate::validation::{self, Report};
+use crate::versions::{self, Build, BuildSource, PaperSource, Target, VersionGroup, WorldChange};
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, watch};
 
@@ -49,6 +52,8 @@ pub enum EngineCmd {
     FetchLists,
     /// Re-read the current state; answered with `Info(state)`.
     RefreshState,
+    /// Versions operations (browse, install, stage, cancel).
+    Versions(VersionsCmd),
 }
 
 /// Results flowing worker → GUI. Not every command produces one: successful
@@ -66,6 +71,65 @@ pub enum WorkerMsg {
     },
     Info(String),
     Error(String),
+    /// Versions-tab job outcomes.
+    Versions(VersionsEvent),
+}
+
+/// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
+/// time); fetches are read-only and free to run alongside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionsCmd {
+    /// Fetch the project's version list for the sidebar.
+    FetchVersions,
+    /// Fetch the build list for one selected Minecraft version.
+    FetchBuilds { mc: String },
+    /// Re-read the installed/staged targets from disk.
+    RefreshTargets,
+    /// Download and verify `target`, then stage it (server may be running).
+    Stage {
+        target: Target,
+        acknowledge_world_change: bool,
+    },
+    /// Download, verify and swap in immediately (server must be OFFLINE).
+    Install {
+        target: Target,
+        acknowledge_world_change: bool,
+    },
+    /// Drop the staged jar.
+    CancelStaged,
+}
+
+/// Events flowing back to the Versions tab. The tab clears its busy state on
+/// `Staged`/`Installed`/`Failed`.
+#[derive(Debug)]
+pub enum VersionsEvent {
+    Versions(Vec<VersionGroup>),
+    Builds {
+        mc: String,
+        builds: Vec<Build>,
+    },
+    Targets {
+        installed: Option<Target>,
+        staged: Option<Target>,
+    },
+    /// A guarded download job has started.
+    Started {
+        target: Target,
+    },
+    Progress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Staged {
+        target: Target,
+    },
+    Installed {
+        target: Target,
+        world_change: WorldChange,
+        backup: Option<PathBuf>,
+    },
+    Cancelled,
+    Failed(String),
 }
 
 /// Everything the GUI side of the bridge needs. Dropping it (specifically
@@ -103,9 +167,7 @@ pub fn spawn(cfg: Config, ctx: egui::Context) -> WorkerHandles {
         .spawn(move || run(cfg, thread_ctx, cmd_rx, msg_tx, ready_tx))
         .expect("failed to spawn the engine worker thread");
 
-    let (state, telemetry, logs) = ready_rx
-        .recv()
-        .expect("engine worker died during startup");
+    let (state, telemetry, logs) = ready_rx.recv().expect("engine worker died during startup");
     WorkerHandles {
         cmds: cmd_tx,
         msgs: msg_rx,
@@ -140,13 +202,18 @@ fn run(
     // handed to the GUI) both see every line — broadcast semantics.
     runtime.spawn(forward_logs(sup.subscribe_logs(), ctx.clone()));
 
-    let _ = ready_tx.send((sup.state_watch(), sup.telemetry_watch(), sup.subscribe_logs()));
+    let _ = ready_tx.send((
+        sup.state_watch(),
+        sup.telemetry_watch(),
+        sup.subscribe_logs(),
+    ));
     drop(ready_tx);
 
     // Blocking command loop: the channel close (GUI dropped `cmds`) ends it,
     // then `runtime` and `sup` drop and the thread exits.
+    let jobs = Arc::new(JobGuard::default());
     while let Ok(cmd) = cmd_rx.recv() {
-        let msg = handle(&runtime, &sup, cmd);
+        let msg = handle(&runtime, &sup, cmd, &jobs, &ctx, &msg_tx);
         // The GUI may have dropped its receiver — a missing listener is not
         // a reason to die mid-command.
         if let Some(msg) = msg {
@@ -157,11 +224,15 @@ fn run(
 }
 
 /// Handle one command. `None` means "nothing to tell the GUI" (successful
-/// lifecycle/raw commands — their effect shows up in the watch channels).
+/// lifecycle/raw commands — their effect shows up in the watch channels,
+/// spawned version jobs — they report through `msg_tx` as they progress).
 fn handle(
     runtime: &tokio::runtime::Runtime,
     sup: &Arc<Supervisor>,
     cmd: EngineCmd,
+    jobs: &Arc<JobGuard>,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
 ) -> Option<WorkerMsg> {
     match cmd {
         // Blocking work runs straight on this thread — it owns the runtime,
@@ -181,6 +252,34 @@ fn handle(
             banned: server_files::banned_players(&sup.config().server_dir),
         }),
         EngineCmd::RefreshState => Some(WorkerMsg::Info(sup.state().to_string())),
+
+        // Versions: fast local work (cancel, targets) runs inline; fetches
+        // and downloads are spawned so this loop keeps serving Cancel and
+        // lifecycle commands while a job runs. Every outcome is a
+        // `WorkerMsg::Versions`, so these arms report nothing directly.
+        EngineCmd::Versions(cmd) => {
+            match cmd {
+                VersionsCmd::CancelStaged => match versions::cancel_staged(sup.config()) {
+                    Ok(()) => {
+                        let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Cancelled));
+                    }
+                    Err(e) => {
+                        let _ =
+                            msg_tx.send(WorkerMsg::Versions(VersionsEvent::Failed(e.to_string())));
+                    }
+                },
+                VersionsCmd::RefreshTargets => {
+                    let cfg = sup.config();
+                    let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Targets {
+                        installed: versions::read_installed(cfg),
+                        staged: versions::read_staged(cfg),
+                    }));
+                }
+                other => start_versions_job(runtime, sup, other, jobs, ctx, msg_tx),
+            }
+            ctx.request_repaint();
+            None
+        }
 
         // Async engine calls: block this thread (never the GUI's).
         EngineCmd::Lifecycle(l) => runtime
@@ -227,5 +326,315 @@ async fn forward_logs(mut logs: broadcast::Receiver<LogLine>, ctx: egui::Context
             }
         }
         ctx.request_repaint();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Versions jobs
+// ---------------------------------------------------------------------------
+
+/// At most one Versions job (fetch / download) runs at a time. `try_acquire`
+/// hands out a ticket whose `Drop` frees the slot.
+#[derive(Default)]
+struct JobGuard {
+    busy: Arc<AtomicBool>,
+}
+
+impl JobGuard {
+    fn try_acquire(&self) -> Option<JobTicket> {
+        self.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| JobTicket {
+                busy: Arc::clone(&self.busy),
+            })
+    }
+}
+
+struct JobTicket {
+    busy: Arc<AtomicBool>,
+}
+
+impl Drop for JobTicket {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Progress throttle: the final event (`downloaded == total`, some bytes
+/// actually downloaded) always emits, otherwise at most one event per 250 ms
+/// so the GUI isn't flooded per network chunk.
+fn should_emit(last: Option<Instant>, now: Instant, downloaded: u64, total: Option<u64>) -> bool {
+    if downloaded > 0 && total == Some(downloaded) {
+        return true;
+    }
+    match last {
+        None => true,
+        Some(t) => now.duration_since(t) >= Duration::from_millis(250),
+    }
+}
+
+/// Install-now is only ever dispatched while the server is stopped; every
+/// other state must Stage instead.
+fn install_refusal(state: ServerState) -> Option<&'static str> {
+    match state {
+        ServerState::Offline => None,
+        ServerState::Starting => {
+            Some("the server is starting — Stage this build instead, or wait until it is OFFLINE")
+        }
+        ServerState::Online | ServerState::Paused | ServerState::Draining => {
+            Some("the server is running — Stage this build instead, or stop it to install now")
+        }
+    }
+}
+
+/// Validate + spawn a versions job on the runtime. Refusals are reported as
+/// `Failed`; every outcome travels back through `msg_tx`.
+fn start_versions_job(
+    runtime: &tokio::runtime::Runtime,
+    sup: &Arc<Supervisor>,
+    cmd: VersionsCmd,
+    jobs: &Arc<JobGuard>,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) {
+    let send = |ev: VersionsEvent| {
+        let _ = msg_tx.send(WorkerMsg::Versions(ev));
+        ctx.request_repaint();
+    };
+
+    // Downloads are mutually exclusive and install-only-while-offline; plain
+    // fetches are read-only and run freely alongside.
+    let mut ticket: Option<JobTicket> = None;
+    match &cmd {
+        VersionsCmd::Stage { target, .. } => {
+            let Some(t) = jobs.try_acquire() else {
+                send(VersionsEvent::Failed(
+                    "another install/stage job is already running — wait for it to finish".into(),
+                ));
+                return;
+            };
+            ticket = Some(t);
+            send(VersionsEvent::Started {
+                target: target.clone(),
+            });
+        }
+        VersionsCmd::Install {
+            target,
+            acknowledge_world_change: _,
+        } => {
+            if let Some(reason) = install_refusal(sup.state()) {
+                send(VersionsEvent::Failed(reason.into()));
+                return;
+            }
+            let Some(t) = jobs.try_acquire() else {
+                send(VersionsEvent::Failed(
+                    "another install/stage job is already running — wait for it to finish".into(),
+                ));
+                return;
+            };
+            ticket = Some(t);
+            send(VersionsEvent::Started {
+                target: target.clone(),
+            });
+        }
+        _ => {}
+    }
+
+    let sup = Arc::clone(sup);
+    let ctx = ctx.clone();
+    let msg_tx = msg_tx.clone();
+    runtime.spawn(async move {
+        // Held for the whole task; dropping it frees the guard.
+        let _ticket = ticket;
+        run_versions_job(&sup, cmd, &msg_tx, &ctx).await;
+    });
+}
+
+/// Body of a versions job: API fetch or verified download + stage/install.
+async fn run_versions_job(
+    sup: &Arc<Supervisor>,
+    cmd: VersionsCmd,
+    tx: &mpsc::Sender<WorkerMsg>,
+    ctx: &egui::Context,
+) {
+    let send = |ev: VersionsEvent| {
+        let _ = tx.send(WorkerMsg::Versions(ev));
+        ctx.request_repaint();
+    };
+    let cfg = sup.config().clone();
+
+    match cmd {
+        VersionsCmd::FetchVersions => {
+            let source = match PaperSource::new(cfg.paper_project.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    send(VersionsEvent::Failed(e.to_string()));
+                    return;
+                }
+            };
+            match BuildSource::versions(&source).await {
+                Ok(groups) => send(VersionsEvent::Versions(groups)),
+                Err(e) => send(VersionsEvent::Failed(e.to_string())),
+            }
+        }
+
+        VersionsCmd::FetchBuilds { mc } => {
+            let source = match PaperSource::new(cfg.paper_project.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    send(VersionsEvent::Failed(e.to_string()));
+                    return;
+                }
+            };
+            match BuildSource::builds(&source, &mc).await {
+                Ok(builds) => send(VersionsEvent::Builds { mc, builds }),
+                Err(e) => send(VersionsEvent::Failed(e.to_string())),
+            }
+        }
+
+        VersionsCmd::Stage {
+            target,
+            acknowledge_world_change,
+        } => {
+            let source = match PaperSource::new(target.project.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    send(VersionsEvent::Failed(e.to_string()));
+                    return;
+                }
+            };
+            let mut last: Option<Instant> = None;
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let mut progress = move |downloaded: u64, total: Option<u64>| {
+                if should_emit(last, Instant::now(), downloaded, total) {
+                    last = Some(Instant::now());
+                    let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::Progress {
+                        downloaded,
+                        total,
+                    }));
+                    ctx_p.request_repaint();
+                }
+            };
+            match versions::stage(
+                &cfg,
+                &source,
+                &target,
+                acknowledge_world_change,
+                &mut progress,
+            )
+            .await
+            {
+                Ok(_) => send(VersionsEvent::Staged { target }),
+                Err(e) => send(VersionsEvent::Failed(e.to_string())),
+            }
+        }
+
+        VersionsCmd::Install {
+            target,
+            acknowledge_world_change,
+        } => {
+            // Re-verify: the state may have changed since the click.
+            if let Some(reason) = install_refusal(sup.state()) {
+                send(VersionsEvent::Failed(reason.into()));
+                return;
+            }
+            let source = match PaperSource::new(target.project.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    send(VersionsEvent::Failed(e.to_string()));
+                    return;
+                }
+            };
+            let mut last: Option<Instant> = None;
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let mut progress = move |downloaded: u64, total: Option<u64>| {
+                if should_emit(last, Instant::now(), downloaded, total) {
+                    last = Some(Instant::now());
+                    let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::Progress {
+                        downloaded,
+                        total,
+                    }));
+                    ctx_p.request_repaint();
+                }
+            };
+            match versions::install_now(
+                &cfg,
+                &source,
+                &target,
+                acknowledge_world_change,
+                &mut progress,
+            )
+            .await
+            {
+                Ok(installed) => send(VersionsEvent::Installed {
+                    target,
+                    world_change: installed.world_change,
+                    backup: installed.backup,
+                }),
+                Err(e) => send(VersionsEvent::Failed(e.to_string())),
+            }
+        }
+
+        // Handled inline in `handle` — they never reach the spawned job.
+        VersionsCmd::RefreshTargets | VersionsCmd::CancelStaged => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_one_version_job_runs_at_a_time() {
+        let jobs = JobGuard::default();
+        let first = jobs.try_acquire().expect("first job");
+        assert!(jobs.try_acquire().is_none(), "second job must be refused");
+        drop(first);
+        assert!(jobs.try_acquire().is_some(), "ticket drop frees the slot");
+    }
+
+    #[test]
+    fn progress_is_throttled_but_the_final_event_always_emits() {
+        let t0 = Instant::now();
+        assert!(should_emit(None, t0, 0, Some(100)));
+        assert!(!should_emit(
+            Some(t0),
+            t0 + Duration::from_millis(100),
+            10,
+            Some(100)
+        ));
+        assert!(should_emit(
+            Some(t0),
+            t0 + Duration::from_millis(300),
+            30,
+            Some(100)
+        ));
+        assert!(should_emit(
+            Some(t0),
+            t0 + Duration::from_millis(10),
+            100,
+            Some(100)
+        ));
+    }
+
+    #[test]
+    fn install_is_only_dispatched_while_offline() {
+        assert!(install_refusal(ServerState::Offline).is_none());
+        for state in [
+            ServerState::Starting,
+            ServerState::Online,
+            ServerState::Paused,
+            ServerState::Draining,
+        ] {
+            assert!(install_refusal(state).is_some(), "{state:?}");
+        }
     }
 }

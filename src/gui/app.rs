@@ -124,6 +124,8 @@ impl App {
                 // Transient status line under the control bar (ruling 6).
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
                 WorkerMsg::Error(err) => self.alert = Some(err),
+                // Wired to DashboardState.versions in Task 5.
+                WorkerMsg::Versions(_) => {}
             }
         }
     }

@@ -90,6 +90,7 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Info(_) => continue,
             WorkerMsg::Error(e) => panic!("validation error: {e}"),
             WorkerMsg::Lists { .. } => continue,
+            WorkerMsg::Versions(_) => continue,
         }
     };
     assert!(
@@ -119,6 +120,7 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Info(_) => continue,
             WorkerMsg::Error(e) => panic!("lists error: {e}"),
             WorkerMsg::Validation(_) => continue,
+            WorkerMsg::Versions(_) => continue,
         }
     };
     println!(
@@ -138,7 +140,11 @@ fn live_validate_start_command_stop() {
 
     // 3b. Tunnel agent auto-detected in the server folder and started with
     //     the server (bounded batch).
-    wait_for_log(&mut handles, "[playit] agent started", Duration::from_secs(15));
+    wait_for_log(
+        &mut handles,
+        "[playit] agent started",
+        Duration::from_secs(15),
+    );
     println!("playit: agent started");
 
     // 3c. Double-start guard: a second Start while running must be rejected.
@@ -149,7 +155,10 @@ fn live_validate_start_command_stop() {
     let err = loop {
         match recv_msg(&handles, Duration::from_secs(10)) {
             WorkerMsg::Error(e) => break e,
-            WorkerMsg::Info(_) | WorkerMsg::Lists { .. } | WorkerMsg::Validation(_) => continue,
+            WorkerMsg::Info(_)
+            | WorkerMsg::Lists { .. }
+            | WorkerMsg::Validation(_)
+            | WorkerMsg::Versions(_) => continue,
         }
     };
     assert!(
@@ -179,7 +188,11 @@ fn live_validate_start_command_stop() {
     println!("state: OFFLINE");
 
     // 5b. The tunnel agent is stopped with the server, not left orphaned.
-    wait_for_log(&mut handles, "[playit] agent stopped", Duration::from_secs(15));
+    wait_for_log(
+        &mut handles,
+        "[playit] agent stopped",
+        Duration::from_secs(15),
+    );
     println!("playit: agent stopped");
 
     drop(handles);
