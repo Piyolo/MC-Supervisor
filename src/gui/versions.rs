@@ -76,6 +76,27 @@ impl VersionsState {
         self.acknowledge_world_change = false;
     }
 
+    /// Classify the builds pane from what actually arrived: only a response
+    /// that is still in flight may read as loading.
+    pub fn builds_pane(&self) -> BuildsPane {
+        let Some(mc) = self.selected_mc.as_deref() else {
+            return BuildsPane::Loading;
+        };
+        if self.builds_for.as_deref() != Some(mc) {
+            return BuildsPane::Loading;
+        }
+        if self.builds.is_empty() {
+            return BuildsPane::Empty;
+        }
+        if visible_builds(&self.builds, self.show_experimental).is_empty() {
+            BuildsPane::Filtered {
+                hidden: self.builds.len(),
+            }
+        } else {
+            BuildsPane::Ready
+        }
+    }
+
     /// The selected build as an installable target.
     pub fn selected_target(&self) -> Option<Target> {
         let mc = self.selected_mc.clone()?;
@@ -217,6 +238,21 @@ pub fn requires_ack(installed: Option<&Target>, mc: &str) -> bool {
         None => true,
         Some(installed) => installed.mc != mc,
     }
+}
+
+/// What the builds pane should say. Separates "still fetching" from
+/// "fetched but nothing visible" — the old UI rendered both as loading,
+/// so a version whose builds are all experimental looked stuck forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildsPane {
+    /// No response for the selected version yet.
+    Loading,
+    /// The response arrived; the version has no builds at all.
+    Empty,
+    /// The response arrived, but every build is hidden by the toggle.
+    Filtered { hidden: usize },
+    /// At least one build is visible.
+    Ready,
 }
 
 /// Builds the tab shows: everything, or stable-only (spec: experimental
@@ -361,6 +397,40 @@ pub fn versions_tab(
                             return;
                         }
 
+                        // Only a response still in flight may read as
+                        // loading; a filtered-out list must say so.
+                        match state.builds_pane() {
+                            BuildsPane::Loading => {
+                                ui.label(
+                                    RichText::new("Loading builds…").color(theme::MUTED),
+                                );
+                                return;
+                            }
+                            BuildsPane::Empty => {
+                                ui.label(
+                                    RichText::new("No builds published for this version.")
+                                        .color(theme::MUTED),
+                                );
+                                return;
+                            }
+                            BuildsPane::Filtered { hidden } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "All {hidden} builds for this version are \
+                                         experimental — none are stable yet."
+                                    ))
+                                    .color(theme::MUTED),
+                                );
+                                ui.add_space(4.0);
+                                if ui.button("Show experimental builds").clicked() {
+                                    state.show_experimental = true;
+                                    ui.ctx().request_repaint();
+                                }
+                                return;
+                            }
+                            BuildsPane::Ready => {}
+                        }
+
                         // Clone out of the borrow so the rows can mutate the
                         // selection while they exist.
                         let builds: Vec<Build> =
@@ -368,12 +438,6 @@ pub fn versions_tab(
                                 .into_iter()
                                 .cloned()
                                 .collect();
-                        if builds.is_empty() {
-                            ui.label(
-                                RichText::new("Loading builds…").color(theme::MUTED),
-                            );
-                            return;
-                        }
 
                         let recommended = latest_stable(&state.builds).map(|b| b.id);
                         let selected_mc = state.selected_mc.clone().unwrap_or_default();
@@ -569,6 +633,43 @@ mod tests {
             }],
             ..VersionsState::default()
         }
+    }
+
+    #[test]
+    fn builds_pane_separates_loading_from_filtered_and_empty() {
+        let mut state = VersionsState {
+            selected_mc: Some("26.4".into()),
+            ..VersionsState::default()
+        };
+        assert_eq!(state.builds_pane(), BuildsPane::Loading, "no response yet");
+
+        // The Fill response arrived, but every build is ALPHA and the
+        // experimental toggle is off: this must NOT read as "loading".
+        state.builds_for = Some("26.4".into());
+        state.builds = vec![
+            Build {
+                id: 4,
+                channel: Channel::Alpha,
+                ..build(4)
+            },
+            Build {
+                id: 3,
+                channel: Channel::Alpha,
+                ..build(3)
+            },
+        ];
+        assert_eq!(state.builds_pane(), BuildsPane::Filtered { hidden: 2 });
+
+        state.show_experimental = true;
+        assert_eq!(state.builds_pane(), BuildsPane::Ready);
+
+        state.show_experimental = false;
+        state.builds.clear();
+        assert_eq!(
+            state.builds_pane(),
+            BuildsPane::Empty,
+            "fetched, zero builds"
+        );
     }
 
     #[test]
