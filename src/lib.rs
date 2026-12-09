@@ -9,6 +9,7 @@ pub mod process;
 pub mod server_files;
 pub mod updater;
 pub mod validation;
+pub mod versions;
 
 pub use config::Config;
 pub use process::{LogLine, ServerState, Supervisor, Telemetry};

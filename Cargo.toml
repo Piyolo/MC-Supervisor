@@ -29,6 +29,7 @@ sha2 = "0.11"
 sysinfo = "0.40"
 tokio = { version = "1", features = ["full"] }
 toml = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [[bin]]
 name = "mc-supervisor-gui"
