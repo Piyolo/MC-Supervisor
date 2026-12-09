@@ -59,21 +59,14 @@ pub fn stage_plugin(cfg: &Config, src: &str) -> Result<String> {
         bail!("stage-plugin only accepts .jar files (got: {src})");
     }
 
-    let file_name = src_path
-        .file_name()
-        .context("cannot determine file name")?;
+    let file_name = src_path.file_name().context("cannot determine file name")?;
     let dest_dir = cfg.updates_plugins_dir();
     std::fs::create_dir_all(&dest_dir)
         .with_context(|| format!("cannot create {}", dest_dir.display()))?;
     let dest = dest_dir.join(file_name);
 
-    std::fs::copy(src_path, &dest).with_context(|| {
-        format!(
-            "failed to copy {} → {}",
-            src_path.display(),
-            dest.display()
-        )
-    })?;
+    std::fs::copy(src_path, &dest)
+        .with_context(|| format!("failed to copy {} → {}", src_path.display(), dest.display()))?;
 
     Ok(format!(
         "staged {} — will be installed into plugins/ on next restart",
@@ -158,17 +151,14 @@ pub async fn update_paper(cfg: &Config) -> Result<String> {
     let actual_sha = sha256_hex(&bytes);
     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
         println!("FAILED");
-        bail!(
-            "SHA-256 mismatch — expected {expected_sha}, got {actual_sha}. Download discarded."
-        );
+        bail!("SHA-256 mismatch — expected {expected_sha}, got {actual_sha}. Download discarded.");
     }
     println!("ok");
 
     std::fs::create_dir_all(&cfg.updates_dir)
         .with_context(|| format!("cannot create {}", cfg.updates_dir.display()))?;
     let dest = cfg.updates_dir.join(&cfg.jar_name);
-    std::fs::write(&dest, &bytes)
-        .with_context(|| format!("failed to write {}", dest.display()))?;
+    std::fs::write(&dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
 
     Ok(format!(
         "{jar_name} (build {build_id}, {} KiB) verified and staged as {} — applied on next restart",
@@ -188,6 +178,7 @@ pub fn apply_updates(cfg: &Config) -> Result<Vec<String>> {
 
     // 1) Server jar swap.
     let staged_jar = cfg.updates_dir.join(&cfg.jar_name);
+    let mut applied_msg: Option<String> = None;
     if staged_jar.is_file() {
         let live_jar = cfg.server_dir.join(&cfg.jar_name);
         if live_jar.is_file() {
@@ -199,16 +190,33 @@ pub fn apply_updates(cfg: &Config) -> Result<Vec<String>> {
                 std::fs::copy(&live_jar, &backup)?;
                 std::fs::remove_file(&live_jar)
             })?;
-            applied.push(format!(
-                "{} backed up → {}",
-                cfg.jar_name,
-                backup.display()
-            ));
+            applied.push(format!("{} backed up → {}", cfg.jar_name, backup.display()));
         }
         std::fs::copy(&staged_jar, &live_jar)
             .with_context(|| format!("failed to install {}", live_jar.display()))?;
         std::fs::remove_file(&staged_jar).ok();
+
+        // Promote the staged sidecar so the Versions tab reports the right
+        // target as soon as the jar has been swapped in.
+        let staged_meta = crate::versions::staged_sidecar_path(cfg);
+        if let Some(meta) = crate::versions::read_sidecar(&staged_meta) {
+            let applied = crate::versions::Sidecar {
+                stamped_at_unix: stamp(),
+                ..meta
+            };
+            crate::versions::write_sidecar(&crate::versions::installed_sidecar_path(cfg), &applied)
+                .context("failed to record the applied version")?;
+            let _ = std::fs::remove_file(&staged_meta);
+            applied_msg = Some(format!(
+                "applied {} {} build {}",
+                applied.project, applied.mc, applied.build
+            ));
+        }
+
         applied.push(format!("server jar updated → {}", live_jar.display()));
+        if let Some(msg) = applied_msg {
+            applied.push(msg);
+        }
     }
 
     // 2) Plugin jars.
@@ -232,14 +240,53 @@ pub fn apply_updates(cfg: &Config) -> Result<Vec<String>> {
             if !is_jar {
                 continue;
             }
-            let Some(name) = path.file_name() else { continue };
+            let Some(name) = path.file_name() else {
+                continue;
+            };
             let dest = plugins_dir.join(name);
-            std::fs::copy(&path, &dest)
-                .with_context(|| format!("failed to install {} → {}", path.display(), dest.display()))?;
+            std::fs::copy(&path, &dest).with_context(|| {
+                format!("failed to install {} → {}", path.display(), dest.display())
+            })?;
             std::fs::remove_file(&path).ok();
             applied.push(format!("plugin installed → {}", dest.display()));
         }
     }
 
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::versions::tests::{cfg_in, test_jar};
+
+    #[test]
+    fn apply_updates_promotes_staged_sidecar_to_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let old = test_jar(&tmp.path().join("old"), "1.21.11", 4671);
+        std::fs::copy(&old, cfg.server_dir.join("server.jar")).unwrap();
+        let new = test_jar(&tmp.path().join("new"), "1.21.11", 4671);
+        let target = crate::versions::Target {
+            project: "paper".into(),
+            mc: "1.21.11".into(),
+            build: 133,
+            channel: crate::versions::Channel::Stable,
+            sha256: crate::versions::sha256_file(&new).unwrap(),
+        };
+        crate::versions::stage_from_file(&cfg, &target, &new, false).unwrap();
+
+        let applied = apply_updates(&cfg).unwrap();
+        assert!(cfg.updates_dir.join("installed.json").exists());
+        assert!(!cfg.updates_dir.join("staged.json").exists());
+        assert_eq!(
+            std::fs::read(cfg.server_dir.join("server.jar")).unwrap(),
+            std::fs::read(&new).unwrap()
+        );
+        assert!(
+            applied.iter().any(|a| a.contains("build 133")),
+            "{applied:?}"
+        );
+    }
 }

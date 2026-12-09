@@ -263,7 +263,7 @@ pub fn installed_sidecar_path(cfg: &Config) -> PathBuf {
     cfg.updates_dir.join("installed.json")
 }
 
-fn sidecar_target(cfg: &Config, sidecar: Sidecar) -> Target {
+fn sidecar_target(sidecar: Sidecar) -> Target {
     Target {
         project: sidecar.project,
         mc: sidecar.mc,
@@ -286,7 +286,7 @@ fn jar_target(cfg: &Config, version: JarVersion) -> Target {
 /// Target of a staged jar: sidecar first, then the jar itself.
 pub fn read_staged(cfg: &Config) -> Option<Target> {
     if let Some(sidecar) = read_sidecar(&staged_sidecar_path(cfg)) {
-        return Some(sidecar_target(cfg, sidecar));
+        return Some(sidecar_target(sidecar));
     }
     let jar = cfg.updates_dir.join(&cfg.jar_name);
     if jar.is_file() {
@@ -301,7 +301,7 @@ pub fn read_staged(cfg: &Config) -> Option<Target> {
 /// `version_history.json`, then "unknown".
 pub fn read_installed(cfg: &Config) -> Option<Target> {
     if let Some(sidecar) = read_sidecar(&installed_sidecar_path(cfg)) {
-        return Some(sidecar_target(cfg, sidecar));
+        return Some(sidecar_target(sidecar));
     }
     let jar = cfg.server_dir.join(&cfg.jar_name);
     let from_jar = read_jar_version(&jar);
@@ -369,6 +369,309 @@ pub fn parse_version_history(text: &str) -> Option<(String, u64)> {
 }
 
 // ---------------------------------------------------------------------------
+// Stage / install / cancel
+// ---------------------------------------------------------------------------
+
+use sha2::{Digest, Sha256};
+use std::io::{BufWriter, Read, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A jar ready to be applied on the next start/restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub target: Target,
+    pub path: PathBuf,
+}
+
+/// A jar swapped into the live server directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub target: Target,
+    pub world_change: WorldChange,
+    pub backup: Option<PathBuf>,
+}
+
+fn hex(out: impl AsRef<[u8]>) -> String {
+    let out = out.as_ref();
+    let mut s = String::with_capacity(out.len() * 2);
+    for b in out {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).context("failed to hash file")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex(hasher.finalize()))
+}
+
+/// Two-layer world gate for both staging and installing: only a *known*
+/// differing format is refused. An unknown current format is the UI's job —
+/// the tab requires acknowledgement before it dispatches anything.
+/// Returns the change alongside the target's `version.json`.
+fn world_gate(
+    cfg: &Config,
+    src: &Path,
+    acknowledge_world_change: bool,
+) -> Result<(WorldChange, JarVersion)> {
+    let target_version = read_jar_version(src).context("downloaded jar has no version.json")?;
+    let installed = installed_version(cfg);
+    let change = world_change(installed.as_ref(), &target_version);
+    if matches!(change, WorldChange::Upgrade | WorldChange::Downgrade) && !acknowledge_world_change
+    {
+        bail!("the downloaded jar targets a different world format; confirm and retry");
+    }
+    Ok((change, target_version))
+}
+
+fn verify_hash(target: &Target, src: &Path) -> Result<()> {
+    let actual = sha256_file(src)?;
+    if !actual.eq_ignore_ascii_case(&target.sha256) {
+        bail!(
+            "SHA-256 mismatch — expected {}, got {actual}. Download discarded.",
+            target.sha256
+        );
+    }
+    Ok(())
+}
+
+/// Verify, apply the world gate, then place the jar in the staging area.
+pub fn stage_from_file(
+    cfg: &Config,
+    target: &Target,
+    src: &Path,
+    acknowledge_world_change: bool,
+) -> Result<Staged> {
+    verify_hash(target, src)?;
+    let (_, target_version) = world_gate(cfg, src, acknowledge_world_change)?;
+
+    std::fs::create_dir_all(&cfg.updates_dir)
+        .with_context(|| format!("cannot create {}", cfg.updates_dir.display()))?;
+    let dest = cfg.updates_dir.join(&cfg.jar_name);
+    std::fs::copy(src, &dest)
+        .map(|_| ())
+        .or_else(|_| std::fs::rename(src, &dest))
+        .with_context(|| format!("failed to stage {}", dest.display()))?;
+
+    let sidecar = Sidecar {
+        project: target.project.clone(),
+        mc: target.mc.clone(),
+        build: target.build,
+        channel: target.channel,
+        sha256: target.sha256.clone(),
+        world_version: target_version.world_version,
+        stamped_at_unix: now_unix(),
+    };
+    write_sidecar(&staged_sidecar_path(cfg), &sidecar)?;
+    Ok(Staged {
+        target: target.clone(),
+        path: dest,
+    })
+}
+
+/// Verify, apply the world gate, back up the live jar, swap the new one in.
+pub fn install_from_file(
+    cfg: &Config,
+    target: &Target,
+    src: &Path,
+    acknowledge_world_change: bool,
+) -> Result<Installed> {
+    verify_hash(target, src)?;
+    let (change, target_version) = world_gate(cfg, src, acknowledge_world_change)?;
+
+    let live = cfg.server_dir.join(&cfg.jar_name);
+    let mut backup = None;
+    if live.is_file() {
+        std::fs::create_dir_all(cfg.updates_backup_dir())
+            .with_context(|| format!("cannot create {}", cfg.updates_backup_dir().display()))?;
+        let dest = cfg
+            .updates_backup_dir()
+            .join(format!("{}.{}", cfg.jar_name, now_unix_millis()));
+        std::fs::rename(&live, &dest)
+            .or_else(|_| {
+                std::fs::copy(&live, &dest)?;
+                std::fs::remove_file(&live)
+            })
+            .with_context(|| format!("failed to back up {}", live.display()))?;
+        backup = Some(dest);
+    }
+    std::fs::create_dir_all(&cfg.server_dir)
+        .with_context(|| format!("cannot create {}", cfg.server_dir.display()))?;
+    std::fs::copy(src, &live).with_context(|| format!("failed to install {}", live.display()))?;
+
+    let sidecar = Sidecar {
+        project: target.project.clone(),
+        mc: target.mc.clone(),
+        build: target.build,
+        channel: target.channel,
+        sha256: target.sha256.clone(),
+        world_version: target_version.world_version,
+        stamped_at_unix: now_unix(),
+    };
+    write_sidecar(&installed_sidecar_path(cfg), &sidecar)?;
+
+    let _ = std::fs::remove_file(cfg.updates_dir.join(&cfg.jar_name));
+    let _ = std::fs::remove_file(staged_sidecar_path(cfg));
+
+    Ok(Installed {
+        target: target.clone(),
+        world_change: change,
+        backup,
+    })
+}
+
+/// Drop the staged jar and its sidecar. Missing files are not an error.
+pub fn cancel_staged(cfg: &Config) -> Result<()> {
+    let jar = cfg.updates_dir.join(&cfg.jar_name);
+    if let Err(e) = std::fs::remove_file(&jar) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| format!("failed to remove {}", jar.display()));
+        }
+    }
+    let sidecar = staged_sidecar_path(cfg);
+    if let Err(e) = std::fs::remove_file(&sidecar) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| format!("failed to remove {}", sidecar.display()));
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_build<C: BuildSource>(src: &C, target: &Target) -> Result<Build> {
+    let builds = src.builds(&target.mc).await?;
+    let build = builds
+        .into_iter()
+        .find(|b| b.id == target.build)
+        .with_context(|| {
+            format!(
+                "build {} is no longer published for {} {}",
+                target.build, target.project, target.mc
+            )
+        })?;
+    if !build.sha256.eq_ignore_ascii_case(&target.sha256) {
+        bail!(
+            "build {} checksum changed since it was listed (expected {}, got {})",
+            target.build,
+            target.sha256,
+            build.sha256
+        );
+    }
+    Ok(build)
+}
+
+async fn download_verified(
+    cfg: &Config,
+    url: &str,
+    expected_sha: &str,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(&cfg.updates_dir)
+        .with_context(|| format!("cannot create {}", cfg.updates_dir.display()))?;
+    let temp = cfg.updates_dir.join(format!(".tmp-{expected_sha}.jar"));
+    let result = download_to(&temp, url, expected_sha, progress).await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+async fn download_to(
+    path: &Path,
+    url: &str,
+    expected_sha: &str,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<PathBuf> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .user_agent("mc-supervisor (+local)")
+        .build()
+        .context("failed to build HTTP client")?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("download failed: {url}"))?;
+    if !resp.status().is_success() {
+        bail!("download failed with status {}", resp.status());
+    }
+    let total = resp.content_length();
+
+    let mut file = BufWriter::new(
+        std::fs::File::create(path).with_context(|| format!("cannot create {}", path.display()))?,
+    );
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    while let Some(chunk) = resp.chunk().await.context("failed to read download body")? {
+        hasher.update(&chunk);
+        file.write_all(&chunk).context("failed to write download")?;
+        downloaded += chunk.len() as u64;
+        progress(downloaded, total);
+    }
+    file.flush().context("failed to flush download")?;
+
+    let actual = hex(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha) {
+        bail!("SHA-256 mismatch — expected {expected_sha}, got {actual}. Download discarded.");
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Download the target build and stage it (applies on the next start).
+pub async fn stage<C: BuildSource>(
+    cfg: &Config,
+    src: &C,
+    target: &Target,
+    acknowledge_world_change: bool,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<Staged> {
+    let build = resolve_build(src, target).await?;
+    let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
+    let outcome = stage_from_file(cfg, target, &temp, acknowledge_world_change);
+    let _ = std::fs::remove_file(&temp);
+    outcome
+}
+
+/// Download the target build and swap it into the live jar (server OFFLINE).
+pub async fn install_now<C: BuildSource>(
+    cfg: &Config,
+    src: &C,
+    target: &Target,
+    acknowledge_world_change: bool,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<Installed> {
+    let build = resolve_build(src, target).await?;
+    let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
+    let outcome = install_from_file(cfg, target, &temp, acknowledge_world_change);
+    let _ = std::fs::remove_file(&temp);
+    outcome
+}
+
+// ---------------------------------------------------------------------------
 // Source
 // ---------------------------------------------------------------------------
 
@@ -430,7 +733,7 @@ impl BuildSource for PaperSource {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -557,6 +860,7 @@ mod tests {
 
     pub(crate) fn test_jar(dir: &Path, mc: &str, world_version: u32) -> PathBuf {
         use std::io::Write;
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(format!("fixture-{mc}-{world_version}.jar"));
         let file = std::fs::File::create(&path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
@@ -695,5 +999,132 @@ mod tests {
         );
         assert_eq!(parse_version_history("not json"), None);
         assert_eq!(parse_version_history(r#"{"currentVersion":"weird"}"#), None);
+    }
+
+    // -- Task 3: stage / install / cancel ---------------------------------
+
+    fn target_for(path: &Path, mc: &str, build: u64) -> Target {
+        Target {
+            project: "paper".into(),
+            mc: mc.into(),
+            build,
+            channel: Channel::Stable,
+            sha256: sha256_file(path).unwrap(),
+        }
+    }
+
+    #[test]
+    fn stage_from_file_writes_jar_and_sidecar_and_rejects_a_bad_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        let jar = test_jar(tmp.path(), "1.21.11", 4671);
+        let target = target_for(&jar, "1.21.11", 133);
+        let staged = stage_from_file(&cfg, &target, &jar, false).unwrap();
+        assert!(staged.path.ends_with("server.jar"));
+        assert!(read_staged(&cfg).is_some());
+        assert_eq!(read_staged(&cfg).unwrap().build, 133);
+
+        let bad = Target {
+            sha256: "deadbeef".into(),
+            ..target_for(&jar, "1.21.11", 134)
+        };
+        let err = stage_from_file(&cfg, &bad, &jar, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SHA-256"), "{err}");
+    }
+
+    #[test]
+    fn install_from_file_backs_up_swaps_and_writes_installed_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let old = test_jar(&tmp.path().join("old"), "1.21.11", 4671);
+        let old_bytes = std::fs::read(&old).unwrap();
+        std::fs::copy(&old, cfg.server_dir.join("server.jar")).unwrap();
+        let new = test_jar(&tmp.path().join("new"), "1.21.11", 4671);
+        let target = target_for(&new, "1.21.11", 133);
+
+        let out = install_from_file(&cfg, &target, &new, false).unwrap();
+        assert_eq!(out.world_change, WorldChange::Same);
+        let backup = out.backup.expect("backup");
+        assert_eq!(std::fs::read(backup).unwrap(), old_bytes);
+        assert_eq!(
+            std::fs::read(cfg.server_dir.join("server.jar")).unwrap(),
+            std::fs::read(&new).unwrap()
+        );
+        assert_eq!(read_installed(&cfg).unwrap().build, 133);
+        assert!(read_staged(&cfg).is_none());
+    }
+
+    #[test]
+    fn cross_format_install_without_ack_is_refused_and_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let old = test_jar(tmp.path(), "1.21.11", 4671);
+        let old_bytes = std::fs::read(&old).unwrap();
+        std::fs::copy(&old, cfg.server_dir.join("server.jar")).unwrap();
+        let new = test_jar(tmp.path(), "26.4", 4700);
+        let target = target_for(&new, "26.4", 53);
+
+        let err = install_from_file(&cfg, &target, &new, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("world format"), "{err}");
+        let stage_err = stage_from_file(&cfg, &target, &new, false)
+            .unwrap_err()
+            .to_string();
+        assert!(stage_err.contains("world format"), "{stage_err}");
+        assert_eq!(
+            std::fs::read(cfg.server_dir.join("server.jar")).unwrap(),
+            old_bytes
+        );
+        assert!(
+            !installed_sidecar_path(&cfg).exists(),
+            "no metadata written for a refused install"
+        );
+
+        let ok = install_from_file(&cfg, &target, &new, true).unwrap();
+        assert_eq!(ok.world_change, WorldChange::Upgrade);
+    }
+
+    #[test]
+    fn equal_world_version_across_mc_versions_needs_no_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let old = test_jar(tmp.path(), "1.21.11", 4671);
+        std::fs::copy(&old, cfg.server_dir.join("server.jar")).unwrap();
+        let new = test_jar(tmp.path(), "26.4", 4671);
+        let out = install_from_file(&cfg, &target_for(&new, "26.4", 53), &new, false).unwrap();
+        assert_eq!(out.world_change, WorldChange::Same);
+    }
+
+    #[test]
+    fn cancel_removes_staged_files_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        let jar = test_jar(tmp.path(), "1.21.11", 4671);
+        stage_from_file(&cfg, &target_for(&jar, "1.21.11", 133), &jar, false).unwrap();
+        cancel_staged(&cfg).unwrap();
+        assert!(read_staged(&cfg).is_none());
+        assert!(!cfg.updates_dir.join("server.jar").exists());
+        cancel_staged(&cfg).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_download_leaves_no_temp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        let mut progress = |_, _| {};
+        let err = download_verified(&cfg, "http://127.0.0.1:1/nope.jar", "aa", &mut progress).await;
+        assert!(err.is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&cfg.updates_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

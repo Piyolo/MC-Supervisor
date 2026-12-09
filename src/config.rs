@@ -92,8 +92,7 @@ pub struct Config {
 impl Config {
     /// Parse config text, resolving relative paths against `base_dir`.
     pub fn parse_toml(text: &str, base_dir: &Path) -> Result<Self> {
-        let mut cfg: Config =
-            toml::from_str(text).context("failed to parse supervisor.toml")?;
+        let mut cfg: Config = toml::from_str(text).context("failed to parse supervisor.toml")?;
         cfg.config_dir = base_dir.to_path_buf();
         cfg.resolve_paths(base_dir);
         Ok(cfg)
@@ -153,7 +152,7 @@ impl Config {
     }
 
     pub fn updates_backup_dir(&self) -> PathBuf {
-        self.updates_dir.join("backup")
+        self.updates_dir.join("backups")
     }
 
     /// Bare in-memory `Config` with the repo's defaults — used by the GUI
@@ -166,9 +165,7 @@ impl Config {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            });
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Config {
             server_name: default_server_name(),
             server_dir,
@@ -206,7 +203,11 @@ impl Config {
                 self.server_dir.join(p)
             });
         }
-        let name = if cfg!(windows) { "playit.exe" } else { "playit" };
+        let name = if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        };
         let candidate = self.server_dir.join(name);
         candidate.is_file().then_some(candidate)
     }
@@ -455,8 +456,11 @@ mod tests {
         let exe_dir = root.path().join("target").join("release");
         std::fs::create_dir_all(&exe_dir).unwrap();
         let cfg_path = root.path().join("supervisor.toml");
-        std::fs::write(&cfg_path, "server_dir = \"C:/servers/x\"\njar_name = \"server.jar\"\n")
-            .unwrap();
+        std::fs::write(
+            &cfg_path,
+            "server_dir = \"C:/servers/x\"\njar_name = \"server.jar\"\n",
+        )
+        .unwrap();
 
         let found = find_config_in(Some(&exe_dir), Some(&exe_dir));
         assert_eq!(found.as_deref(), Some(cfg_path.as_path()));
@@ -491,7 +495,11 @@ mod tests {
         assert!(cfg.playit_args.is_empty());
         assert_eq!(cfg.resolved_playit_command(), None, "nothing to detect yet");
 
-        let name = if cfg!(windows) { "playit.exe" } else { "playit" };
+        let name = if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        };
         std::fs::write(dir.path().join(name), "").unwrap();
         assert_eq!(cfg.resolved_playit_command(), Some(dir.path().join(name)));
     }
@@ -523,6 +531,9 @@ mod tests {
         "#;
         let cfg = Config::parse_toml(text, std::path::Path::new("C:/cfg")).unwrap();
         assert_eq!(cfg.playit_command, "C:/tools/playit.exe");
-        assert_eq!(cfg.playit_args, vec!["--secret".to_string(), "x".to_string()]);
+        assert_eq!(
+            cfg.playit_args,
+            vec!["--secret".to_string(), "x".to_string()]
+        );
     }
 }
