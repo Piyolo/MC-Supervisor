@@ -47,6 +47,18 @@ pub struct App {
     ctx: egui::Context,
 }
 
+/// Decode `assets/logo.png` into a GPU texture for the nav rail, once at
+/// startup. `None` (broken asset) simply hides the in-app logo; the window
+/// icon has its own fallback in [`super::run`].
+fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/logo.png")).ok()?;
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    Some(ctx.load_texture("app-logo", image, egui::TextureOptions::LINEAR))
+}
+
 impl App {
     /// Build the shell: overlay remembered settings onto the loaded config,
     /// spawn the engine worker, and — when settings exist — kick off the
@@ -57,6 +69,7 @@ impl App {
             cfg.apply_settings(settings);
         }
         let handles = worker::spawn(cfg.clone(), ctx.clone());
+        let logo = load_logo(&ctx);
         let mut app = App {
             cfg,
             screen: Screen::Onboarding,
@@ -70,6 +83,7 @@ impl App {
             awaiting_startup_validation: false,
             ctx,
         };
+        app.dashboard.logo = logo;
         app.refresh_dashboard_meta();
         if let Some(settings) = settings {
             app.onboarding.path = settings.server_dir.to_string_lossy().into_owned();

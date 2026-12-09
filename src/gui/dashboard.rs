@@ -189,6 +189,8 @@ pub struct DashboardState {
     pub minecraft_version: String,
     /// Versions tab state (selection, targets, gating).
     pub versions: VersionsState,
+    /// App logo texture for the nav rail (loaded once by the shell).
+    pub logo: Option<egui::TextureHandle>,
 }
 
 impl Default for DashboardState {
@@ -212,6 +214,7 @@ impl Default for DashboardState {
             max_players: 20,
             minecraft_version: String::new(),
             versions: VersionsState::default(),
+            logo: None,
         }
     }
 }
@@ -579,6 +582,10 @@ pub(crate) fn drain_logs_observed(
 /// Left navigation rail (spec: a home for upcoming features).
 pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) {
     ui.add_space(4.0);
+    if let Some(logo) = &state.logo {
+        ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(30.0, 30.0)));
+        ui.add_space(6.0);
+    }
     ui.label(RichText::new("mc-supervisor").size(15.0).strong());
     ui.label(
         RichText::new("SERVER CONTROL")
