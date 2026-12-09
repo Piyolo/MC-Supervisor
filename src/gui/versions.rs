@@ -276,6 +276,125 @@ fn staged_label(s: &Target) -> String {
     }
 }
 
+/// Build-grid tile metrics: square-ish cards, sized so a row always fits
+/// the free width of the right pane.
+const TILE_W_MIN: f32 = 150.0;
+const TILE_H: f32 = 96.0;
+
+/// Per-tile status, computed once per build before drawing.
+#[derive(Debug, Clone, Copy)]
+struct TileFlags {
+    selected: bool,
+    current: bool,
+    staged: bool,
+    recommended: bool,
+}
+
+/// Draw one build tile (number, channel, date, size, status badges) and
+/// report whether it was clicked. Painted manually: the tile is a fixed
+/// square, not a text widget.
+fn build_tile(ui: &mut egui::Ui, build: &Build, width: f32, flags: TileFlags) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TILE_H), egui::Sense::click());
+
+    let fill = if flags.selected {
+        theme::SURFACE
+    } else if response.hovered() {
+        // Lift toward the card colour so the tile reads as interactive.
+        theme::INPUT.gamma_multiply(2.0)
+    } else {
+        theme::INPUT
+    };
+    let stroke = if flags.selected {
+        egui::Stroke::new(1.5, theme::ACCENT)
+    } else {
+        egui::Stroke::new(1.0, theme::BORDER)
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::CornerRadius::same(7), fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(7),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let x = rect.min.x + 10.0;
+    let mut y = rect.min.y + 9.0;
+
+    painter.text(
+        egui::pos2(x, y),
+        egui::Align2::LEFT_TOP,
+        format!("build {}", build.id),
+        egui::FontId::monospace(13.5),
+        theme::TEXT,
+    );
+    y += 18.0;
+
+    let channel_color = match build.channel {
+        crate::versions::Channel::Stable => theme::GREEN,
+        crate::versions::Channel::Beta => theme::AMBER,
+        crate::versions::Channel::Alpha => theme::PURPLE,
+        crate::versions::Channel::Unknown => theme::MUTED,
+    };
+    painter.text(
+        egui::pos2(x, y),
+        egui::Align2::LEFT_TOP,
+        build.channel.label(),
+        egui::FontId::proportional(10.5),
+        channel_color,
+    );
+    y += 15.0;
+
+    if !build.published.is_empty() {
+        let date = &build.published;
+        let date = if date.len() >= 10 {
+            &date[..10]
+        } else {
+            date.as_str()
+        };
+        painter.text(
+            egui::pos2(x, y),
+            egui::Align2::LEFT_TOP,
+            date,
+            egui::FontId::monospace(10.5),
+            theme::MUTED,
+        );
+    }
+    y += 15.0;
+
+    painter.text(
+        egui::pos2(x, y),
+        egui::Align2::LEFT_TOP,
+        format!("{:.1} MiB", build.size as f64 / 1_048_576.0),
+        egui::FontId::monospace(10.5),
+        theme::MUTED,
+    );
+    y += 16.0;
+
+    // Status badges left to right, each in its own colour.
+    let badge_font = egui::FontId::proportional(9.5);
+    let mut bx = x;
+    for (text, color) in [
+        flags.recommended.then_some(("RECOMMENDED", theme::ACCENT)),
+        flags.current.then_some(("CURRENT", theme::GREEN)),
+        flags.staged.then_some(("STAGED", theme::AMBER)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let r = painter.text(
+            egui::pos2(bx, y),
+            egui::Align2::LEFT_TOP,
+            text,
+            badge_font.clone(),
+            color,
+        );
+        bx += r.width() + 8.0;
+    }
+
+    response.clicked()
+}
+
 /// The Versions tab: header chips, version/build panes, safety gate and the
 /// primary action. Pure render — every side effect goes through `commands`.
 pub fn versions_tab(
@@ -288,10 +407,46 @@ pub fn versions_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             theme::card().show(ui, |ui| {
-                ui.label(RichText::new("Versions").size(18.0).strong());
+                // The card spans the whole window; the build grid inside then
+                // has the full width to lay its tiles out in.
+                ui.set_min_width(ui.available_width());
+
+                // --- title row: heading left, primary action top-right -------
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Versions").size(18.0).strong());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if state.selected_target().is_none() {
+                                return;
+                            }
+                            let cmd = state.primary_command(engine_state);
+                            let label = if engine_state == ServerState::Offline {
+                                "Install"
+                            } else {
+                                "Stage"
+                            };
+                            let hint = if state.busy {
+                                "Waiting for the current download…"
+                            } else if state.requires_ack() && !state.acknowledge_world_change {
+                                "Confirm the world-change warning first"
+                            } else {
+                                "This build is already installed or staged"
+                            };
+                            let response = ui
+                                .add_enabled(cmd.is_some(), egui::Button::new(label))
+                                .on_disabled_hover_text(hint);
+                            if response.clicked() {
+                                if let Some(cmd) = cmd {
+                                    commands.push(EngineCmd::Versions(cmd));
+                                }
+                            }
+                        },
+                    );
+                });
                 ui.add_space(6.0);
 
-                // --- header row ------------------------------------------------
+                // --- header chips ---------------------------------------------
                 ui.horizontal(|ui| {
                     let current = match &state.installed {
                         Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
@@ -327,6 +482,58 @@ pub fn versions_tab(
 
                 if let Some(err) = &state.error {
                     ui.label(RichText::new(err.as_str()).color(theme::RED));
+                    ui.add_space(6.0);
+                }
+
+                // --- safety gate, directly under the action button -------------
+                if let Some(target) = state.selected_target() {
+                    if state.requires_ack() {
+                        let direction = state
+                            .installed
+                            .as_ref()
+                            .map(|i| direction_from_order(&state.groups, &target.mc, &i.mc))
+                            .unwrap_or(WorldChange::Unknown);
+                        let warning = match direction {
+                            WorldChange::Upgrade => {
+                                "Worlds will be upgraded to the new format and cannot be downgraded"
+                            }
+                            WorldChange::Downgrade => {
+                                "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
+                            }
+                            WorldChange::Same => {
+                                "Current world version is unknown; confirm before installing"
+                            }
+                            WorldChange::Unknown => {
+                                "Current world version is unknown; confirm before installing"
+                            }
+                        };
+                        ui.colored_label(theme::AMBER, warning);
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut state.acknowledge_world_change, "I understand");
+                        ui.add_space(6.0);
+                    }
+                }
+
+                // --- download progress, next to the button that started it -----
+                if state.busy {
+                    let (downloaded, total) = state.progress;
+                    match total {
+                        Some(total) if total > 0 => {
+                            ui.add(
+                                egui::ProgressBar::new(downloaded as f32 / total as f32)
+                                    .show_percentage(),
+                            );
+                        }
+                        _ => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new());
+                                ui.label(format!(
+                                    "{:.1} MiB downloaded",
+                                    downloaded as f64 / 1_048_576.0
+                                ));
+                            });
+                        }
+                    }
                     ui.add_space(6.0);
                 }
 
@@ -441,165 +648,47 @@ pub fn versions_tab(
 
                         let recommended = latest_stable(&state.builds).map(|b| b.id);
                         let selected_mc = state.selected_mc.clone().unwrap_or_default();
-                        for build in &builds {
-                            let is_selected = state.selected_build == Some(build.id);
-                            let is_current = state
-                                .installed
-                                .as_ref()
-                                .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
-                            let is_staged = state
-                                .staged
-                                .as_ref()
-                                .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
+                        // Cloned out of the borrow so the row closures can
+                        // paint without holding `state`.
+                        let installed = state.installed.clone();
+                        let staged = state.staged.clone();
+                        let selected_build = state.selected_build;
 
-                            let mut job = egui::text::LayoutJob::default();
-                            let plain = egui::TextFormat::default();
-                            let muted = egui::TextFormat {
-                                color: theme::MUTED,
-                                ..egui::TextFormat::default()
-                            };
-                            job.append(
-                                &format!("build {}  ", build.id),
-                                0.0,
-                                egui::TextFormat {
-                                    color: theme::TEXT,
-                                    ..egui::TextFormat::default()
-                                },
-                            );
-                            let channel_color = match build.channel {
-                                crate::versions::Channel::Stable => theme::GREEN,
-                                crate::versions::Channel::Beta => theme::AMBER,
-                                crate::versions::Channel::Alpha => theme::PURPLE,
-                                crate::versions::Channel::Unknown => theme::MUTED,
-                            };
-                            job.append(
-                                build.channel.label(),
-                                0.0,
-                                egui::TextFormat {
-                                    color: channel_color,
-                                    ..egui::TextFormat::default()
-                                },
-                            );
-                            if !build.published.is_empty() {
-                                let date = &build.published;
-                                let date = if date.len() >= 10 {
-                                    &date[..10]
-                                } else {
-                                    date.as_str()
-                                };
-                                job.append(&format!("  {date}"), 0.0, muted.clone());
-                            }
-                            job.append(
-                                &format!("  {:.1} MiB", build.size as f64 / 1_048_576.0),
-                                0.0,
-                                muted.clone(),
-                            );
-                            if recommended == Some(build.id) {
-                                job.append(
-                                    "  RECOMMENDED",
-                                    0.0,
-                                    egui::TextFormat {
-                                        color: theme::ACCENT,
-                                        ..plain.clone()
-                                    },
-                                );
-                            }
-                            if is_current {
-                                job.append(
-                                    "  CURRENT",
-                                    0.0,
-                                    egui::TextFormat {
-                                        color: theme::GREEN,
-                                        ..plain.clone()
-                                    },
-                                );
-                            }
-                            if is_staged {
-                                job.append(
-                                    "  STAGED",
-                                    0.0,
-                                    egui::TextFormat {
-                                        color: theme::AMBER,
-                                        ..plain.clone()
-                                    },
-                                );
-                            }
+                        // One row at a time; each row divides the free width
+                        // evenly so the grid fills the whole right pane.
+                        let spacing = ui.spacing().item_spacing.x;
+                        let avail = ui.available_width();
+                        let cols = (((avail + spacing) / (TILE_W_MIN + spacing)).floor() as usize)
+                            .max(1);
+                        let tile_w =
+                            ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).max(96.0);
 
-                            let response = ui.selectable_label(is_selected, job);
-                            if response.clicked() {
-                                state.selected_build = Some(build.id);
-                                state.acknowledge_world_change = false;
-                            }
+                        let mut clicked: Option<u64> = None;
+                        for row in builds.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                for build in row {
+                                    let flags = TileFlags {
+                                        selected: selected_build == Some(build.id),
+                                        current: installed.as_ref().is_some_and(|t| {
+                                            t.mc == selected_mc && t.build == build.id
+                                        }),
+                                        staged: staged.as_ref().is_some_and(|t| {
+                                            t.mc == selected_mc && t.build == build.id
+                                        }),
+                                        recommended: recommended == Some(build.id),
+                                    };
+                                    if build_tile(ui, build, tile_w, flags) {
+                                        clicked = Some(build.id);
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(id) = clicked {
+                            state.selected_build = Some(id);
+                            state.acknowledge_world_change = false;
                         }
                     });
                 });
-
-                // --- footer: safety gate + primary action ------------------------
-                ui.add_space(10.0);
-                if let Some(target) = state.selected_target() {
-                    if state.requires_ack() {
-                        let direction = state
-                            .installed
-                            .as_ref()
-                            .map(|i| direction_from_order(&state.groups, &target.mc, &i.mc))
-                            .unwrap_or(WorldChange::Unknown);
-                        let warning = match direction {
-                            WorldChange::Upgrade => {
-                                "Worlds will be upgraded to the new format and cannot be downgraded"
-                            }
-                            WorldChange::Downgrade => {
-                                "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
-                            }
-                            WorldChange::Same => {
-                                "Current world version is unknown; confirm before installing"
-                            }
-                            WorldChange::Unknown => {
-                                "Current world version is unknown; confirm before installing"
-                            }
-                        };
-                        ui.colored_label(theme::AMBER, warning);
-                        ui.add_space(4.0);
-                        ui.checkbox(&mut state.acknowledge_world_change, "I understand");
-                        ui.add_space(6.0);
-                    }
-
-                    let cmd = state.primary_command(engine_state);
-                    let label = if engine_state == ServerState::Offline {
-                        "Install"
-                    } else {
-                        "Stage"
-                    };
-                    if ui
-                        .add_enabled(cmd.is_some(), egui::Button::new(label))
-                        .clicked()
-                    {
-                        if let Some(cmd) = cmd {
-                            commands.push(EngineCmd::Versions(cmd));
-                        }
-                    }
-                }
-
-                if state.busy {
-                    ui.add_space(8.0);
-                    let (downloaded, total) = state.progress;
-                    match total {
-                        Some(total) if total > 0 => {
-                            ui.add(
-                                egui::ProgressBar::new(downloaded as f32 / total as f32)
-                                    .show_percentage(),
-                            );
-                        }
-                        _ => {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new());
-                                ui.label(format!(
-                                    "{:.1} MiB downloaded",
-                                    downloaded as f64 / 1_048_576.0
-                                ));
-                            });
-                        }
-                    }
-                }
             });
         });
 }
