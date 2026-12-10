@@ -267,7 +267,7 @@ pub fn candidates(
 ) -> Vec<PathBuf> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut push = |p: PathBuf, seen: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>| {
+    let push = |p: PathBuf, seen: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>| {
         if !p.is_file() {
             return;
         }
@@ -488,8 +488,8 @@ mod tests {
 
         let got = candidates(
             Some(home.to_str().unwrap()),
-            &[path_dir.clone()],
-            &[vendor.clone()],
+            std::slice::from_ref(&path_dir),
+            std::slice::from_ref(&vendor),
             &runtimes,
         );
         let want: Vec<PathBuf> = vec![

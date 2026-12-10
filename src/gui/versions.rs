@@ -515,87 +515,76 @@ pub fn versions_tab(
     engine_state: ServerState,
     commands: &mut Vec<EngineCmd>,
 ) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            theme::card().show(ui, |ui| {
-                // The card spans the whole window; the build grid inside then
-                // has the full width to lay its tiles out in.
-                ui.set_min_width(ui.available_width());
+    theme::card().show(ui, |ui| {
+        // The card spans the whole window; the panes below then have the
+        // full width to lay their tiles out in.
+        ui.set_min_width(ui.available_width());
 
-                // --- title row: heading left, primary action top-right -------
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Versions").size(18.0).strong());
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if state.selected_target().is_none() {
-                                return;
-                            }
-                            let cmd = state.primary_command(engine_state);
-                            let label = if engine_state == ServerState::Offline {
-                                "Install"
-                            } else {
-                                "Stage"
-                            };
-                            let hint = if state.busy {
-                                "Waiting for the current download…"
-                            } else if state.requires_ack() && !state.acknowledge_world_change {
-                                "Confirm the world-change warning first"
-                            } else {
-                                "This build is already installed or staged"
-                            };
-                            let response = ui
-                                .add_enabled(cmd.is_some(), egui::Button::new(label))
-                                .on_disabled_hover_text(hint);
-                            if response.clicked() {
-                                if let Some(cmd) = cmd {
-                                    commands.push(EngineCmd::Versions(cmd));
-                                }
-                            }
-                        },
-                    );
-                });
-                ui.add_space(6.0);
-
-                // --- header chips ---------------------------------------------
-                ui.horizontal(|ui| {
-                    let current = match &state.installed {
-                        Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
-                        Some(t) => format!("{} (build unknown)", t.mc),
-                        None => "unknown".to_string(),
-                    };
-                    theme::chip(ui, "CURRENT TARGET", current);
-                    if let Some(s) = &state.staged {
-                        theme::chip(ui, "STAGED", staged_label(s));
+        // --- pinned title row: heading, chips, primary action -------------
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Versions").size(18.0).strong());
+            let current = match &state.installed {
+                Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
+                Some(t) => format!("{} (build unknown)", t.mc),
+                None => "unknown".to_string(),
+            };
+            theme::chip(ui, "CURRENT TARGET", current);
+            if let Some(s) = &state.staged {
+                theme::chip(ui, "STAGED", staged_label(s));
+            }
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if state.selected_target().is_none() {
+                        return;
                     }
-                });
-                ui.add_space(6.0);
-
-                // --- staged banner + cancel -------------------------------------
-                if let Some(s) = &state.staged {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Staged: {} — applies on next start/restart",
-                                staged_label(s)
-                            ))
-                            .color(theme::ACCENT_SOFT),
-                        );
-                        if ui
-                            .add_enabled(!state.busy, egui::Button::new("Cancel"))
-                            .clicked()
-                        {
-                            commands.push(EngineCmd::Versions(VersionsCmd::CancelStaged));
+                    let cmd = state.primary_command(engine_state);
+                    let label = state.button_label(engine_state);
+                    let hint = if state.busy {
+                        "Waiting for the current download…"
+                    } else if state.requires_ack() && !state.acknowledge_world_change {
+                        "Confirm the world-change warning first"
+                    } else {
+                        "This build is already installed or staged"
+                    };
+                    let response = ui
+                        .add_enabled(cmd.is_some(), egui::Button::new(label))
+                        .on_disabled_hover_text(hint);
+                    if response.clicked() {
+                        if let Some(cmd) = cmd {
+                            commands.push(EngineCmd::Versions(cmd));
                         }
-                    });
-                    ui.add_space(6.0);
-                }
+                    }
+                },
+            );
+        });
+        ui.add_space(6.0);
 
-                if let Some(err) = &state.error {
-                    ui.label(RichText::new(err.as_str()).color(theme::RED));
-                    ui.add_space(6.0);
+        // --- pinned alert area: nothing here may scroll away --------------
+        if let Some(err) = &state.error {
+            ui.label(RichText::new(err.as_str()).color(theme::RED));
+            ui.add_space(6.0);
+        }
+
+        // --- staged banner + cancel -------------------------------------
+        if let Some(s) = &state.staged {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Staged: {} — applies on next start/restart",
+                        staged_label(s)
+                    ))
+                    .color(theme::ACCENT_SOFT),
+                );
+                if ui
+                    .add_enabled(!state.busy, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    commands.push(EngineCmd::Versions(VersionsCmd::CancelStaged));
                 }
+            });
+            ui.add_space(6.0);
+        }
 
                 // --- safety gate, directly under the action button -------------
                 if let Some(target) = state.selected_target() {
@@ -620,6 +609,11 @@ pub fn versions_tab(
                             }
                         };
                         ui.colored_label(theme::AMBER, warning);
+                        // Extra detail: this world already booted on a
+                        // newer version than the install target.
+                        if let Some(extra) = state.downgrade_boot_warning() {
+                            ui.colored_label(theme::AMBER, extra);
+                        }
                         ui.add_space(4.0);
                         ui.checkbox(&mut state.acknowledge_world_change, "I understand");
                         ui.add_space(6.0);
@@ -649,64 +643,115 @@ pub fn versions_tab(
                     ui.add_space(6.0);
                 }
 
-                // --- two panes ---------------------------------------------------
-                ui.horizontal_top(|ui| {
-                    // Left: versions, grouped newest-first.
-                    ui.vertical(|ui| {
-                        ui.set_width(220.0);
-                        theme::caption(ui, "MINECRAFT VERSIONS");
-                        ui.add_space(4.0);
-                        if state.groups.is_empty() {
-                            ui.label(
-                                RichText::new("Loading version list…").color(theme::MUTED),
-                            );
-                        }
-                        // Defer the selection until after the immutable walk.
-                        let mut clicked: Option<String> = None;
-                        for group in &state.groups {
-                            ui.label(
-                                RichText::new(group.major.as_str())
-                                    .strong()
-                                    .color(theme::MUTED),
-                            );
-                            for version in &group.versions {
-                                if !state.show_experimental && is_experimental_version(version) {
-                                    continue;
-                                }
-                                let selected =
-                                    state.selected_mc.as_deref() == Some(version.as_str());
-                                let installed_here = state
-                                    .installed
-                                    .as_ref()
-                                    .is_some_and(|t| t.mc.as_str() == version.as_str());
-                                let label = if installed_here {
-                                    RichText::new(format!("● {version}")).color(theme::GREEN)
-                                } else {
-                                    RichText::new(version.as_str())
-                                };
-                                if ui.selectable_label(selected, label).clicked() && !selected {
-                                    clicked = Some(version.clone());
-                                }
-                            }
-                        }
-                        if let Some(mc) = clicked {
-                            state.select_mc(&mc);
-                        }
-                    });
+        // --- two panes, exactly the remaining viewport ---------------------
+        let (panes, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), ui.available_height().max(160.0)),
+            egui::Sense::hover(),
+        );
+        let left_w = 200.0;
+        let gap = 8.0;
+        let left_rect = egui::Rect::from_min_size(panes.min, egui::vec2(left_w, panes.height()));
+        let right_rect = egui::Rect::from_min_size(
+            panes.min + egui::vec2(left_w + gap, 0.0),
+            egui::vec2(panes.width() - left_w - gap, panes.height()),
+        );
+        // Thin separator between the panes.
+        ui.painter().vline(
+            left_rect.max.x + gap / 2.0,
+            left_rect.y_range(),
+            egui::Stroke::new(1.0, theme::BORDER),
+        );
 
-                    ui.separator();
-
-                    // Right: builds for the selected version.
-                    ui.vertical(|ui| {
-                        let toggled = ui.checkbox(
-                            &mut state.show_experimental,
-                            "Show experimental builds",
-                        );
-                        if toggled.changed() {
-                            // The recommended/visible set changes in place.
-                            ui.ctx().request_repaint();
+        // LEFT — pinned header + filter, then its own scroll area.
+        let mut left = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        theme::caption(&mut left, "MINECRAFT VERSIONS");
+        left.add_space(4.0);
+        left.add(
+            egui::TextEdit::singleline(&mut state.version_filter)
+                .hint_text("filter…")
+                .desired_width(left_w - 4.0),
+        );
+        left.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("versions_rail_scroll")
+            .max_height(left.available_height())
+            .show(&mut left, |ui| {
+                if state.groups.is_empty() {
+                    ui.label(RichText::new("Loading version list…").color(theme::MUTED));
+                }
+                let filter = state.version_filter.to_lowercase();
+                // Defer the selection until after the immutable walk.
+                let mut clicked: Option<String> = None;
+                for group in &state.groups {
+                    // Visible = experimental toggle + text filter.
+                    let versions: Vec<&String> = group
+                        .versions
+                        .iter()
+                        .filter(|v| {
+                            (state.show_experimental || !is_experimental_version(v))
+                                && (filter.is_empty() || v.to_lowercase().contains(&filter))
+                        })
+                        .collect();
+                    if versions.is_empty() {
+                        continue;
+                    }
+                    ui.label(
+                        RichText::new(group.major.as_str())
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                    for version in versions {
+                        let selected = state.selected_mc.as_deref() == Some(version.as_str());
+                        let installed_here = state
+                            .installed
+                            .as_ref()
+                            .is_some_and(|t| t.mc.as_str() == version.as_str());
+                        let label = if installed_here {
+                            RichText::new(format!("● {version}")).color(theme::GREEN)
+                        } else {
+                            RichText::new(version.as_str())
+                        };
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            clicked = Some(version.clone());
                         }
-                        ui.add_space(6.0);
+                    }
+                }
+                if let Some(mc) = clicked {
+                    state.select_mc(&mc);
+                }
+            });
+
+        // RIGHT — pinned toolbar, then its own scroll area.
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        right.horizontal(|ui| {
+            let toggled = ui.checkbox(&mut state.show_experimental, "Show experimental builds");
+            if toggled.changed() {
+                // The recommended/visible set changes in place.
+                ui.ctx().request_repaint();
+            }
+        });
+        right.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("builds_grid_scroll")
+            .max_height(right.available_height())
+            .show(&mut right, |ui| {
+                // One-shot: a freshly selected version starts at the top.
+                if state.reset_builds_scroll {
+                    state.reset_builds_scroll = false;
+                    let top = ui.cursor().min;
+                    ui.scroll_to_rect(
+                        egui::Rect::from_min_size(top, egui::vec2(1.0, 1.0)),
+                        Some(egui::Align::Min),
+                    );
+                }
 
                         if state.selected_mc.is_none() {
                             ui.label(
@@ -799,10 +844,8 @@ pub fn versions_tab(
                             state.selected_build = Some(id);
                             state.acknowledge_world_change = false;
                         }
-                    });
-                });
             });
-        });
+    });
 }
 
 #[cfg(test)]
@@ -1156,6 +1199,43 @@ mod tests {
             versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
         });
         output.drop_without_applying_deltas();
+        assert!(commands.is_empty(), "a headless frame clicks nothing");
+    }
+
+    #[test]
+    fn versions_tab_uses_the_viewport_height() {
+        let ctx = egui::Context::default();
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![VersionGroup {
+            major: "1.21".into(),
+            versions: vec!["1.21.11".into()],
+        }];
+        state.builds_for = Some("1.21.11".into());
+        state.installed = Some(target("1.21.11", 132));
+        // Far more tiles than fit: the tab must clamp to the viewport
+        // instead of growing with its content.
+        state.builds = (1u64..=40).chain(std::iter::once(133)).map(build).collect();
+        let mut commands = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut used = 0.0;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let inner = ui.scope(|ui| {
+                    versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+                });
+                used = inner.response.rect.height();
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            used <= screen.height(),
+            "tab occupied {used}px of a {}px viewport",
+            screen.height()
+        );
         assert!(commands.is_empty(), "a headless frame clicks nothing");
     }
 
