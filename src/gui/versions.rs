@@ -588,6 +588,42 @@ pub fn versions_tab(
             if let Some(s) = &state.staged {
                 theme::chip(ui, "STAGED", staged_label(s));
             }
+            // Java badge: green when the required major is installed,
+            // spinner while downloading, amber + one-click download when
+            // missing. Never blocks Install (warning + action only).
+            if let Some(required) = state.java_required() {
+                match state.runtimes.iter().find(|r| r.major == required) {
+                    Some(rt) => {
+                        ui.label(
+                            RichText::new(format!("Java {required} ✓")).color(theme::GREEN),
+                        )
+                        .on_hover_text(rt.java_exe.display().to_string());
+                    }
+                    None => {
+                        if state.java_download == Some(required) {
+                            let (downloaded, _) = state.java_progress;
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new());
+                                ui.label(format!(
+                                    "downloading Java {required} … {:.1} MiB",
+                                    downloaded as f64 / 1_048_576.0
+                                ));
+                            });
+                        } else {
+                            ui.colored_label(theme::AMBER, format!("Java {required} missing"));
+                            let can = !state.busy && state.java_download.is_none();
+                            if ui
+                                .add_enabled(can, egui::Button::new("Download"))
+                                .clicked()
+                            {
+                                commands.push(EngineCmd::Versions(VersionsCmd::DownloadJdk {
+                                    major: required,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
@@ -1387,6 +1423,49 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert!(commands.is_empty(), "a headless frame clicks nothing");
+    }
+
+    #[test]
+    fn java_badge_renders_all_three_paths_without_commands() {
+        let ctx = egui::Context::default();
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![VersionGroup {
+            major: "1.21".into(),
+            versions: vec!["1.21.11".into()],
+        }];
+        state.builds_for = Some("1.21.11".into());
+        // java_required() == Some(21); no runtimes installed yet → the
+        // "missing" path with an enabled Download button.
+        assert_eq!(state.java_required(), Some(21));
+        assert!(state.runtimes.is_empty());
+
+        let mut commands = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        output.drop_without_applying_deltas();
+        assert!(commands.is_empty(), "no click → no command");
+
+        // Spinner path: a download in flight renders without panic.
+        state.java_download = Some(21);
+        state.java_progress = (512 * 1_048_576, Some(1_073_741_824));
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        output.drop_without_applying_deltas();
+        assert!(commands.is_empty());
+
+        // Installed runtime → the green badge path.
+        state.java_download = None;
+        state.runtimes = vec![crate::java::Runtime {
+            java_exe: std::path::PathBuf::from("C:/jdk/bin/java.exe"),
+            major: 21,
+        }];
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        output.drop_without_applying_deltas();
+        assert!(commands.is_empty());
     }
 
     fn build(id: u64) -> Build {
