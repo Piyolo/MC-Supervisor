@@ -6,6 +6,8 @@
 //! common denominator for modern Paper.
 
 use crate::config::Config;
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -13,6 +15,198 @@ use std::time::Duration;
 
 /// How long a `java -version` probe may take before it counts as missing.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The Adoptium "latest GA Temurin JDK" assets endpoint for one major
+/// (portable zip, hotspot, x64, Windows — verified live 2026-12-09).
+pub fn temurin_latest_url(major: u32) -> String {
+    format!(
+        "https://api.adoptium.net/v3/assets/latest/{major}/hotspot\
+         ?os=windows&architecture=x64&image_type=jdk&vendor=eclipse"
+    )
+}
+
+/// `(link, sha256)` of the portable `.zip` in an Adoptium assets response.
+/// The array's first element's `binary.package` — `installer` (an .exe) is
+/// deliberately ignored. Wrong shape → Err.
+pub fn temurin_zip(json: &serde_json::Value) -> Result<(String, String)> {
+    let pkg = json
+        .get(0)
+        .and_then(|a| a.get("binary"))
+        .and_then(|b| b.get("package"))
+        .ok_or_else(|| anyhow::anyhow!("Adoptium response has no binary.package"))?;
+    let link = pkg
+        .get("link")
+        .and_then(|l| l.as_str())
+        .ok_or_else(|| anyhow::anyhow!("binary.package has no link"))?
+        .to_string();
+    let checksum = pkg
+        .get("checksum")
+        .and_then(|c| c.as_str())
+        .ok_or_else(|| anyhow::anyhow!("binary.package has no checksum"))?
+        .to_string();
+    Ok((link, checksum))
+}
+
+/// Resolve the latest Temurin JDK for `major`, download it to `dest_zip`
+/// with progress, and verify it against the API's SHA-256. Returns the
+/// zip's path (caller extracts, then may delete it).
+pub async fn download_jdk(
+    major: u32,
+    dest_zip: &Path,
+    progress: impl Fn(u64, Option<u64>),
+) -> Result<PathBuf> {
+    let api = temurin_latest_url(major);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(1800))
+        .user_agent("mc-supervisor (+local)")
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let resp = client
+        .get(&api)
+        .send()
+        .await
+        .with_context(|| format!("download failed: {api}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Temurin lookup failed with status {}", resp.status());
+    }
+    let text = resp
+        .text()
+        .await
+        .context("failed to read Temurin response")?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).context("Temurin response is not JSON")?;
+    let (link, expected) = temurin_zip(&json)?;
+
+    if let Some(parent) = dest_zip.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let mut resp = client
+        .get(&link)
+        .send()
+        .await
+        .with_context(|| format!("download failed: {link}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("JDK download failed with status {}", resp.status());
+    }
+    let total = resp.content_length();
+
+    let mut file = std::io::BufWriter::new(
+        std::fs::File::create(dest_zip)
+            .with_context(|| format!("cannot create {}", dest_zip.display()))?,
+    );
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    while let Some(chunk) = resp.chunk().await.context("failed to read download body")? {
+        hasher.update(&chunk);
+        std::io::Write::write_all(&mut file, &chunk).context("failed to write download")?;
+        downloaded += chunk.len() as u64;
+        progress(downloaded, total);
+    }
+    std::io::Write::flush(&mut file).context("failed to flush download")?;
+    drop(file);
+
+    let actual = crate::versions::hex(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(&expected) {
+        let _ = std::fs::remove_file(dest_zip);
+        anyhow::bail!(
+            "JDK SHA-256 mismatch — expected {expected}, got {actual}. Download discarded."
+        );
+    }
+    Ok(dest_zip.to_path_buf())
+}
+
+/// Unpack `zip_path` into `runtimes_dir/jdk-{major}` and verify it.
+///
+/// The archive stages into `runtimes_dir/.jdk-{major}.tmp`, carries exactly
+/// one top-level directory (`jdk-21.0.13.1+2/…`), which is renamed into
+/// place; every entry goes through `enclosed_name()` so a `../` member can
+/// never escape. `probe` (production: [`probe_major`], tests: a fake) must
+/// report `major` from the installed `bin/java.exe`, otherwise the whole
+/// directory is removed and the call fails.
+pub fn extract_jdk(
+    zip_path: &Path,
+    runtimes_dir: &Path,
+    major: u32,
+    probe: impl Fn(&Path) -> Option<u32>,
+) -> Result<PathBuf> {
+    let staging = runtimes_dir.join(format!(".jdk-{major}.tmp"));
+    let target = runtimes_dir.join(format!("jdk-{major}"));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .with_context(|| format!("cannot create {}", staging.display()))?;
+
+    // Any failure below must leave no staging dir and no target dir.
+    let outcome = unpack_into(zip_path, &staging, &target, major, &probe);
+    let _ = std::fs::remove_dir_all(&staging);
+    if outcome.is_err() {
+        let _ = std::fs::remove_dir_all(&target);
+    }
+    outcome
+}
+
+fn unpack_into(
+    zip_path: &Path,
+    staging: &Path,
+    target: &Path,
+    major: u32,
+    probe: &impl Fn(&Path) -> Option<u32>,
+) -> Result<PathBuf> {
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("cannot open {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("not a readable zip")?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).context("zip entry unreadable")?;
+        let who = entry.name().map(|n| n.to_string()).unwrap_or_default();
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| anyhow::anyhow!("unsafe path in JDK archive: {who}"))?;
+        let dest = staging.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest)
+                .with_context(|| format!("cannot create {}", dest.display()))?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("cannot create {}", parent.display()))?;
+            }
+            let mut out = std::fs::File::create(&dest)
+                .with_context(|| format!("cannot create {}", dest.display()))?;
+            std::io::copy(&mut entry, &mut out)
+                .with_context(|| format!("failed to extract {who}"))?;
+        }
+    }
+
+    // ONE top-level dir → rename it to jdk-{major}.
+    let mut roots: Vec<PathBuf> = std::fs::read_dir(staging)
+        .with_context(|| format!("cannot read {}", staging.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    roots.sort();
+    let root = match roots.as_slice() {
+        [only] if only.is_dir() => only.clone(),
+        _ => anyhow::bail!(
+            "JDK archive must contain exactly one top-level directory (found {})",
+            roots.len()
+        ),
+    };
+
+    if target.exists() {
+        std::fs::remove_dir_all(target)
+            .with_context(|| format!("cannot replace {}", target.display()))?;
+    }
+    std::fs::rename(&root, target)
+        .with_context(|| format!("cannot move {} into place", root.display()))?;
+
+    let java_exe = target.join("bin").join(java_exe_name());
+    if probe(&java_exe) != Some(major) {
+        anyhow::bail!("extracted JDK does not report Java {major}");
+    }
+    Ok(target.to_path_buf())
+}
 
 /// Spec mapping. Unparsable → 21 (documented fallback).
 ///
@@ -371,5 +565,122 @@ mod tests {
             None,
             "no runtimes → caller keeps cfg.java_bin"
         );
+    }
+
+    // -- Task 7: Temurin download + extract --------------------------------
+
+    /// Trimmed real shape of `GET /v3/assets/latest/{major}/hotspot?...`,
+    /// including `installer` alongside `package` — only `.package` may win
+    /// (the installer is an .exe, never the portable zip we extract).
+    fn live_assets_json() -> serde_json::Value {
+        serde_json::from_str(
+            r#"[{
+                "binary": {
+                    "architecture": "x64",
+                    "image_type": "jdk",
+                    "jvm_impl": "hotspot",
+                    "os": "windows",
+                    "package": {
+                        "checksum": "aa11bb22cc33dd44ee55ff667788990011223344556677889900aabbccddeeff",
+                        "link": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip",
+                        "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip",
+                        "size": 198268411
+                    },
+                    "installer": {
+                        "checksum": "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
+                        "link": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.exe",
+                        "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.exe",
+                        "size": 205000000
+                    }
+                },
+                "release_name": "jdk-21.0.13+9"
+            }]"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn temurin_zip_parses_the_live_response_shape() {
+        let (link, checksum) = temurin_zip(&live_assets_json()).expect("live shape parses");
+        assert!(
+            link.ends_with(".zip"),
+            "portable zip, not the installer: {link}"
+        );
+        assert!(
+            link.contains("OpenJDK21U-jdk_x64_windows_hotspot"),
+            "{link}"
+        );
+        assert_eq!(
+            checksum, "aa11bb22cc33dd44ee55ff667788990011223344556677889900aabbccddeeff",
+            "package checksum, not the installer's"
+        );
+
+        assert!(temurin_zip(&serde_json::json!([])).is_err(), "empty array");
+        assert!(
+            temurin_zip(&serde_json::json!([{"binary": {}}])).is_err(),
+            "missing package"
+        );
+        assert!(
+            temurin_zip(&serde_json::json!({"binary": {}})).is_err(),
+            "not an array"
+        );
+    }
+
+    /// Write `entries` (stored, no compression) into a zip on disk.
+    fn build_zip(path: &Path, entries: &[&str]) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for name in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_jdk_strips_the_top_level_dir_and_verifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtimes = tmp.path().join("runtimes");
+        std::fs::create_dir_all(&runtimes).unwrap();
+        let zip_path = tmp.path().join("jdk.zip");
+        build_zip(&zip_path, &["jdk-9.9.9/bin/java.exe"]);
+
+        // Probe says Java 9 → accepted, archive root renamed to jdk-9.
+        let out = extract_jdk(&zip_path, &runtimes, 9, |_| Some(9)).expect("extract");
+        assert_eq!(out, runtimes.join("jdk-9"));
+        assert!(out.join("bin/java.exe").is_file(), "layout preserved");
+        assert!(
+            !runtimes.join(".jdk-9.tmp").exists(),
+            "staging dir cleaned up"
+        );
+
+        // Probe refuses → Err and the installed dir is removed.
+        let err = extract_jdk(&zip_path, &runtimes, 9, |_| None)
+            .expect_err("probe mismatch must fail")
+            .to_string();
+        assert!(err.contains("does not report Java 9"), "{err}");
+        assert!(
+            !runtimes.join("jdk-9").exists(),
+            "bad JDK must not be left behind"
+        );
+    }
+
+    #[test]
+    fn extract_rejects_path_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtimes = tmp.path().join("runtimes");
+        std::fs::create_dir_all(&runtimes).unwrap();
+        let zip_path = tmp.path().join("evil.zip");
+        build_zip(&zip_path, &["jdk-9.9.9/bin/java.exe", "../evil"]);
+
+        let err = extract_jdk(&zip_path, &runtimes, 9, |_| Some(9))
+            .expect_err("traversal entry must fail")
+            .to_string();
+        assert!(err.contains("unsafe path"), "{err}");
+        assert!(!tmp.path().join("evil").exists(), "nothing written outside");
+        assert!(!runtimes.join(".jdk-9.tmp").exists(), "staging cleaned");
     }
 }

@@ -242,6 +242,12 @@ impl VersionsState {
                 self.progress = (0, None);
                 self.error = Some(msg);
             }
+            // Task 7: the bridge emits these; the state folds (runtimes list,
+            // java download progress) land in Task 9 with their own tests.
+            VersionsEvent::Runtimes { .. }
+            | VersionsEvent::JdkStarted { .. }
+            | VersionsEvent::JdkProgress { .. }
+            | VersionsEvent::JdkReady { .. } => {}
         }
     }
 }

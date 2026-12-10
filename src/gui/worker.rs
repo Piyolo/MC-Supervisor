@@ -107,6 +107,10 @@ pub enum VersionsCmd {
     ScanCache,
     /// Remove one cached jar; answered with a fresh `Cache` event.
     DeleteCached { mc: String, build: u64 },
+    /// Probe the environment for installed JDKs → `Runtimes` (inline).
+    ScanJava,
+    /// Download + unpack a portable Temurin JDK into runtimes/ (guarded).
+    DownloadJdk { major: u32 },
 }
 
 /// Events flowing back to the Versions tab. The tab clears its busy state on
@@ -145,6 +149,22 @@ pub enum VersionsEvent {
     Cache {
         entries: Vec<crate::cache::CacheEntry>,
         bytes: u64,
+    },
+    /// Installed JDKs found by the latest scan.
+    Runtimes {
+        entries: Vec<java::Runtime>,
+    },
+    /// A JDK download job has started.
+    JdkStarted {
+        major: u32,
+    },
+    JdkProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    /// Unpacked and verified; a fresh `Runtimes` was sent just before it.
+    JdkReady {
+        major: u32,
     },
     Failed(String),
 }
@@ -317,6 +337,13 @@ fn handle(
                         entries: idx.entries,
                         bytes: idx.bytes,
                     }));
+                }
+                VersionsCmd::ScanJava => {
+                    // Fresh probe, and refresh the launch-resolution cache so
+                    // the worker and the GUI always see the same JDK list.
+                    java_state.invalidate();
+                    let entries = java_state.scan(sup.config());
+                    let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
                 }
                 VersionsCmd::DeleteCached { mc, build } => {
                     let outcome = crate::cache::delete(sup.config(), &mc, build);
@@ -513,7 +540,7 @@ fn start_versions_job(
     sup: &Arc<Supervisor>,
     cmd: VersionsCmd,
     jobs: &Arc<JobGuard>,
-    _java_state: &Arc<JavaState>,
+    java_state: &Arc<JavaState>,
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) {
@@ -557,16 +584,27 @@ fn start_versions_job(
                 target: target.clone(),
             });
         }
+        VersionsCmd::DownloadJdk { major } => {
+            let Some(t) = jobs.try_acquire() else {
+                send(VersionsEvent::Failed(
+                    "a download is already running".into(),
+                ));
+                return;
+            };
+            ticket = Some(t);
+            send(VersionsEvent::JdkStarted { major: *major });
+        }
         _ => {}
     }
 
     let sup = Arc::clone(sup);
+    let java_state = Arc::clone(java_state);
     let ctx = ctx.clone();
     let msg_tx = msg_tx.clone();
     runtime.spawn(async move {
         // Held for the whole task; dropping it frees the guard.
         let _ticket = ticket;
-        run_versions_job(&sup, cmd, &msg_tx, &ctx).await;
+        run_versions_job(&sup, cmd, &msg_tx, &ctx, &java_state).await;
     });
 }
 
@@ -576,6 +614,7 @@ async fn run_versions_job(
     cmd: VersionsCmd,
     tx: &mpsc::Sender<WorkerMsg>,
     ctx: &egui::Context,
+    java_state: &Arc<JavaState>,
 ) {
     let send = |ev: VersionsEvent| {
         let _ = tx.send(WorkerMsg::Versions(ev));
@@ -701,7 +740,57 @@ async fn run_versions_job(
         VersionsCmd::RefreshTargets
         | VersionsCmd::CancelStaged
         | VersionsCmd::ScanCache
+        | VersionsCmd::ScanJava
         | VersionsCmd::DeleteCached { .. } => {}
+
+        VersionsCmd::DownloadJdk { major } => {
+            // Zip lives beside the runtimes it feeds (updates/ is reserved
+            // for apply_updates' staged files — never drop our temp there).
+            let runtimes_dir = cfg.config_dir.join("runtimes");
+            let dest_zip = runtimes_dir.join(format!(".tmp-jdk-{major}.zip"));
+            let _ = std::fs::create_dir_all(&runtimes_dir);
+
+            // Throttled progress: `Fn` via Cell (see download_jdk's bound).
+            // `move` is required — a borrowed `&Cell` is !Send and would
+            // poison the spawned future.
+            let last = std::cell::Cell::new(None::<Instant>);
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let progress = move |downloaded: u64, total: Option<u64>| {
+                if should_emit(last.get(), Instant::now(), downloaded, total) {
+                    last.set(Some(Instant::now()));
+                    let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::JdkProgress {
+                        downloaded,
+                        total,
+                    }));
+                    ctx_p.request_repaint();
+                }
+            };
+
+            // download_jdk verifies SHA-256 against the API checksum as it
+            // streams (jar-downloader pattern), so a bad zip never reaches
+            // extract_jdk.
+            let outcome = async {
+                java::download_jdk(major, &dest_zip, progress).await?;
+                java::extract_jdk(&dest_zip, &runtimes_dir, major, java::probe_major)?;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let _ = std::fs::remove_file(&dest_zip);
+
+            match outcome {
+                Ok(()) => {
+                    // New JDK on disk → drop the cached scan, publish the
+                    // fresh list, then announce readiness (order matters:
+                    // JdkReady's consumers read Runtimes first).
+                    java_state.invalidate();
+                    let entries = java_state.scan(&cfg);
+                    send(VersionsEvent::Runtimes { entries });
+                    send(VersionsEvent::JdkReady { major });
+                }
+                Err(e) => send(VersionsEvent::Failed(e.to_string())),
+            }
+        }
     }
 }
 

@@ -425,7 +425,7 @@ pub struct Installed {
     pub backup: Option<PathBuf>,
 }
 
-fn hex(out: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex(out: impl AsRef<[u8]>) -> String {
     let out = out.as_ref();
     let mut s = String::with_capacity(out.len() * 2);
     for b in out {
