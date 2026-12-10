@@ -22,7 +22,7 @@ use crate::Config;
 pub fn run(cfg: Config) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
-        .with_min_inner_size([780.0, 520.0]);
+        .with_min_inner_size([920.0, 600.0]);
     // The app logo (window title bar, taskbar, alt-tab), rasterized from the
     // embedded SVG at 256×256. A broken asset must never stop the app from
     // starting — fall back to the default icon.

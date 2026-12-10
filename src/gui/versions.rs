@@ -499,26 +499,153 @@ fn staged_label(s: &Target) -> String {
 const ROW_H: f32 = 40.0;
 const HEADER_H: f32 = 26.0;
 const COL_GAP: f32 = 8.0;
+/// Inner left padding before the first cell.
+const CELL_PAD: f32 = 10.0;
+/// Right-pane width at which the table switches to its wide column set.
+const WIDE_MIN: f32 = 720.0;
+/// Right-pane width below which the toolbar hint is dropped.
+const HINT_MIN: f32 = 680.0;
+/// Extra padding reserved next to the scrollbar, on top of its bar width.
+const GUTTER_PAD: f32 = 8.0;
 
-/// Column widths for `Build | Release Date | File Size | Channel |
-/// Recommended | Cache Status | Actions` (2/2/1/1/2/1.5/2.5 of 12 units;
-/// actions gets the extra half-unit for its two-button rows).
-fn column_widths(avail: f32) -> [f32; 7] {
-    let units = [2.0, 2.0, 1.0, 1.0, 2.0, 1.5, 2.5];
-    let usable = (avail - COL_GAP * 6.0).max(140.0);
-    let unit = usable / 12.0;
-    units.map(|u| u * unit)
+/// Space to keep clear at the right edge of the table so the floating
+/// scrollbar never overlaps the action buttons.
+fn scroll_gutter(bar_width: f32) -> f32 {
+    bar_width + GUTTER_PAD
 }
 
-/// Split a row rect into its seven cell rects, left to right.
-fn cells_of(rect: egui::Rect, widths: &[f32; 7]) -> [egui::Rect; 7] {
-    let mut x = rect.min.x + 10.0;
-    widths.map(|w| {
-        let cell =
-            egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(w, rect.height()));
-        x += w + COL_GAP;
-        cell
-    })
+fn toolbar_hint_visible(pane_width: f32) -> bool {
+    pane_width >= HINT_MIN
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Build,
+    Date,
+    Size,
+    Channel,
+    Recommended,
+    Cache,
+    Actions,
+}
+
+impl Column {
+    fn header(self) -> &'static str {
+        match self {
+            Column::Build => "BUILD",
+            Column::Date => "RELEASE DATE",
+            Column::Size => "FILE SIZE",
+            Column::Channel => "CHANNEL",
+            Column::Recommended => "RECOMMENDED",
+            Column::Cache => "CACHE STATUS",
+            Column::Actions => "ACTIONS",
+        }
+    }
+
+    /// Smallest width that keeps this cell's content readable.
+    fn min_width(self) -> f32 {
+        match self {
+            Column::Build => 120.0,
+            Column::Date => 85.0,
+            Column::Size => 68.0,
+            Column::Channel => 62.0,
+            Column::Recommended => 92.0,
+            Column::Cache => 82.0,
+            Column::Actions => 150.0,
+        }
+    }
+
+    /// Share of the spare width this column receives.
+    fn weight(self) -> f32 {
+        match self {
+            Column::Build => 2.0,
+            Column::Date => 1.5,
+            Column::Size => 1.0,
+            Column::Channel => 1.0,
+            Column::Recommended => 2.0,
+            Column::Cache => 1.5,
+            Column::Actions => 2.5,
+        }
+    }
+}
+
+const WIDE_COLUMNS: [Column; 7] = [
+    Column::Build,
+    Column::Date,
+    Column::Size,
+    Column::Channel,
+    Column::Recommended,
+    Column::Cache,
+    Column::Actions,
+];
+const COMPACT_COLUMNS: [Column; 5] = [
+    Column::Build,
+    Column::Date,
+    Column::Channel,
+    Column::Cache,
+    Column::Actions,
+];
+
+/// Responsive column layout shared by the pinned header and the rows.
+/// `pane_width` is the right pane's full width; `gutter` is reserved on the
+/// right for the scrollbar so buttons never sit under it.
+struct TableLayout {
+    columns: &'static [Column],
+    widths: Vec<f32>,
+}
+
+impl TableLayout {
+    fn for_pane(pane_width: f32, gutter: f32) -> Self {
+        let compact = pane_width < WIDE_MIN;
+        let columns: &'static [Column] = if compact {
+            &COMPACT_COLUMNS
+        } else {
+            &WIDE_COLUMNS
+        };
+        let gaps = COL_GAP * (columns.len() as f32 - 1.0);
+        let usable = (pane_width - gutter - gaps - CELL_PAD).max(0.0);
+        let mins: Vec<f32> = columns.iter().map(|c| c.min_width()).collect();
+        let total_min: f32 = mins.iter().sum();
+        let widths = if usable >= total_min {
+            let extra = usable - total_min;
+            let total_weight: f32 = columns.iter().map(|c| c.weight()).sum();
+            columns
+                .iter()
+                .zip(&mins)
+                .map(|(c, min)| min + extra * c.weight() / total_weight)
+                .collect()
+        } else {
+            // Crushed below every minimum: scale down, never to zero.
+            let scale = usable / total_min.max(1.0);
+            mins.iter().map(|m| (m * scale).max(1.0)).collect()
+        };
+        Self { columns, widths }
+    }
+
+    /// Full width of the header/row content: left pad, cells and gaps.
+    fn content_width(&self) -> f32 {
+        CELL_PAD + self.widths.iter().sum::<f32>() + COL_GAP * (self.widths.len() as f32 - 1.0)
+    }
+
+    /// Split a row rect into one cell rect per visible column.
+    fn cells(&self, rect: egui::Rect) -> Vec<egui::Rect> {
+        let mut x = rect.min.x + CELL_PAD;
+        self.widths
+            .iter()
+            .map(|w| {
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(x, rect.min.y),
+                    egui::vec2(*w, rect.height()),
+                );
+                x += w + COL_GAP;
+                cell
+            })
+            .collect()
+    }
+
+    fn index_of(&self, column: Column) -> Option<usize> {
+        self.columns.iter().position(|c| *c == column)
+    }
 }
 
 fn channel_color(channel: crate::versions::Channel) -> egui::Color32 {
@@ -530,10 +657,49 @@ fn channel_color(channel: crate::versions::Channel) -> egui::Color32 {
     }
 }
 
-/// Draw a small coloured pill whose left edge sits at `left_center`.
-fn pill(painter: &egui::Painter, left_center: egui::Pos2, text: &str, color: egui::Color32) {
-    let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(10.5), color);
+/// Lay out a single line of text, eliding with `…` when it exceeds
+/// `max_width`, so a label can never spill into the next cell.
+fn fit_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
+/// Draw a small coloured pill whose left edge sits at `left_center`,
+/// shrinking its label so the pill never exceeds `max_width`.
+fn pill(
+    painter: &egui::Painter,
+    left_center: egui::Pos2,
+    text: &str,
+    color: egui::Color32,
+    max_width: f32,
+) {
     let pad = egui::vec2(6.0, 2.0);
+    let galley = fit_text(
+        painter,
+        text,
+        egui::FontId::proportional(10.5),
+        color,
+        (max_width - pad.x * 2.0).max(1.0),
+    );
     let size = galley.size() + pad * 2.0;
     let rect = egui::Rect::from_min_size(left_center - egui::vec2(0.0, size.y / 2.0), size);
     painter.rect_filled(
@@ -572,10 +738,10 @@ enum RowHit {
     CancelDelete,
 }
 
-/// Pinned column header, sharing [`column_widths`] with the rows below.
-fn table_header(ui: &mut egui::Ui, widths: &[f32; 7]) {
+/// Pinned column header, sharing the row layout so titles stay aligned.
+fn table_header(ui: &mut egui::Ui, layout: &TableLayout) {
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), HEADER_H),
+        egui::vec2(layout.content_width(), HEADER_H),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
@@ -584,41 +750,28 @@ fn table_header(ui: &mut egui::Ui, widths: &[f32; 7]) {
         egui::CornerRadius::same(4),
         theme::SURFACE.gamma_multiply(0.45),
     );
-    let cells = cells_of(rect, widths);
-    for (i, title) in [
-        "BUILD",
-        "RELEASE DATE",
-        "FILE SIZE",
-        "CHANNEL",
-        "RECOMMENDED",
-        "CACHE STATUS",
-        "ACTIONS",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let (anchor, align) = if i == 6 {
-            (
-                cells[i].right_center() - egui::vec2(2.0, 0.0),
-                egui::Align2::RIGHT_CENTER,
-            )
-        } else {
-            (cells[i].left_center(), egui::Align2::LEFT_CENTER)
-        };
-        painter.text(
-            anchor,
-            align,
-            *title,
+    for (column, cell) in layout.columns.iter().zip(layout.cells(rect)) {
+        let galley = fit_text(
+            &painter,
+            column.header(),
             egui::FontId::proportional(10.0),
             theme::MUTED,
+            cell.width() - 4.0,
         );
+        let x = if *column == Column::Actions {
+            cell.max.x - 2.0 - galley.size().x
+        } else {
+            cell.min.x
+        };
+        let y = cell.center().y - galley.size().y / 2.0;
+        painter.galley(egui::pos2(x, y), galley, theme::MUTED);
     }
 }
 
 /// One table row: highlight, metric cells, badges and its action buttons.
-fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlags) -> RowHit {
+fn build_row(ui: &mut egui::Ui, build: &Build, layout: &TableLayout, flags: RowFlags) -> RowHit {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), ROW_H),
+        egui::vec2(layout.content_width(), ROW_H),
         egui::Sense::hover(),
     );
     if !ui.is_rect_visible(rect) {
@@ -646,112 +799,174 @@ fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlag
         );
     }
 
-    let cells = cells_of(rect, widths);
+    let cells = layout.cells(rect);
+    let recommended_column_shown = layout.index_of(Column::Recommended).is_some();
 
-    // Build — emerald dot + bold mono on the current row.
-    let mut build_x = cells[0].left_center().x;
-    if flags.current {
-        painter.circle_filled(
-            egui::pos2(build_x + 3.0, rect.center().y),
-            3.0,
-            theme::GREEN,
-        );
-        build_x += 12.0;
+    for (column, cell) in layout.columns.iter().zip(&cells) {
+        match column {
+            Column::Build => {
+                // Emerald dot on the current row, and (compact mode only) a
+                // small star folding in the hidden RECOMMENDED column.
+                let mut x = cell.left_center().x;
+                if flags.current {
+                    painter.circle_filled(egui::pos2(x + 3.0, rect.center().y), 3.0, theme::GREEN);
+                    x += 12.0;
+                }
+                if flags.recommended && !recommended_column_shown {
+                    let star = fit_text(
+                        &painter,
+                        "★",
+                        egui::FontId::proportional(11.0),
+                        theme::ACCENT,
+                        cell.max.x - x,
+                    );
+                    painter.galley(
+                        egui::pos2(x, rect.center().y - star.size().y / 2.0),
+                        star,
+                        theme::ACCENT,
+                    );
+                    x += 14.0;
+                }
+                let color = if flags.current {
+                    theme::GREEN
+                } else {
+                    theme::TEXT
+                };
+                let galley = fit_text(
+                    &painter,
+                    &format!("build {}", build.id),
+                    egui::FontId::monospace(12.5),
+                    color,
+                    (cell.max.x - x).max(1.0),
+                );
+                painter.galley(
+                    egui::pos2(x, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    color,
+                );
+            }
+            Column::Date => {
+                // Fill's RFC 3339 timestamp, trimmed to the day.
+                let date = if build.published.is_empty() {
+                    "—"
+                } else if build.published.len() >= 10 {
+                    &build.published[..10]
+                } else {
+                    build.published.as_str()
+                };
+                let galley = fit_text(
+                    &painter,
+                    date,
+                    egui::FontId::monospace(11.5),
+                    theme::MUTED,
+                    cell.width(),
+                );
+                painter.galley(
+                    egui::pos2(cell.min.x, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    theme::MUTED,
+                );
+            }
+            Column::Size => {
+                let galley = fit_text(
+                    &painter,
+                    &format!("{:.1} MiB", build.size as f64 / 1_048_576.0),
+                    egui::FontId::monospace(11.5),
+                    theme::MUTED,
+                    cell.width(),
+                );
+                painter.galley(
+                    egui::pos2(cell.min.x, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    theme::MUTED,
+                );
+            }
+            Column::Channel => {
+                pill(
+                    &painter,
+                    cell.left_center(),
+                    build.channel.label(),
+                    channel_color(build.channel),
+                    cell.width(),
+                );
+            }
+            Column::Recommended => {
+                if flags.recommended {
+                    pill(
+                        &painter,
+                        cell.left_center(),
+                        "RECOMMENDED",
+                        theme::ACCENT,
+                        cell.width(),
+                    );
+                } else {
+                    let galley = fit_text(
+                        &painter,
+                        "—",
+                        egui::FontId::monospace(11.5),
+                        theme::MUTED,
+                        cell.width(),
+                    );
+                    painter.galley(
+                        egui::pos2(cell.min.x, rect.center().y - galley.size().y / 2.0),
+                        galley,
+                        theme::MUTED,
+                    );
+                }
+            }
+            Column::Cache => {
+                // While a delete is being confirmed the buttons borrow this
+                // cell, so no pill is drawn.
+                if !flags.confirming {
+                    if flags.current {
+                        pill(
+                            &painter,
+                            cell.left_center(),
+                            "CURRENT",
+                            theme::GREEN,
+                            cell.width(),
+                        );
+                    } else if flags.cached {
+                        pill(
+                            &painter,
+                            cell.left_center(),
+                            "CACHED",
+                            theme::ACCENT_SOFT,
+                            cell.width(),
+                        );
+                    } else {
+                        let galley = fit_text(
+                            &painter,
+                            "—",
+                            egui::FontId::monospace(11.5),
+                            theme::MUTED,
+                            cell.width(),
+                        );
+                        painter.galley(
+                            egui::pos2(cell.min.x, rect.center().y - galley.size().y / 2.0),
+                            galley,
+                            theme::MUTED,
+                        );
+                    }
+                }
+            }
+            Column::Actions => {}
+        }
     }
-    painter.text(
-        egui::pos2(build_x, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        format!("build {}", build.id),
-        egui::FontId::monospace(12.5),
-        if flags.current {
-            theme::GREEN
-        } else {
-            theme::TEXT
-        },
-    );
 
-    // Release date — Fill's RFC 3339 timestamp, trimmed to the day.
-    let date = if build.published.is_empty() {
-        "—"
-    } else if build.published.len() >= 10 {
-        &build.published[..10]
-    } else {
-        build.published.as_str()
-    };
-    painter.text(
-        cells[1].left_center(),
-        egui::Align2::LEFT_CENTER,
-        date,
-        egui::FontId::monospace(11.5),
-        theme::MUTED,
-    );
-
-    // File size.
-    painter.text(
-        cells[2].left_center(),
-        egui::Align2::LEFT_CENTER,
-        format!("{:.1} MiB", build.size as f64 / 1_048_576.0),
-        egui::FontId::monospace(11.5),
-        theme::MUTED,
-    );
-
-    // Channel pill.
-    pill(
-        &painter,
-        cells[3].left_center(),
-        build.channel.label(),
-        channel_color(build.channel),
-    );
-
-    // Recommended badge (latest stable of this version) or an em dash.
-    if flags.recommended {
-        pill(
-            &painter,
-            cells[4].left_center(),
-            "RECOMMENDED",
-            theme::ACCENT,
-        );
-    } else {
-        painter.text(
-            cells[4].left_center(),
-            egui::Align2::LEFT_CENTER,
-            "—",
-            egui::FontId::monospace(11.5),
-            theme::MUTED,
-        );
-    }
-
-    // Cache status: the current jar is always "CURRENT" (startup seeding
-    // keeps it in the cache too — one badge, not two). While a delete is
-    // being confirmed the buttons borrow this cell, so no pill is drawn.
-    if flags.confirming {
-        // Actions below occupy this cell.
-    } else if flags.current {
-        pill(&painter, cells[5].left_center(), "CURRENT", theme::GREEN);
-    } else if flags.cached {
-        pill(
-            &painter,
-            cells[5].left_center(),
-            "CACHED",
-            theme::ACCENT_SOFT,
-        );
-    } else {
-        painter.text(
-            cells[5].left_center(),
-            egui::Align2::LEFT_CENTER,
-            "—",
-            egui::FontId::monospace(11.5),
-            theme::MUTED,
-        );
-    }
-
-    // Actions: right-aligned buttons, drawn after the row so they win the
-    // hit test against the row background. The confirm pair borrows the
-    // cache cell's width so both buttons fit at the minimum window size.
+    // Actions: right-aligned buttons inside their own cell, so they can never
+    // reach the scrollbar gutter. The confirm pair borrows the cache cell's
+    // width so both buttons fit even at the minimum window size.
+    let actions_index = layout
+        .index_of(Column::Actions)
+        .expect("every layout has an actions column");
     let actions_rect = if flags.confirming {
-        egui::Rect::from_min_max(cells[5].min, cells[6].max)
+        match layout.index_of(Column::Cache) {
+            Some(cache) => egui::Rect::from_min_max(cells[cache].min, cells[actions_index].max),
+            None => cells[actions_index],
+        }
     } else {
-        cells[6]
+        cells[actions_index]
     };
     let mut actions = ui.new_child(
         egui::UiBuilder::new()
@@ -810,7 +1025,6 @@ fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlag
     }
     hit
 }
-
 /// The Versions tab: header chips, version rail, build table and the safety
 /// gate. Pure render — every side effect goes through `commands`.
 pub fn versions_tab(
@@ -1041,16 +1255,42 @@ pub fn versions_tab(
                             .installed
                             .as_ref()
                             .is_some_and(|t| t.mc.as_str() == version.as_str());
-                        let label = if installed_here {
-                            RichText::new(format!("● {version}")).color(theme::GREEN)
-                        } else {
-                            RichText::new(version.as_str())
-                        };
-                        // Full-width row: hover/click across the whole column.
-                        let row = ui.add_sized(
-                            [ui.available_width(), 22.0],
-                            egui::Button::selectable(selected, label),
+                        // Full-width hit area (click + wheel anywhere), but the
+                        // label stays left-aligned with a little padding.
+                        let (row_rect, row) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 22.0),
+                            egui::Sense::click(),
                         );
+                        if ui.is_rect_visible(row_rect) {
+                            let painter = ui.painter_at(row_rect);
+                            if selected {
+                                painter.rect_filled(
+                                    row_rect,
+                                    egui::CornerRadius::same(4),
+                                    ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                                );
+                            } else if row.hovered() {
+                                painter.rect_filled(
+                                    row_rect,
+                                    egui::CornerRadius::same(4),
+                                    theme::SURFACE.gamma_multiply(0.55),
+                                );
+                            }
+                        }
+                        let mut text_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(row_rect.shrink2(egui::vec2(8.0, 0.0)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        if installed_here {
+                            text_ui.label(
+                                RichText::new(format!("● {version}")).color(theme::GREEN),
+                            );
+                        } else if selected {
+                            text_ui.label(RichText::new(version.as_str()).strong());
+                        } else {
+                            text_ui.label(RichText::new(version.as_str()));
+                        }
                         if row.clicked() && !selected {
                             clicked = Some(version.clone());
                         }
@@ -1067,23 +1307,30 @@ pub fn versions_tab(
                 .max_rect(right_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
+        let pane_width = right.available_width();
         right.horizontal(|ui| {
             let toggled = ui.checkbox(&mut state.show_experimental, "Show experimental builds");
             if toggled.changed() {
                 // The recommended/visible set changes in place.
                 ui.ctx().request_repaint();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                theme::caption(
-                    ui,
-                    "Active row highlighted in emerald · cached builds switch instantly",
-                );
-            });
+            // The hint is the first thing to go when the pane narrows.
+            if toolbar_hint_visible(pane_width) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::caption(
+                        ui,
+                        "Active row highlighted in emerald · cached builds switch instantly",
+                    );
+                });
+            }
         });
         right.add_space(4.0);
 
-        let header_widths = column_widths(right.available_width());
-        table_header(&mut right, &header_widths);
+        // One layout for the header and every row, with the scrollbar's
+        // gutter already subtracted so the actions column stops short of it.
+        let gutter = scroll_gutter(right.spacing().scroll.bar_width);
+        let layout = TableLayout::for_pane(pane_width, gutter);
+        table_header(&mut right, &layout);
         right.add_space(2.0);
 
         egui::ScrollArea::vertical()
@@ -1159,7 +1406,6 @@ pub fn versions_tab(
                     .map(|e| e.build)
                     .collect();
 
-                let widths = column_widths(ui.available_width());
                 let mut hit: Option<(RowHit, u64)> = None;
                 for build in &builds {
                     let current = installed
@@ -1189,7 +1435,7 @@ pub fn versions_tab(
                         install_hint,
                         delete_enabled: state.row_delete_enabled(&selected_mc, build.id),
                     };
-                    match build_row(ui, build, &widths, flags) {
+                    match build_row(ui, build, &layout, flags) {
                         RowHit::None => {}
                         other => hit = Some((other, build.id)),
                     }
@@ -1785,15 +2031,64 @@ mod tests {
     }
 
     #[test]
-    fn table_columns_divide_the_available_width() {
-        let widths = column_widths(1000.0);
-        assert_eq!(widths.len(), 7);
-        let total: f32 = widths.iter().sum::<f32>() + COL_GAP * 6.0;
+    fn wide_table_keeps_all_seven_columns_and_respects_the_gutter() {
+        let layout = TableLayout::for_pane(900.0, 16.0);
+        assert_eq!(layout.columns, &WIDE_COLUMNS);
+        assert_eq!(layout.widths.len(), 7);
+        for (col, width) in layout.columns.iter().zip(&layout.widths) {
+            assert!(
+                *width >= col.min_width(),
+                "{col:?} below its minimum: {width}"
+            );
+        }
         assert!(
-            (total - 1000.0).abs() < 0.5,
-            "columns fill the row: {total}"
+            (layout.content_width() + 16.0 - 900.0).abs() < 0.5,
+            "content + gutter must fill the pane, got {}",
+            layout.content_width()
         );
-        assert!(widths.iter().all(|w| *w > 0.0));
+    }
+
+    #[test]
+    fn compact_table_drops_file_size_and_recommended() {
+        let layout = TableLayout::for_pane(650.0, 16.0);
+        assert_eq!(layout.columns, &COMPACT_COLUMNS);
+        assert!(layout.content_width() + 16.0 <= 650.0 + 0.5);
+        for (col, width) in layout.columns.iter().zip(&layout.widths) {
+            assert!(
+                *width >= col.min_width(),
+                "{col:?} below its minimum: {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crushed_pane_never_produces_zero_or_negative_widths() {
+        let layout = TableLayout::for_pane(200.0, 16.0);
+        assert!(layout.widths.iter().all(|w| *w >= 1.0));
+        assert!(layout.content_width() <= 200.0 + 0.5);
+    }
+
+    #[test]
+    fn row_cells_never_overlap_and_end_before_the_gutter() {
+        let layout = TableLayout::for_pane(800.0, 16.0);
+        let rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(layout.content_width(), 40.0));
+        let cells = layout.cells(rect);
+        assert_eq!(cells.len(), layout.columns.len());
+        for pair in cells.windows(2) {
+            assert!(pair[0].max.x < pair[1].min.x, "cells overlap");
+        }
+        assert!(
+            cells.last().unwrap().max.x <= 800.0 - 16.0 + 0.5,
+            "the last cell must stop before the scrollbar gutter"
+        );
+    }
+
+    #[test]
+    fn the_toolbar_hint_hides_on_narrow_panes() {
+        assert!(toolbar_hint_visible(680.0));
+        assert!(!toolbar_hint_visible(679.0));
+        assert!(!toolbar_hint_visible(500.0));
     }
 
     #[test]

@@ -540,6 +540,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = Config::with_defaults(tmp.path().join("server"), "server.jar".into());
         cfg.java_bin = "configured-java".into();
+        // `default_updates_dir()` is relative; point it into the tempdir so a
+        // real app's `updates/installed.json` can never steer the auto pick.
+        cfg.updates_dir = tmp.path().join("updates");
 
         let present17 = vec![Runtime {
             java_exe: "j17".into(),
