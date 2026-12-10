@@ -2,3 +2,9 @@ target/
 .superpowers/
 *.log
 app_settings.toml
+
+# Runtime data created next to supervisor.toml: downloaded Paper JARs,
+# portable JDKs, world snapshots and the install sidecar. Never source.
+/cache/
+/runtimes/
+/updates/
