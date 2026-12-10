@@ -47,6 +47,17 @@ pub struct VersionsState {
     pub cache: Vec<crate::cache::CacheEntry>,
     /// Total size of the cache in bytes.
     pub cache_bytes: u64,
+    /// Installed JDKs from the last `ScanJava` (Task 9).
+    pub runtimes: Vec<crate::java::Runtime>,
+    /// Major of an in-flight portable-JDK download (`None` = idle).
+    pub java_download: Option<u32>,
+    /// (downloaded bytes, total bytes) of that download.
+    pub java_progress: (u64, Option<u64>),
+    /// Sidebar text filter.
+    pub version_filter: String,
+    /// Set by `select_mc`; consumed by the render's one-shot builds-scroll
+    /// reset so switching versions never lands mid-list.
+    pub reset_builds_scroll: bool,
 }
 
 /// The tab's one-time startup commands: refresh targets and the version list.
@@ -56,7 +67,12 @@ impl VersionsState {
             return Vec::new();
         }
         self.requested = true;
-        vec![VersionsCmd::RefreshTargets, VersionsCmd::FetchVersions]
+        vec![
+            VersionsCmd::RefreshTargets,
+            VersionsCmd::FetchVersions,
+            VersionsCmd::ScanCache,
+            VersionsCmd::ScanJava,
+        ]
     }
 
     /// Ask the worker for the selected version's builds — once per selection
@@ -80,6 +96,7 @@ impl VersionsState {
         self.builds_for = None;
         self.builds_requested_for = None;
         self.acknowledge_world_change = false;
+        self.reset_builds_scroll = true;
     }
 
     /// Classify the builds pane from what actually arrived: only a response
@@ -161,6 +178,66 @@ impl VersionsState {
         })
     }
 
+    /// The selected build is the installed one (`build > 0` = known build;
+    /// `0` means "detected from a jar", never "current").
+    pub fn is_current(&self, mc: &str, build: u64) -> bool {
+        match &self.installed {
+            Some(i) => build > 0 && i.mc == mc && i.build == build,
+            None => false,
+        }
+    }
+
+    /// The selected build is already in the local jar cache.
+    pub fn is_cached(&self, mc: &str, build: u64) -> bool {
+        self.cache.iter().any(|e| e.mc == mc && e.build == build)
+    }
+
+    /// The primary button's label for the current selection + engine state:
+    /// Current / Switch (offline + cached) / Install (offline) / Stage
+    /// (anything running always stages for the next start).
+    pub fn button_label(&self, engine_state: ServerState) -> &'static str {
+        let mc = self.selected_mc.as_deref().unwrap_or("");
+        let build = self.selected_build.unwrap_or(0);
+        if self.is_current(mc, build) {
+            return "Current";
+        }
+        match engine_state {
+            ServerState::Offline if self.is_cached(mc, build) => "Switch",
+            ServerState::Offline => "Install",
+            _ => "Stage",
+        }
+    }
+
+    /// Java major the selection — or, without one, the installed jar —
+    /// needs. `None` when neither is known (badge hidden, nothing blocked).
+    pub fn java_required(&self) -> Option<u32> {
+        let mc = self
+            .selected_mc
+            .as_deref()
+            .or_else(|| self.installed.as_ref().map(|t| t.mc.as_str()))?;
+        Some(crate::java::required_java(mc))
+    }
+
+    /// Extra detail when downgrading away from a Minecraft version the
+    /// world has already booted on (the generic world-change warning still
+    /// shows alongside — this is additive, per spec).
+    pub fn downgrade_boot_warning(&self) -> Option<String> {
+        let target = self.selected_target()?;
+        let installed = self.installed.as_ref()?;
+        if direction_from_order(&self.groups, &target.mc, &installed.mc) != WorldChange::Downgrade {
+            return None;
+        }
+        let last = self.last_booted.as_deref()?;
+        if direction_from_order(&self.groups, last, &target.mc) != WorldChange::Upgrade {
+            return None;
+        }
+        Some(format!(
+            "This world has already run on Minecraft {last}; downgrading to {} can \
+             corrupt it.",
+            target.mc
+        ))
+    }
+
     /// Fold a worker event into the tab state.
     pub fn on_event(&mut self, ev: VersionsEvent) {
         match ev {
@@ -240,14 +317,28 @@ impl VersionsState {
             VersionsEvent::Failed(msg) => {
                 self.busy = false;
                 self.progress = (0, None);
+                // Also clears a JDK download's spinner: a failed job must
+                // never leave the Download button disabled forever.
+                self.java_download = None;
+                self.java_progress = (0, None);
                 self.error = Some(msg);
             }
-            // Task 7: the bridge emits these; the state folds (runtimes list,
-            // java download progress) land in Task 9 with their own tests.
-            VersionsEvent::Runtimes { .. }
-            | VersionsEvent::JdkStarted { .. }
-            | VersionsEvent::JdkProgress { .. }
-            | VersionsEvent::JdkReady { .. } => {}
+            VersionsEvent::Runtimes { entries } => {
+                self.runtimes = entries;
+            }
+            VersionsEvent::JdkStarted { major } => {
+                self.java_download = Some(major);
+                self.java_progress = (0, None);
+                self.error = None;
+            }
+            VersionsEvent::JdkProgress { downloaded, total } => {
+                self.java_progress = (downloaded, total);
+            }
+            // A fresh `Runtimes` was sent just before this.
+            VersionsEvent::JdkReady { .. } => {
+                self.java_download = None;
+                self.java_progress = (0, None);
+            }
         }
     }
 }
@@ -757,6 +848,157 @@ mod tests {
     }
 
     #[test]
+    fn initial_commands_include_cache_and_java_scans() {
+        let mut state = VersionsState::default();
+        let cmds = state.initial_commands();
+        assert_eq!(cmds.len(), 4);
+        assert!(matches!(cmds[0], VersionsCmd::RefreshTargets));
+        assert!(matches!(cmds[1], VersionsCmd::FetchVersions));
+        assert!(matches!(cmds[2], VersionsCmd::ScanCache));
+        assert!(matches!(cmds[3], VersionsCmd::ScanJava));
+    }
+
+    #[test]
+    fn button_label_matrix() {
+        let mut state = selecting("1.21.11", 133);
+
+        // uncached: Offline → Install, running → Stage.
+        assert_eq!(state.button_label(ServerState::Offline), "Install");
+        assert_eq!(state.button_label(ServerState::Online), "Stage");
+        assert_eq!(state.button_label(ServerState::Starting), "Stage");
+
+        // cached: Offline → Switch (the jar comes from the cache), but a
+        // running server always stages for the next start.
+        state.on_event(VersionsEvent::Cache {
+            entries: vec![crate::cache::CacheEntry {
+                mc: "1.21.11".into(),
+                build: 133,
+                sha256: "aa".into(),
+                path: std::path::PathBuf::from("x.jar"),
+                bytes: 1,
+            }],
+            bytes: 1,
+        });
+        assert!(state.is_cached("1.21.11", 133));
+        assert_eq!(state.button_label(ServerState::Offline), "Switch");
+        assert_eq!(state.button_label(ServerState::Online), "Stage");
+
+        // current wins over everything, in every state.
+        state.installed = Some(target("1.21.11", 133));
+        assert_eq!(state.button_label(ServerState::Offline), "Current");
+        assert_eq!(state.button_label(ServerState::Online), "Current");
+    }
+
+    #[test]
+    fn is_cached_reads_the_cache_event() {
+        let mut state = VersionsState::default();
+        assert!(!state.is_cached("1.21.11", 132));
+        state.on_event(VersionsEvent::Cache {
+            entries: vec![crate::cache::CacheEntry {
+                mc: "1.21.11".into(),
+                build: 132,
+                sha256: "aa".into(),
+                path: std::path::PathBuf::from("x.jar"),
+                bytes: 1,
+            }],
+            bytes: 1,
+        });
+        assert!(state.is_cached("1.21.11", 132));
+        assert!(!state.is_cached("1.21.11", 131), "other build");
+        assert!(!state.is_cached("1.20.4", 132), "other version");
+    }
+
+    #[test]
+    fn select_mc_requests_a_scroll_reset() {
+        let mut state = VersionsState::default();
+        assert!(!state.reset_builds_scroll);
+        state.select_mc("1.21.11");
+        assert!(state.reset_builds_scroll);
+    }
+
+    #[test]
+    fn downgrade_boot_warning_only_after_booting_newer() {
+        let mut state = selecting("1.20.4", 100);
+        state.groups = vec![
+            VersionGroup {
+                major: "1.21".into(),
+                versions: vec!["1.21.11".into()],
+            },
+            VersionGroup {
+                major: "1.20".into(),
+                versions: vec!["1.20.4".into()],
+            },
+        ];
+        state.installed = Some(target("1.21.11", 132)); // target is a downgrade
+
+        // never booted → no extra detail
+        assert!(state.downgrade_boot_warning().is_none());
+
+        // booted on the newer version → warn about the downgrade
+        state.last_booted = Some("1.21.11".into());
+        let w = state
+            .downgrade_boot_warning()
+            .expect("downgrade after booting newer must warn");
+        assert!(w.contains("1.21.11"), "{w}");
+        assert!(w.contains("1.20.4"), "{w}");
+
+        // last boot equals the target → nothing to warn about
+        state.last_booted = Some("1.20.4".into());
+        assert!(state.downgrade_boot_warning().is_none());
+
+        // a version the order does not know → no direction, no warning
+        state.last_booted = Some("1.19.0".into());
+        assert!(state.downgrade_boot_warning().is_none());
+    }
+
+    #[test]
+    fn java_required_follows_selection() {
+        let mut state = VersionsState::default();
+        assert_eq!(state.java_required(), None, "nothing known yet");
+
+        // no selection → fall back to the installed jar
+        state.installed = Some(target("1.20.4", 10));
+        assert_eq!(state.java_required(), Some(17));
+
+        // selection wins over the installed version
+        state.selected_mc = Some("1.21.11".into());
+        assert_eq!(state.java_required(), Some(21));
+    }
+
+    #[test]
+    fn jdk_events_fold_progress_and_clear_on_ready_or_failure() {
+        let mut state = VersionsState::default();
+        state.on_event(VersionsEvent::JdkStarted { major: 21 });
+        assert_eq!(state.java_download, Some(21));
+        assert_eq!(state.java_progress, (0, None));
+
+        state.on_event(VersionsEvent::JdkProgress {
+            downloaded: 5,
+            total: Some(10),
+        });
+        assert_eq!(state.java_progress, (5, Some(10)));
+
+        state.on_event(VersionsEvent::Runtimes {
+            entries: vec![crate::java::Runtime {
+                java_exe: std::path::PathBuf::from("java.exe"),
+                major: 21,
+            }],
+        });
+        assert_eq!(state.runtimes.len(), 1);
+
+        state.on_event(VersionsEvent::JdkReady { major: 21 });
+        assert_eq!(state.java_download, None);
+        assert_eq!(state.java_progress, (0, None));
+
+        // a failed download must clear the spinner too, or the Download
+        // button would stay disabled forever
+        state.on_event(VersionsEvent::JdkStarted { major: 17 });
+        state.on_event(VersionsEvent::Failed("boom".into()));
+        assert_eq!(state.java_download, None);
+        assert_eq!(state.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
     fn cache_event_is_folded() {
         let mut state = VersionsState::default();
         state.on_event(VersionsEvent::Cache {
@@ -870,7 +1112,7 @@ mod tests {
     #[test]
     fn initial_commands_run_once_and_experimental_builds_are_hidden() {
         let mut state = VersionsState::default();
-        assert_eq!(state.initial_commands().len(), 2);
+        assert_eq!(state.initial_commands().len(), 4);
         assert!(state.initial_commands().is_empty());
         state.selected_mc = Some("1.21.11".into());
         assert!(matches!(
