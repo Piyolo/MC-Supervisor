@@ -722,8 +722,11 @@ fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlag
     }
 
     // Cache status: the current jar is always "CURRENT" (startup seeding
-    // keeps it in the cache too — one badge, not two).
-    if flags.current {
+    // keeps it in the cache too — one badge, not two). While a delete is
+    // being confirmed the buttons borrow this cell, so no pill is drawn.
+    if flags.confirming {
+        // Actions below occupy this cell.
+    } else if flags.current {
         pill(&painter, cells[5].left_center(), "CURRENT", theme::GREEN);
     } else if flags.cached {
         pill(
@@ -755,7 +758,7 @@ fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlag
             .max_rect(actions_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    actions.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+    actions.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
     actions.spacing_mut().item_spacing.x = 6.0;
     let mut hit = RowHit::None;
     if flags.current {
@@ -779,7 +782,7 @@ fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlag
         if actions
             .add_enabled(
                 flags.delete_enabled,
-                egui::Button::new(RichText::new("Delete").size(12.5)),
+                egui::Button::new(RichText::new("Delete").size(12.0)),
             )
             .clicked()
         {
@@ -788,7 +791,7 @@ fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlag
         if actions
             .add_enabled(
                 flags.install_enabled,
-                egui::Button::new(RichText::new(flags.install_label).size(12.5)),
+                egui::Button::new(RichText::new(flags.install_label).size(12.0)),
             )
             .on_disabled_hover_text(flags.install_hint)
             .clicked()
