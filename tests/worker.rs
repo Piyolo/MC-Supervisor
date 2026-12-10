@@ -169,3 +169,142 @@ fn fetch_lists_reads_player_files() {
 
     drop(h);
 }
+
+// -- Cache sync (seed + fresh index after every refresh point) --------------
+
+use mc_supervisor::cache;
+use mc_supervisor::gui::worker::{VersionsCmd, VersionsEvent};
+use mc_supervisor::versions::{write_sidecar, Channel, Sidecar, Target};
+
+/// Next `Versions` event, skipping the startup `Targets`/`Runtimes` noise.
+fn recv_versions(h: &WorkerHandles) -> VersionsEvent {
+    loop {
+        match recv(h) {
+            WorkerMsg::Versions(ev) => return ev,
+            _ => continue,
+        }
+    }
+}
+
+/// A config whose sidecar names the live jar as the installed target, with
+/// `updates/` pinned inside the fixture (the default is CWD-relative) and
+/// `config_dir` pinned too: `with_defaults` derives it from `server_dir`'s
+/// parent, which for a tempdir is the shared system temp — tests would then
+/// race over one cache directory.
+fn seeded_config(tmp: &tempfile::TempDir) -> Config {
+    let mut cfg = config_for(tmp.path());
+    cfg.config_dir = tmp.path().to_path_buf();
+    cfg.updates_dir = tmp.path().join("updates");
+    fs::create_dir_all(&cfg.updates_dir).unwrap();
+    let sidecar = Sidecar {
+        project: "paper".into(),
+        mc: "1.21.11".into(),
+        build: 132,
+        channel: Channel::Stable,
+        sha256: String::new(),
+        world_version: Some(4180),
+        stamped_at_unix: 0,
+    };
+    write_sidecar(&cfg.updates_dir.join("installed.json"), &sidecar).unwrap();
+    cfg
+}
+
+/// A cache scan seeds the live jar into an empty cache exactly once:
+/// `Seeded` accompanies only the copy, `Cache` answers every scan — so the
+/// startup toast fires only when something was actually copied.
+#[test]
+fn scan_cache_seeds_the_live_jar_exactly_once() {
+    let tmp = fixture();
+    let live = b"live-jar-bytes";
+    fs::write(tmp.path().join("server.jar"), live).unwrap();
+    let h = spawn(seeded_config(&tmp), egui::Context::default());
+
+    // First scan: empty cache + live jar → copy, then the fresh index.
+    h.cmds
+        .send(EngineCmd::Versions(VersionsCmd::ScanCache))
+        .expect("worker alive");
+    match recv_versions(&h) {
+        VersionsEvent::Seeded { mc, build } => {
+            assert_eq!((mc.as_str(), build), ("1.21.11", 132));
+        }
+        other => panic!("expected Seeded on the first scan, got {other:?}"),
+    }
+    match recv_versions(&h) {
+        VersionsEvent::Cache { entries, bytes } => {
+            assert_eq!(entries.len(), 1, "the live jar is now cached");
+            assert_eq!(bytes, live.len() as u64, "readout counts the copied bytes");
+        }
+        other => panic!("expected Cache after Seeded, got {other:?}"),
+    }
+
+    // Second scan: already seeded → index only, no duplicate toast.
+    h.cmds
+        .send(EngineCmd::Versions(VersionsCmd::ScanCache))
+        .expect("worker alive");
+    match recv_versions(&h) {
+        VersionsEvent::Cache { entries, .. } => {
+            assert_eq!(entries.len(), 1, "still exactly one entry");
+        }
+        other => panic!("expected Cache without a Seeded, got {other:?}"),
+    }
+
+    drop(h);
+}
+
+/// Deleting an inactive cached jar answers with a fresh `Cache` index and
+/// never re-seeds: the live jar was untouched, so there is nothing new to
+/// copy and no seeding toast.
+#[test]
+fn delete_cached_answers_with_a_fresh_index_only() {
+    let tmp = fixture();
+    let live = b"live-jar-bytes";
+    fs::write(tmp.path().join("server.jar"), live).unwrap();
+    let cfg = seeded_config(&tmp);
+    // A second, inactive build sits in the cache next to the seeded one.
+    let other = Target {
+        project: "paper".into(),
+        mc: "1.21.11".into(),
+        build: 131,
+        channel: Channel::Stable,
+        sha256: "abcdef0123456789".into(),
+    };
+    let src = tmp.path().join("other.jar");
+    fs::write(&src, b"inactive-jar").unwrap();
+    cache::store(&cfg, &other, &src).expect("store inactive build");
+
+    let h = spawn(cfg, egui::Context::default());
+
+    // First scan: seeds the live jar alongside the pre-stored build.
+    h.cmds
+        .send(EngineCmd::Versions(VersionsCmd::ScanCache))
+        .expect("worker alive");
+    match recv_versions(&h) {
+        VersionsEvent::Seeded { build, .. } => assert_eq!(build, 132),
+        other => panic!("expected Seeded for the live jar, got {other:?}"),
+    }
+    match recv_versions(&h) {
+        VersionsEvent::Cache { entries, .. } => assert_eq!(entries.len(), 2),
+        other => panic!("expected Cache with both builds, got {other:?}"),
+    }
+
+    h.cmds
+        .send(EngineCmd::Versions(VersionsCmd::DeleteCached {
+            mc: "1.21.11".into(),
+            build: 131,
+        }))
+        .expect("worker alive");
+    match recv_versions(&h) {
+        VersionsEvent::Cache { entries, bytes } => {
+            assert_eq!(entries.len(), 1, "the inactive build is gone");
+            assert_eq!(entries[0].build, 132, "the live jar stays cached");
+            assert_eq!(
+                bytes,
+                live.len() as u64,
+                "readout drops to the live jar's size"
+            );
+        }
+        other => panic!("expected a fresh Cache after delete, got {other:?}"),
+    }
+
+    drop(h);
+}

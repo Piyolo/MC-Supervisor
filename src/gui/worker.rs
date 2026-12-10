@@ -150,6 +150,13 @@ pub enum VersionsEvent {
         entries: Vec<crate::cache::CacheEntry>,
         bytes: u64,
     },
+    /// Startup/target-load seeding copied the live jar into the cache.
+    /// Fires only on an actual copy — routine no-op scans stay silent, so
+    /// the GUI toasts this exactly once per newly discovered jar.
+    Seeded {
+        mc: String,
+        build: u64,
+    },
     /// Installed JDKs found by the latest scan.
     Runtimes {
         entries: Vec<java::Runtime>,
@@ -332,11 +339,7 @@ fn handle(
                     }));
                 }
                 VersionsCmd::ScanCache => {
-                    let idx = crate::cache::index(sup.config());
-                    let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Cache {
-                        entries: idx.entries,
-                        bytes: idx.bytes,
-                    }));
+                    push_cache(msg_tx, ctx, sup.config());
                 }
                 VersionsCmd::ScanJava => {
                     // Fresh probe, and refresh the launch-resolution cache so
@@ -348,13 +351,7 @@ fn handle(
                 VersionsCmd::DeleteCached { mc, build } => {
                     let outcome = crate::cache::delete(sup.config(), &mc, build);
                     match outcome {
-                        Ok(_) => {
-                            let idx = crate::cache::index(sup.config());
-                            let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Cache {
-                                entries: idx.entries,
-                                bytes: idx.bytes,
-                            }));
-                        }
+                        Ok(_) => push_cache(msg_tx, ctx, sup.config()),
                         Err(e) => {
                             let _ = msg_tx
                                 .send(WorkerMsg::Versions(VersionsEvent::Failed(e.to_string())));
@@ -533,6 +530,27 @@ fn install_refusal(state: ServerState) -> Option<&'static str> {
     }
 }
 
+/// Reseed the cache from the live jar (best effort), then push a fresh
+/// `Cache` index. Every refresh point routes through here — startup scan,
+/// delete, install, stage — so badges and the size readout update on the
+/// next frame with no restart. `Seeded` fires only when a copy actually
+/// happened; a seeding error degrades to an unseeded index rather than
+/// failing the command that triggered the refresh.
+fn push_cache(tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context, cfg: &Config) {
+    if let Ok(Some(entry)) = crate::cache::ensure_seeded(cfg) {
+        let _ = tx.send(WorkerMsg::Versions(VersionsEvent::Seeded {
+            mc: entry.mc,
+            build: entry.build,
+        }));
+    }
+    let idx = crate::cache::index(cfg);
+    let _ = tx.send(WorkerMsg::Versions(VersionsEvent::Cache {
+        entries: idx.entries,
+        bytes: idx.bytes,
+    }));
+    ctx.request_repaint();
+}
+
 /// Validate + spawn a versions job on the runtime. Refusals are reported as
 /// `Failed`; every outcome travels back through `msg_tx`.
 fn start_versions_job(
@@ -684,7 +702,12 @@ async fn run_versions_job(
             )
             .await
             {
-                Ok(_) => send(VersionsEvent::Staged { target }),
+                Ok(_) => {
+                    send(VersionsEvent::Staged { target });
+                    // Stage may have added an entry; the readout and badges
+                    // must reflect it on the next frame.
+                    push_cache(tx, ctx, &cfg);
+                }
                 Err(e) => send(VersionsEvent::Failed(e.to_string())),
             }
         }
@@ -727,11 +750,16 @@ async fn run_versions_job(
             )
             .await
             {
-                Ok(installed) => send(VersionsEvent::Installed {
-                    target,
-                    world_change: installed.world_change,
-                    backup: installed.backup,
-                }),
+                Ok(installed) => {
+                    send(VersionsEvent::Installed {
+                        target,
+                        world_change: installed.world_change,
+                        backup: installed.backup,
+                    });
+                    // The freshly installed build must show as CURRENT/CACHED
+                    // immediately — no restart, no manual refresh.
+                    push_cache(tx, ctx, &cfg);
+                }
                 Err(e) => send(VersionsEvent::Failed(e.to_string())),
             }
         }

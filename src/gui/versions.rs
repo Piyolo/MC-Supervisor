@@ -314,6 +314,9 @@ impl VersionsState {
                 self.cache = entries;
                 self.cache_bytes = bytes;
             }
+            // Only fires when startup seeding actually copied a jar — the
+            // toast lands with the table redesign; nothing to record yet.
+            VersionsEvent::Seeded { .. } => {}
             VersionsEvent::Failed(msg) => {
                 self.busy = false;
                 self.progress = (0, None);

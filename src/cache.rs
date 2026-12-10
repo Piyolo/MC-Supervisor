@@ -88,6 +88,41 @@ pub fn index(cfg: &Config) -> CacheIndex {
     out
 }
 
+/// Seed the cache from the jar the server actually runs.
+///
+/// A fresh config dir, a hand-dropped jar, or a first run before any
+/// install leaves the CURRENT TARGET missing from the cache, which would
+/// show an empty cache cell for the build the server is literally running.
+/// Copy it in once so every refresh reports it as cached.
+///
+/// Idempotent: an existing `(mc, build)` entry short-circuits before any
+/// hashing, so routine startup is a directory probe. Returns the entry only
+/// when a copy actually happened — callers use that to decide whether a
+/// seeding toast is warranted.
+pub fn ensure_seeded(cfg: &Config) -> Result<Option<CacheEntry>> {
+    let Some(target) = crate::versions::read_installed(cfg) else {
+        return Ok(None);
+    };
+    // Build 0 means "version known, build unknown": no table row can
+    // address it, so it never enters the cache.
+    if target.build == 0 {
+        return Ok(None);
+    }
+    if lookup(cfg, &target.mc, target.build).is_some() {
+        return Ok(None);
+    }
+    let jar = cfg.server_dir.join(&cfg.jar_name);
+    if !jar.is_file() {
+        return Ok(None);
+    }
+    // The sidecar's declared hash can be stale (hand-dropped jar, partial
+    // write): name the cache entry after the bytes actually on disk.
+    let mut target = target;
+    target.sha256 = crate::versions::sha256_file(&jar)?;
+    store(cfg, &target, &jar)?;
+    Ok(lookup(cfg, &target.mc, target.build))
+}
+
 /// Remove one entry. `false` when nothing matched.
 pub fn delete(cfg: &Config, mc: &str, build: u64) -> Result<bool> {
     let Some(entry) = lookup(cfg, mc, build) else {
@@ -174,5 +209,89 @@ mod tests {
         assert!(lookup(&cfg, "26.4", 7).is_some());
         assert!(lookup(&cfg, "1.20.4", 132).is_none(), "other version");
         assert_eq!(index(&cfg).entries.len(), 3);
+    }
+
+    // -- Startup seeding ----------------------------------------------------
+
+    use crate::versions::{installed_sidecar_path, sha256_file, write_sidecar, Sidecar};
+
+    /// `with_defaults` leaves `updates_dir` CWD-relative; point it inside
+    /// the fixture so sidecar reads never touch the repo.
+    fn absolute_updates(cfg: &mut Config) {
+        cfg.updates_dir = cfg.server_dir.join("updates");
+    }
+
+    fn sidecar(mc: &str, build: u64) -> Sidecar {
+        Sidecar {
+            project: "paper".into(),
+            mc: mc.into(),
+            build,
+            channel: Channel::Stable,
+            // Deliberately wrong: seeding must hash the actual file.
+            sha256: "deadbeef".into(),
+            world_version: Some(4180),
+            stamped_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn ensure_seeded_copies_the_live_jar_once() {
+        let (_tmp, mut cfg) = fixture();
+        absolute_updates(&mut cfg);
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+        let jar = b"live-jar-bytes";
+        std::fs::write(cfg.server_dir.join("server.jar"), jar).unwrap();
+        write_sidecar(&installed_sidecar_path(&cfg), &sidecar("1.21.11", 132)).unwrap();
+
+        let seeded = ensure_seeded(&cfg).unwrap().expect("first call copies");
+        assert_eq!((seeded.mc.as_str(), seeded.build), ("1.21.11", 132));
+
+        let entry = lookup(&cfg, "1.21.11", 132).expect("registered in the index");
+        assert_eq!(entry.bytes, jar.len() as u64, "copied byte-for-byte");
+        let real = sha256_file(&cfg.server_dir.join("server.jar")).unwrap();
+        assert_eq!(
+            entry.sha256,
+            real[..16],
+            "the name carries the real file hash, not the sidecar's"
+        );
+
+        assert!(
+            ensure_seeded(&cfg).unwrap().is_none(),
+            "second call is a no-op"
+        );
+
+        delete(&cfg, "1.21.11", 132).unwrap();
+        assert!(
+            ensure_seeded(&cfg).unwrap().is_some(),
+            "re-seeds after the entry disappeared"
+        );
+    }
+
+    #[test]
+    fn ensure_seeded_skips_when_there_is_nothing_to_seed() {
+        let (_tmp, mut cfg) = fixture();
+        absolute_updates(&mut cfg);
+        std::fs::create_dir_all(&cfg.server_dir).unwrap();
+
+        // No sidecar, no jar → target unknown.
+        assert!(ensure_seeded(&cfg).unwrap().is_none());
+
+        // Jar present but the sidecar reports an unknown build (0): not
+        // addressable by any table row, so it never enters the cache.
+        std::fs::write(cfg.server_dir.join("server.jar"), b"j").unwrap();
+        let mut unknown = sidecar("1.21.11", 0);
+        unknown.channel = Channel::Unknown;
+        write_sidecar(&installed_sidecar_path(&cfg), &unknown).unwrap();
+        assert!(ensure_seeded(&cfg).unwrap().is_none());
+        assert!(
+            index(&cfg).entries.is_empty(),
+            "build 0 never enters the cache"
+        );
+
+        // Sidecar claims a build but the live jar is gone → nothing to copy.
+        std::fs::remove_file(cfg.server_dir.join("server.jar")).unwrap();
+        write_sidecar(&installed_sidecar_path(&cfg), &sidecar("1.21.11", 132)).unwrap();
+        assert!(ensure_seeded(&cfg).unwrap().is_none());
+        assert!(index(&cfg).entries.is_empty());
     }
 }
