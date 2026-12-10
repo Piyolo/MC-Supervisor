@@ -390,8 +390,8 @@ fn staged_label(s: &Target) -> String {
 
 /// Build-grid tile metrics: square-ish cards, sized so a row always fits
 /// the free width of the right pane.
-const TILE_W_MIN: f32 = 150.0;
-const TILE_H: f32 = 96.0;
+const TILE_W_MIN: f32 = 180.0;
+const TILE_H: f32 = 104.0;
 
 /// Per-tile status, computed once per build before drawing.
 #[derive(Debug, Clone, Copy)]
@@ -400,12 +400,41 @@ struct TileFlags {
     current: bool,
     staged: bool,
     recommended: bool,
+    /// In the local jar cache (raw cache membership; the badge and the
+    /// delete affordance additionally require `!current`).
+    cached: bool,
+}
+
+/// What a tile click resolved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileHit {
+    None,
+    Select,
+    Delete,
+}
+
+/// Resolve a click position against the tile and its optional delete
+/// affordance (the `×` in the top-right corner). Outside the tile or
+/// without a pointer → [`TileHit::None`].
+fn tile_hit(rect: egui::Rect, delete_rect: Option<egui::Rect>, pos: Option<egui::Pos2>) -> TileHit {
+    let Some(pos) = pos else {
+        return TileHit::None;
+    };
+    if !rect.contains(pos) {
+        return TileHit::None;
+    }
+    if let Some(d) = delete_rect {
+        if d.contains(pos) {
+            return TileHit::Delete;
+        }
+    }
+    TileHit::Select
 }
 
 /// Draw one build tile (number, channel, date, size, status badges) and
-/// report whether it was clicked. Painted manually: the tile is a fixed
+/// report what was clicked. Painted manually: the tile is a fixed
 /// square, not a text widget.
-fn build_tile(ui: &mut egui::Ui, build: &Build, width: f32, flags: TileFlags) -> bool {
+fn build_tile(ui: &mut egui::Ui, build: &Build, width: f32, flags: TileFlags) -> TileHit {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TILE_H), egui::Sense::click());
 
     let fill = if flags.selected {
@@ -483,28 +512,55 @@ fn build_tile(ui: &mut egui::Ui, build: &Build, width: f32, flags: TileFlags) ->
     );
     y += 16.0;
 
-    // Status badges left to right, each in its own colour.
+    // Status badges left to right, each in its own colour; a badge that
+    // would pass the right edge wraps to a second line (TILE_H fits two).
     let badge_font = egui::FontId::proportional(9.5);
     let mut bx = x;
+    let mut by = y;
     for (text, color) in [
         flags.recommended.then_some(("RECOMMENDED", theme::ACCENT)),
         flags.current.then_some(("CURRENT", theme::GREEN)),
+        (flags.cached && !flags.current).then_some(("CACHED", theme::ACCENT_SOFT)),
         flags.staged.then_some(("STAGED", theme::AMBER)),
     ]
     .into_iter()
     .flatten()
     {
-        let r = painter.text(
-            egui::pos2(bx, y),
-            egui::Align2::LEFT_TOP,
-            text,
-            badge_font.clone(),
-            color,
-        );
-        bx += r.width() + 8.0;
+        let galley = painter.layout_no_wrap(text.to_string(), badge_font.clone(), color);
+        let w = galley.size().x;
+        if bx > x && bx + w > rect.max.x - 8.0 {
+            bx = x;
+            by += 14.0;
+        }
+        painter.galley(egui::pos2(bx, by), galley, color);
+        bx += w + 8.0;
     }
 
-    response.clicked()
+    // Delete affordance: cached but not the current build. Muted at rest,
+    // red while the tile is hovered.
+    let delete_rect = (flags.cached && !flags.current).then(|| {
+        egui::Rect::from_min_size(rect.max - egui::vec2(20.0, 20.0), egui::vec2(14.0, 14.0))
+    });
+    if let Some(d) = delete_rect {
+        let color = if response.hovered() {
+            theme::RED
+        } else {
+            theme::MUTED
+        };
+        painter.text(
+            d.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+
+    if response.clicked() {
+        tile_hit(rect, delete_rect, response.interact_pointer_pos())
+    } else {
+        TileHit::None
+    }
 }
 
 /// The Versions tab: header chips, version/build panes, safety gate and the
@@ -544,6 +600,8 @@ pub fn versions_tab(
                         "Waiting for the current download…"
                     } else if state.requires_ack() && !state.acknowledge_world_change {
                         "Confirm the world-change warning first"
+                    } else if label == "Current" {
+                        "This build is already installed"
                     } else {
                         "This build is already installed or staged"
                     };
@@ -737,6 +795,13 @@ pub fn versions_tab(
                 // The recommended/visible set changes in place.
                 ui.ctx().request_repaint();
             }
+            theme::caption(
+                ui,
+                &format!(
+                    "cache {:.0} MiB",
+                    state.cache_bytes as f64 / 1_048_576.0
+                ),
+            );
         });
         right.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -820,7 +885,17 @@ pub fn versions_tab(
                         let tile_w =
                             ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).max(96.0);
 
+                        // Cached builds of the selected version, from the
+                        // cloned data so the row closure never holds `state`.
+                        let cached_builds: std::collections::HashSet<u64> = state
+                            .cache
+                            .iter()
+                            .filter(|e| e.mc == selected_mc)
+                            .map(|e| e.build)
+                            .collect();
+
                         let mut clicked: Option<u64> = None;
+                        let mut delete: Option<(String, u64)> = None;
                         for row in builds.chunks(cols) {
                             ui.horizontal(|ui| {
                                 for build in row {
@@ -833,9 +908,14 @@ pub fn versions_tab(
                                             t.mc == selected_mc && t.build == build.id
                                         }),
                                         recommended: recommended == Some(build.id),
+                                        cached: cached_builds.contains(&build.id),
                                     };
-                                    if build_tile(ui, build, tile_w, flags) {
-                                        clicked = Some(build.id);
+                                    match build_tile(ui, build, tile_w, flags) {
+                                        TileHit::Select => clicked = Some(build.id),
+                                        TileHit::Delete => {
+                                            delete = Some((selected_mc.clone(), build.id));
+                                        }
+                                        TileHit::None => {}
                                     }
                                 }
                             });
@@ -843,6 +923,14 @@ pub fn versions_tab(
                         if let Some(id) = clicked {
                             state.selected_build = Some(id);
                             state.acknowledge_world_change = false;
+                        }
+                        if let Some((mc, build)) = delete {
+                            // The worker answers with a fresh `Cache` event,
+                            // which updates the badge and the readout.
+                            commands.push(EngineCmd::Versions(VersionsCmd::DeleteCached {
+                                mc,
+                                build,
+                            }));
                         }
             });
     });
@@ -1236,6 +1324,68 @@ mod tests {
             "tab occupied {used}px of a {}px viewport",
             screen.height()
         );
+        assert!(commands.is_empty(), "a headless frame clicks nothing");
+    }
+
+    #[test]
+    fn tile_hit_geometry() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(150.0, 96.0));
+        let delete_rect =
+            egui::Rect::from_min_size(rect.max - egui::vec2(20.0, 20.0), egui::vec2(14.0, 14.0));
+
+        // Click inside the delete affordance → Delete.
+        assert_eq!(
+            tile_hit(rect, Some(delete_rect), Some(delete_rect.center())),
+            TileHit::Delete
+        );
+        // Elsewhere inside the tile → Select.
+        assert_eq!(
+            tile_hit(
+                rect,
+                Some(delete_rect),
+                Some(rect.min + egui::vec2(10.0, 10.0))
+            ),
+            TileHit::Select
+        );
+        // No affordance → any click inside the tile selects.
+        assert_eq!(
+            tile_hit(rect, None, Some(delete_rect.center())),
+            TileHit::Select
+        );
+        // Click outside the tile → nothing.
+        assert_eq!(
+            tile_hit(rect, Some(delete_rect), Some(egui::pos2(10.0, 10.0))),
+            TileHit::None
+        );
+        // No pointer (not a click) → nothing.
+        assert_eq!(tile_hit(rect, Some(delete_rect), None), TileHit::None);
+    }
+
+    #[test]
+    fn versions_tab_renders_cached_tiles_without_commands() {
+        let ctx = egui::Context::default();
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![VersionGroup {
+            major: "1.21".into(),
+            versions: vec!["1.21.11".into()],
+        }];
+        state.builds_for = Some("1.21.11".into());
+        state.installed = Some(target("1.21.11", 132));
+        state.on_event(VersionsEvent::Cache {
+            entries: vec![crate::cache::CacheEntry {
+                mc: "1.21.11".into(),
+                build: 133,
+                sha256: "aa".into(),
+                path: std::path::PathBuf::from("x.jar"),
+                bytes: 1,
+            }],
+            bytes: 1,
+        });
+        let mut commands = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        output.drop_without_applying_deltas();
         assert!(commands.is_empty(), "a headless frame clicks nothing");
     }
 
