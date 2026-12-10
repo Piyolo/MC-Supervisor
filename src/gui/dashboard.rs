@@ -746,21 +746,7 @@ pub fn placeholder(ui: &mut egui::Ui, tab: Tab, _state: &DashboardState) {
                             ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
                         }
                     }
-                    Tab::Settings => {
-                        for line in [
-                            "server.properties — read-only; the supervisor never rewrites it",
-                            "JVM memory and arguments (currently set in supervisor.toml)",
-                            "playit agent path, arguments and auto-detection",
-                        ] {
-                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
-                        }
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Editing controls arrive in a later pass.")
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                    }
+                    // Tab::Settings routes to App::ui_settings, never here.
                     _ => {}
                 }
             });

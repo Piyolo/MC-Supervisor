@@ -419,6 +419,7 @@ impl App {
                     }
                 }
             }
+            dashboard::Tab::Settings => self.ui_settings(ui),
             tab => dashboard::placeholder(ui, tab, &self.dashboard),
         }
 
@@ -431,6 +432,48 @@ impl App {
             }
             Some(dashboard::Action::ChangeServer) => self.change_server(),
         }
+    }
+
+    /// The Settings tab: today just the GUI-only Java override (everything
+    /// else arrives in a later pass). Persists through
+    /// [`App::set_java_override`] → `app_settings.toml` + `ConfigureJava`.
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        theme::card().show(ui, |ui| {
+            ui.label(egui::RichText::new("Settings").size(18.0).strong());
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Java runtime").strong());
+            ui.label(
+                egui::RichText::new(
+                    "mc-supervisor picks the JDK matching the installed Minecraft version. \
+                     Override it only if automatic selection picks wrong.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt("java_override")
+                .selected_text(match self.java_override {
+                    None => "Auto (recommended)".to_string(),
+                    Some(m) => format!("Java {m}"),
+                })
+                .show_ui(ui, |ui| {
+                    // Stage the pick locally, then persist + notify the
+                    // worker only when it actually changed.
+                    let mut next = self.java_override;
+                    let mut changed = false;
+                    changed |= ui
+                        .selectable_value(&mut next, None, "Auto (recommended)")
+                        .changed();
+                    for m in [8u32, 17, 21, 25] {
+                        changed |= ui
+                            .selectable_value(&mut next, Some(m), format!("Java {m}"))
+                            .changed();
+                    }
+                    if changed {
+                        self.set_java_override(next);
+                    }
+                });
+        });
     }
 
     /// Ruling 8: veto a close while the engine isn't OFFLINE and offer the
@@ -1009,6 +1052,30 @@ mod tests {
             app.dashboard.pending_confirm,
             Some(dashboard::ConfirmKind::Stop)
         );
+        assert!(app.alert.is_none());
+        assert_eq!(app.screen, Screen::Dashboard);
+    }
+
+    #[test]
+    fn settings_tab_renders_headless() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.screen = Screen::Dashboard;
+        app.dashboard.tab = dashboard::Tab::Settings;
+        assert_eq!(app.java_override, None);
+
+        let ctx = app.ctx.clone();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.poll_messages();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.alert_banner(ui);
+                app.ui_dashboard(ui);
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        // Rendering alone persists nothing and dispatches nothing.
+        assert_eq!(app.java_override, None);
         assert!(app.alert.is_none());
         assert_eq!(app.screen, Screen::Dashboard);
     }
