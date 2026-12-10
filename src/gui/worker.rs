@@ -9,6 +9,7 @@
 //! the thread exits — no orphan, no shutdown handshake.
 
 use crate::config::Config;
+use crate::java;
 use crate::process::{LogLine, ServerState, Supervisor, Telemetry};
 use crate::server_files;
 use crate::validation::{self, Report};
@@ -52,6 +53,11 @@ pub enum EngineCmd {
     FetchLists,
     /// Re-read the current state; answered with `Info(state)`.
     RefreshState,
+    /// GUI-only Java selection: which major to prefer on the next start
+    /// (None = fully automatic). Clears the runtime scan cache.
+    ConfigureJava {
+        override_major: Option<u32>,
+    },
     /// Versions operations (browse, install, stage, cancel).
     Versions(VersionsCmd),
 }
@@ -239,8 +245,9 @@ fn run(
     // Blocking command loop: the channel close (GUI dropped `cmds`) ends it,
     // then `runtime` and `sup` drop and the thread exits.
     let jobs = Arc::new(JobGuard::default());
+    let java_state = Arc::new(JavaState::default());
     while let Ok(cmd) = cmd_rx.recv() {
-        let msg = handle(&runtime, &sup, cmd, &jobs, &ctx, &msg_tx);
+        let msg = handle(&runtime, &sup, cmd, &jobs, &java_state, &ctx, &msg_tx);
         // The GUI may have dropped its receiver — a missing listener is not
         // a reason to die mid-command.
         if let Some(msg) = msg {
@@ -258,6 +265,7 @@ fn handle(
     sup: &Arc<Supervisor>,
     cmd: EngineCmd,
     jobs: &Arc<JobGuard>,
+    java_state: &Arc<JavaState>,
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) -> Option<WorkerMsg> {
@@ -326,17 +334,36 @@ fn handle(
                         }
                     }
                 }
-                other => start_versions_job(runtime, sup, other, jobs, ctx, msg_tx),
+                other => start_versions_job(runtime, sup, other, jobs, java_state, ctx, msg_tx),
             }
             ctx.request_repaint();
             None
         }
 
         // Async engine calls: block this thread (never the GUI's).
-        EngineCmd::Lifecycle(l) => runtime
-            .block_on(lifecycle(sup, l))
-            .err()
-            .map(|e| WorkerMsg::Error(e.to_string())),
+        EngineCmd::Lifecycle(l) => {
+            // Resolve the JDK for this start on the worker thread before
+            // spawning: manual override first, then auto for the installed
+            // MC version. None → start() keeps cfg.java_bin (CLI behavior).
+            if matches!(
+                l,
+                Lifecycle::Start | Lifecycle::Restart | Lifecycle::DrainRestart
+            ) {
+                let runtimes = java_state.scan(sup.config());
+                let launch =
+                    java::resolve_launch(sup.config(), java_state.override_major(), &runtimes);
+                sup.set_java_launch(launch);
+            }
+            runtime
+                .block_on(lifecycle(sup, l))
+                .err()
+                .map(|e| WorkerMsg::Error(e.to_string()))
+        }
+        EngineCmd::ConfigureJava { override_major } => {
+            java_state.set_override(override_major);
+            java_state.invalidate();
+            None
+        }
         EngineCmd::Raw(line) => runtime
             .block_on(sup.send_command(&line))
             .err()
@@ -383,6 +410,46 @@ async fn forward_logs(mut logs: broadcast::Receiver<LogLine>, ctx: egui::Context
 // ---------------------------------------------------------------------------
 // Versions jobs
 // ---------------------------------------------------------------------------
+
+/// Worker-local Java selection state: the manual override plus a cached
+/// runtime scan (None = needs a (re)scan). Lives on the worker thread —
+/// resolution never runs on the GUI.
+#[derive(Default)]
+struct JavaState {
+    override_major: std::sync::RwLock<Option<u32>>,
+    runtimes: std::sync::Mutex<Option<Vec<java::Runtime>>>,
+}
+
+impl JavaState {
+    /// Scanned runtimes, probing the environment only on first use.
+    fn scan(&self, cfg: &Config) -> Vec<java::Runtime> {
+        let mut cache = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            *cache = Some(java::scan(&cfg.config_dir.join("runtimes")));
+        }
+        cache.clone().unwrap_or_default()
+    }
+
+    fn override_major(&self) -> Option<u32> {
+        *self
+            .override_major
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_override(&self, major: Option<u32>) {
+        *self
+            .override_major
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = major;
+    }
+
+    /// Drop the scan cache (a new JDK may have been installed).
+    fn invalidate(&self) {
+        let mut cache = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = None;
+    }
+}
 
 /// At most one Versions job (fetch / download) runs at a time. `try_acquire`
 /// hands out a ticket whose `Drop` frees the slot.
@@ -446,6 +513,7 @@ fn start_versions_job(
     sup: &Arc<Supervisor>,
     cmd: VersionsCmd,
     jobs: &Arc<JobGuard>,
+    _java_state: &Arc<JavaState>,
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) {

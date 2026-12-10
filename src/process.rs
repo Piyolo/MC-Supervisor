@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,10 @@ impl Inner {
 pub struct Supervisor {
     cfg: Config,
     state_tx: watch::Sender<ServerState>,
+    /// GUI-resolved Java binary for the next start (None → `cfg.java_bin`,
+    /// which is exactly what the CLI uses). Written by the worker before a
+    /// lifecycle Start, read once in `start()`.
+    java_launch: std::sync::RwLock<Option<PathBuf>>,
     /// A watch `Sender` only persists/notifies while a receiver exists.
     /// We hold one alive for the process lifetime so `send()` always works
     /// (state transitions + `changed()` waiters), rather than failing because
@@ -156,6 +160,7 @@ impl Supervisor {
         Arc::new(Supervisor {
             cfg,
             state_tx,
+            java_launch: std::sync::RwLock::new(None),
             _state_rx: state_rx,
             log_tx,
             telemetry_tx,
@@ -168,6 +173,18 @@ impl Supervisor {
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// The Java binary the next `start()` will use, if the GUI resolved one.
+    pub fn java_launch(&self) -> Option<PathBuf> {
+        self.java_launch.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Set (or clear) the Java binary for the next start.
+    pub fn set_java_launch(&self, p: Option<PathBuf>) {
+        if let Ok(mut g) = self.java_launch.write() {
+            *g = p;
+        }
     }
 
     pub fn state(&self) -> ServerState {
@@ -585,7 +602,15 @@ impl Supervisor {
             );
         }
 
-        let mut cmd = Command::new(&self.cfg.java_bin);
+        // GUI-resolved JDK if one was picked for this start, else the
+        // configured binary (byte-identical to the CLI path).
+        let java_bin = self
+            .java_launch
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.cfg.java_bin.clone().into());
+        let mut cmd = Command::new(&java_bin);
         cmd.args(&self.cfg.java_args)
             .arg("-jar")
             .arg(&self.cfg.jar_name)
@@ -598,7 +623,7 @@ impl Supervisor {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("failed to spawn '{}'", self.cfg.java_bin))?;
+            .with_context(|| format!("failed to spawn '{}'", java_bin.display()))?;
         let pid = child.id();
         let stdin = child.stdin.take().context("missing stdin pipe")?;
         let stdout = child.stdout.take().context("missing stdout pipe")?;
@@ -985,5 +1010,26 @@ mod tests {
             !world_lock_held(dir.path()),
             "the probe must not keep holding the lock"
         );
+    }
+
+    // -- Task 6: launch-time Java injection --------------------------------
+
+    #[test]
+    fn java_launch_defaults_to_none_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::with_defaults(dir.path().join("server"), "server.jar".into());
+        let sup = Supervisor::new(cfg);
+
+        assert_eq!(sup.java_launch(), None, "CLI default: cfg.java_bin");
+
+        sup.set_java_launch(Some("/jdk21/bin/java.exe".into()));
+        assert_eq!(
+            sup.java_launch(),
+            Some(std::path::PathBuf::from("/jdk21/bin/java.exe"))
+        );
+
+        sup.set_java_launch(None);
+        assert_eq!(sup.java_launch(), None, "clearing falls back to the config");
     }
 }
