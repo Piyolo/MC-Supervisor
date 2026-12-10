@@ -203,6 +203,14 @@ impl Supervisor {
     }
 
     fn set_state(&self, next: ServerState) {
+        // Reaching ONLINE means a jar actually ran: record which MC version
+        // the world booted on (the base for the downgrade warning). Unknown
+        // jar → nothing to record. Best-effort — never blocks the transition.
+        if next == ServerState::Online {
+            if let Some(v) = crate::versions::installed_version(&self.cfg) {
+                let _ = crate::versions::write_last_boot(&self.cfg, &v.mc);
+            }
+        }
         let _ = self.state_tx.send(next);
     }
 }

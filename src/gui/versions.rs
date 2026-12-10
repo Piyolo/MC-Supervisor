@@ -31,6 +31,8 @@ pub struct VersionsState {
     /// Live targets, kept fresh by `RefreshTargets` and the job events.
     pub installed: Option<Target>,
     pub staged: Option<Target>,
+    /// MC version the server last booted with (downgrade-warning base).
+    pub last_booted: Option<String>,
     /// Show ALPHA/BETA and `-pre`/`-rc` builds.
     pub show_experimental: bool,
     /// A download job is running.
@@ -183,7 +185,11 @@ impl VersionsState {
                     self.builds_requested_for = None;
                 }
             }
-            VersionsEvent::Targets { installed, staged } => {
+            VersionsEvent::Targets {
+                installed,
+                staged,
+                last_booted,
+            } => {
                 // Store what is on disk — including "no known target".
                 self.installed = installed;
                 if let Some(t) = &self.installed {
@@ -192,6 +198,7 @@ impl VersionsState {
                     }
                 }
                 self.staged = staged;
+                self.last_booted = last_booted;
             }
             VersionsEvent::Started { target: _ } => {
                 self.busy = true;
@@ -730,6 +737,17 @@ mod tests {
             }],
             ..VersionsState::default()
         }
+    }
+
+    #[test]
+    fn targets_event_records_last_booted() {
+        let mut state = VersionsState::default();
+        state.on_event(VersionsEvent::Targets {
+            installed: None,
+            staged: None,
+            last_booted: Some("1.21.11".into()),
+        });
+        assert_eq!(state.last_booted.as_deref(), Some("1.21.11"));
     }
 
     #[test]

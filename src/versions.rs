@@ -263,6 +263,40 @@ pub fn installed_sidecar_path(cfg: &Config) -> PathBuf {
     cfg.updates_dir.join("installed.json")
 }
 
+/// Record of the MC version the server last booted on — the downgrade
+/// warning compares against this, not against whatever is merely installed
+/// (a jar can be installed and never successfully run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastBoot {
+    pub mc: String,
+    pub at_unix: u64,
+}
+
+pub fn last_boot_path(cfg: &Config) -> PathBuf {
+    cfg.updates_dir.join("last_boot.json")
+}
+
+/// Record that the server booted with `mc` (stamped now).
+pub fn write_last_boot(cfg: &Config, mc: &str) -> Result<()> {
+    let path = last_boot_path(cfg);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let rec = LastBoot {
+        mc: mc.into(),
+        at_unix: now_unix_millis() as u64,
+    };
+    let json = serde_json::to_vec_pretty(&rec).context("failed to encode last boot")?;
+    std::fs::write(&path, json).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// What `last_boot.json` says, if anything.
+pub fn read_last_boot(cfg: &Config) -> Option<LastBoot> {
+    let text = std::fs::read_to_string(last_boot_path(cfg)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 fn sidecar_target(sidecar: Sidecar) -> Target {
     Target {
         project: sidecar.project,
@@ -900,6 +934,18 @@ pub(crate) mod tests {
         let mut cfg = crate::config::Config::with_defaults(tmp.join("server"), "server.jar".into());
         cfg.updates_dir = tmp.join("updates");
         cfg
+    }
+
+    #[test]
+    fn last_boot_sidecar_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(tmp.path());
+        assert!(read_last_boot(&cfg).is_none(), "no record yet");
+
+        write_last_boot(&cfg, "1.21.11").unwrap();
+        let rec = read_last_boot(&cfg).expect("record");
+        assert_eq!(rec.mc, "1.21.11");
+        assert!(rec.at_unix > 0);
     }
 
     #[test]

@@ -115,6 +115,8 @@ pub enum VersionsEvent {
     Targets {
         installed: Option<Target>,
         staged: Option<Target>,
+        /// MC version the server last *booted* with (downgrade warning base).
+        last_booted: Option<String>,
     },
     /// A guarded download job has started.
     Started {
@@ -211,6 +213,22 @@ fn run(
     // handed to the GUI) both see every line — broadcast semantics.
     runtime.spawn(forward_logs(sup.subscribe_logs(), ctx.clone()));
 
+    // State watcher: every transition re-sends Targets from disk, so the
+    // header/chips never go stale (e.g. a restart applies a staged jar).
+    let state_rx = sup.state_watch();
+    let cfg_w = sup.config().clone();
+    let msg_w = msg_tx.clone();
+    runtime.spawn(async move {
+        let mut state_rx = state_rx;
+        while state_rx.changed().await.is_ok() {
+            let _ = msg_w.send(WorkerMsg::Versions(VersionsEvent::Targets {
+                installed: versions::read_installed(&cfg_w),
+                staged: versions::read_staged(&cfg_w),
+                last_booted: versions::read_last_boot(&cfg_w).map(|b| b.mc),
+            }));
+        }
+    });
+
     let _ = ready_tx.send((
         sup.state_watch(),
         sup.telemetry_watch(),
@@ -282,6 +300,7 @@ fn handle(
                     let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Targets {
                         installed: versions::read_installed(cfg),
                         staged: versions::read_staged(cfg),
+                        last_booted: versions::read_last_boot(cfg).map(|s| s.mc),
                     }));
                 }
                 VersionsCmd::ScanCache => {
