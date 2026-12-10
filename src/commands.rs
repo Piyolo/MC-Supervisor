@@ -102,11 +102,21 @@ pub async fn dispatch(sup: &Arc<Supervisor>, input: &str) -> Result<Flow> {
         "whitelist" => {
             // aliases so both `whitelist` and `wl` styles work
             let rest = require_args(rest, "whitelist <add|remove|on|off|list> [player]")?;
-            passthrough(sup, &format!("whitelist {rest}"), "whitelist <add|remove|on|off|list> [player]").await?
+            passthrough(
+                sup,
+                &format!("whitelist {rest}"),
+                "whitelist <add|remove|on|off|list> [player]",
+            )
+            .await?
         }
         "wl" => {
             let rest = require_args(rest, "wl <add|remove|on|off|list> [player]")?;
-            passthrough(sup, &format!("whitelist {rest}"), "wl <add|remove|on|off|list> [player]").await?
+            passthrough(
+                sup,
+                &format!("whitelist {rest}"),
+                "wl <add|remove|on|off|list> [player]",
+            )
+            .await?
         }
         "ban" => {
             let rest = require_args(rest, "ban <player> [reason]")?;
