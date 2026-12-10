@@ -79,20 +79,39 @@ fn validate_returns_a_report_for_a_valid_fixture() {
 
 /// Brief Step 4: a lifecycle failure surfaces as `WorkerMsg::Error` fast,
 /// never a hang or a panic.
+///
+/// The fixture has no `server.jar`, so `Config::validate` refuses the
+/// start before any spawn. (A bogus `cfg.java_bin` used to be this
+/// failure, but the worker now resolves a JDK itself before every start —
+/// with a suitable JDK on the machine that spawn succeeds, by design.)
 #[test]
 fn lifecycle_error_surfaces_within_five_seconds() {
-    let tmp = fixture();
-    let mut cfg = config_for(tmp.path());
-    cfg.java_bin = "mc-supervisor-no-such-java-binary".to_string();
-    let h = spawn(cfg, egui::Context::default());
+    let tmp = tempfile::tempdir().expect("temp dir");
+    // Deliberately no server.jar: validate() must refuse the start.
+    fs::write(tmp.path().join("eula.txt"), "eula=true\n").expect("write eula.txt");
+    let h = spawn(config_for(tmp.path()), egui::Context::default());
 
     h.cmds
         .send(EngineCmd::Lifecycle(Lifecycle::Start))
         .expect("worker alive");
 
-    match recv(&h) {
-        WorkerMsg::Error(e) => assert!(!e.is_empty(), "error message must carry detail"),
-        other => panic!("expected Error, got {other:?}"),
+    // The state watcher may interleave Targets messages on transitions —
+    // the contract is that Error arrives fast, not that it is first.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let msg = h
+            .msgs
+            .recv_timeout(remaining)
+            .unwrap_or_else(|e| panic!("no Error within 5s: {e}"));
+        match msg {
+            WorkerMsg::Error(e) => {
+                assert!(!e.is_empty(), "error message must carry detail");
+                break;
+            }
+            WorkerMsg::Versions(_) => continue,
+            other => panic!("expected Error, got {other:?}"),
+        }
     }
 
     drop(h);

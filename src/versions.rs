@@ -1104,11 +1104,11 @@ pub(crate) mod tests {
     /// branch must never reach it.
     struct NoNetwork;
     impl BuildSource for NoNetwork {
-        fn versions(&self) -> impl Future<Output = Result<Vec<VersionGroup>>> + Send {
-            async { unreachable!("network hit") }
+        async fn versions(&self) -> Result<Vec<VersionGroup>> {
+            unreachable!("network hit")
         }
-        fn builds(&self, _mc: &str) -> impl Future<Output = Result<Vec<Build>>> + Send {
-            async { unreachable!("network hit") }
+        async fn builds(&self, _mc: &str) -> Result<Vec<Build>> {
+            unreachable!("network hit")
         }
     }
 
