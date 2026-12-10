@@ -458,7 +458,7 @@ impl JavaState {
     fn scan(&self, cfg: &Config) -> Vec<java::Runtime> {
         let mut cache = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
         if cache.is_none() {
-            *cache = Some(java::scan(&cfg.config_dir.join("runtimes")));
+            *cache = Some(java::scan(&cfg.runtimes_root()));
         }
         cache.clone().unwrap_or_default()
     }
@@ -783,7 +783,7 @@ async fn run_versions_job(
         VersionsCmd::DownloadJdk { major } => {
             // Zip lives beside the runtimes it feeds (updates/ is reserved
             // for apply_updates' staged files — never drop our temp there).
-            let runtimes_dir = cfg.config_dir.join("runtimes");
+            let runtimes_dir = cfg.runtimes_root();
             let dest_zip = runtimes_dir.join(format!(".tmp-jdk-{major}.zip"));
             let _ = std::fs::create_dir_all(&runtimes_dir);
 

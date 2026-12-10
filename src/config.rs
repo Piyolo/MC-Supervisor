@@ -29,6 +29,9 @@ fn default_paper_project() -> String {
 fn default_minecraft_version() -> String {
     "1.21.11".to_string()
 }
+fn default_playit_enabled() -> bool {
+    true
+}
 
 /// The raw shape of `supervisor.toml`.
 #[derive(Debug, Clone, Deserialize)]
@@ -87,6 +90,21 @@ pub struct Config {
     /// Directory the config file was loaded from; used to resolve relative paths.
     #[serde(skip)]
     pub config_dir: PathBuf,
+
+    /// Workspace that owns this server's cache, runtimes, tools and backups.
+    /// GUI-owned (`workspaces.toml` + `workspace.json`), never serialized.
+    /// `None` keeps the historical `config_dir` layout for the CLI.
+    #[serde(skip, default)]
+    pub workspace_root: Option<PathBuf>,
+
+    /// Slug of the workspace entry this config was derived from.
+    #[serde(skip, default)]
+    pub workspace_slug: Option<String>,
+
+    /// Whether the tunnel agent may start. Workspace entries can opt out;
+    /// a hand-written `supervisor.toml` defaults to enabled.
+    #[serde(skip, default = "default_playit_enabled")]
+    pub playit_enabled: bool,
 }
 
 impl Config {
@@ -155,6 +173,39 @@ impl Config {
         self.updates_dir.join("backups")
     }
 
+    /// Shared jar cache: `<workspace>/cache/jars/`, or the legacy
+    /// `<config_dir>/cache/jars/` when no workspace is set.
+    pub fn cache_root(&self) -> PathBuf {
+        match &self.workspace_root {
+            Some(root) => root.join("cache").join("jars"),
+            None => self.config_dir.join("cache").join("jars"),
+        }
+    }
+
+    /// Shared JDK store: `<workspace>/runtimes/`, or the legacy
+    /// `<config_dir>/runtimes/` when no workspace is set.
+    pub fn runtimes_root(&self) -> PathBuf {
+        match &self.workspace_root {
+            Some(root) => root.join("runtimes"),
+            None => self.config_dir.join("runtimes"),
+        }
+    }
+
+    /// Shared tools directory (`<workspace>/tools/`), if any.
+    pub fn tools_dir(&self) -> Option<PathBuf> {
+        self.workspace_root.as_ref().map(|root| root.join("tools"))
+    }
+
+    /// Where world snapshots land. Workspace servers are centralized under
+    /// `<workspace>/backups/<slug>/`; the CLI keeps `updates/backups/`.
+    pub fn backups_dir(&self) -> PathBuf {
+        match (&self.workspace_root, &self.workspace_slug) {
+            (Some(root), Some(slug)) => root.join("backups").join(slug),
+            (Some(root), None) => root.join("backups"),
+            (None, _) => self.updates_backup_dir(),
+        }
+    }
+
     /// Bare in-memory `Config` with the repo's defaults — used by the GUI
     /// wizard before a `supervisor.toml` exists. `config_dir` is the parent
     /// of `server_dir` (falling back to the current directory when
@@ -183,6 +234,9 @@ impl Config {
             playit_command: String::new(),
             playit_args: Vec::new(),
             config_dir,
+            workspace_root: None,
+            workspace_slug: None,
+            playit_enabled: true,
         }
     }
 
@@ -194,6 +248,9 @@ impl Config {
     /// server folder that already ships `playit.exe` works with no config at
     /// all.
     pub fn resolved_playit_command(&self) -> Option<PathBuf> {
+        if !self.playit_enabled {
+            return None;
+        }
         let explicit = self.playit_command.trim();
         if !explicit.is_empty() {
             let p = PathBuf::from(explicit);
@@ -209,7 +266,12 @@ impl Config {
             "playit"
         };
         let candidate = self.server_dir.join(name);
-        candidate.is_file().then_some(candidate)
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        // Workspace-managed servers share one deduplicated binary.
+        let shared = self.tools_dir()?.join(name);
+        shared.is_file().then_some(shared)
     }
 
     /// Overlay the remembered GUI choices onto this config. Touches ONLY
@@ -578,6 +640,58 @@ mod tests {
         assert_eq!(
             cfg.playit_args,
             vec!["--secret".to_string(), "x".to_string()]
+        );
+    }
+
+    // -- Workspace-aware paths (Projects Hub, slice A) ---------------------
+
+    #[test]
+    fn legacy_paths_stay_under_config_dir_without_a_workspace() {
+        let cfg = Config::parse_toml(MINIMAL, Path::new("C:/base")).unwrap();
+        assert!(cfg.workspace_root.is_none());
+        assert_eq!(cfg.cache_root(), PathBuf::from("C:/base/cache/jars"));
+        assert_eq!(cfg.runtimes_root(), PathBuf::from("C:/base/runtimes"));
+        assert_eq!(cfg.tools_dir(), None);
+        assert_eq!(cfg.backups_dir(), PathBuf::from("C:/base/updates/backups"));
+        assert!(cfg.playit_enabled, "hand-written configs keep the agent on");
+    }
+
+    #[test]
+    fn workspace_paths_route_to_the_shared_root() {
+        let mut cfg = Config::parse_toml(MINIMAL, Path::new("C:/base")).unwrap();
+        cfg.workspace_root = Some(PathBuf::from("C:/ws"));
+        cfg.workspace_slug = Some("pvp-test".into());
+        assert_eq!(cfg.cache_root(), PathBuf::from("C:/ws/cache/jars"));
+        assert_eq!(cfg.runtimes_root(), PathBuf::from("C:/ws/runtimes"));
+        assert_eq!(cfg.tools_dir(), Some(PathBuf::from("C:/ws/tools")));
+        assert_eq!(cfg.backups_dir(), PathBuf::from("C:/ws/backups/pvp-test"));
+    }
+
+    #[test]
+    fn playit_falls_back_to_the_shared_workspace_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let tools = ws.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let name = if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        };
+        let shared = tools.join(name);
+
+        let mut cfg = Config::with_defaults(tmp.path().join("server"), "server.jar".into());
+        cfg.workspace_root = Some(ws.clone());
+        assert_eq!(cfg.resolved_playit_command(), None, "nothing installed yet");
+
+        std::fs::write(&shared, "").unwrap();
+        assert_eq!(cfg.resolved_playit_command(), Some(shared));
+
+        cfg.playit_enabled = false;
+        assert_eq!(
+            cfg.resolved_playit_command(),
+            None,
+            "an entry can opt out of the tunnel"
         );
     }
 }

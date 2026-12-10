@@ -547,10 +547,10 @@ pub fn install_from_file(
     let live = cfg.server_dir.join(&cfg.jar_name);
     let mut backup = None;
     if live.is_file() {
-        std::fs::create_dir_all(cfg.updates_backup_dir())
-            .with_context(|| format!("cannot create {}", cfg.updates_backup_dir().display()))?;
+        std::fs::create_dir_all(cfg.backups_dir())
+            .with_context(|| format!("cannot create {}", cfg.backups_dir().display()))?;
         let dest = cfg
-            .updates_backup_dir()
+            .backups_dir()
             .join(format!("{}.{}", cfg.jar_name, now_unix_millis()));
         std::fs::rename(&live, &dest)
             .or_else(|_| {

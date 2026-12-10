@@ -24,6 +24,16 @@ pub fn max_players(server_dir: &Path) -> Option<u32> {
     property(server_dir, "max-players")?.parse().ok()
 }
 
+/// `server-port` from `server.properties`. `None` when missing or malformed.
+pub fn port(server_dir: &Path) -> Option<u16> {
+    property(server_dir, "server-port")?.parse().ok()
+}
+
+/// `motd` from `server.properties`, unescaped for display.
+pub fn motd(server_dir: &Path) -> Option<String> {
+    property(server_dir, "motd")
+}
+
 /// Trimmed value of `key` in `server.properties` (comments skipped).
 fn property(server_dir: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(server_dir.join("server.properties")).ok()?;
@@ -157,5 +167,21 @@ mod tests {
         fs::write(tmp.path().join("server.properties"), "max-players=oops\n").unwrap();
         assert_eq!(max_players(tmp.path()), None, "malformed value");
         assert_eq!(max_players(&tmp.path().join("missing")), None);
+    }
+
+    #[test]
+    fn port_and_motd_read_the_properties() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("server.properties"),
+            "server-port=25570\nmotd=A friendly server\n",
+        )
+        .unwrap();
+        assert_eq!(port(tmp.path()), Some(25570));
+        assert_eq!(motd(tmp.path()).as_deref(), Some("A friendly server"));
+
+        fs::write(tmp.path().join("server.properties"), "server-port=oops\n").unwrap();
+        assert_eq!(port(tmp.path()), None, "malformed value");
+        assert_eq!(motd(tmp.path()), None, "missing key");
     }
 }

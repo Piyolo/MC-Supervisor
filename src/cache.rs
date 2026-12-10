@@ -30,9 +30,9 @@ pub struct CacheIndex {
     pub bytes: u64,
 }
 
-/// `<config_dir>/cache/jars/`.
+/// `<workspace>/cache/jars/`, or the legacy `<config_dir>/cache/jars/`.
 pub fn cache_dir(cfg: &Config) -> PathBuf {
-    cfg.config_dir.join("cache").join("jars")
+    cfg.cache_root()
 }
 
 /// Copy `src` into the cache under `target`'s key. Idempotent: an entry that

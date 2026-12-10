@@ -12,6 +12,7 @@ pub mod server_files;
 pub mod updater;
 pub mod validation;
 pub mod versions;
+pub mod workspace;
 pub mod worlds;
 
 pub use config::Config;

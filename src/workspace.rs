@@ -1,0 +1,784 @@
+//! Workspaces: named roots that own servers, JDKs, the jar cache and backups.
+//!
+//! Two small files describe everything:
+//!
+//! - `workspaces.toml` (next to `supervisor.toml`) lists the known workspaces
+//!   and which one is active.
+//! - `<workspace>/workspace.json` lists the servers inside that workspace.
+//!
+//! Both are GUI-owned. `supervisor.toml` is never written, and the engine's
+//! [`Config`] is built in memory from a workspace entry.
+
+use crate::config::{load_settings, Config};
+use crate::server_files;
+use crate::versions;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// `workspaces.toml`, next to `supervisor.toml`.
+pub const BOOK_FILE: &str = "workspaces.toml";
+/// Per-workspace server index.
+pub const INDEX_FILE: &str = "workspace.json";
+/// Name of the workspace every install starts with.
+pub const DEFAULT_WORKSPACE: &str = "Default";
+/// Current `workspace.json` schema version.
+pub const INDEX_VERSION: u32 = 1;
+
+fn default_version() -> u32 {
+    INDEX_VERSION
+}
+fn default_jar_name() -> String {
+    "server.jar".to_string()
+}
+fn default_port() -> u16 {
+    25565
+}
+fn default_max_players() -> u32 {
+    20
+}
+
+// -- workspaces.toml --------------------------------------------------------
+
+/// One named root. `path` is absolute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// The workspace list plus the active selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBook {
+    pub active: String,
+    /// Set after the pre-workspace server has been linked once.
+    #[serde(default)]
+    pub auto_link_done: bool,
+    #[serde(default)]
+    pub workspaces: Vec<Workspace>,
+}
+
+/// `<config_dir>/workspaces.toml`.
+pub fn book_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(BOOK_FILE)
+}
+
+/// Default root for a fresh install: `%USERPROFILE%\mc-supervisor` when the
+/// config lives in the app's own folder, `<config_dir>/workspace` otherwise
+/// (keeps tests and portable installs self-contained).
+pub fn default_root(config_dir: &Path) -> PathBuf {
+    let own_folder = config_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("mc-supervisor"))
+        .unwrap_or(false);
+    if own_folder {
+        if let Some(home) = home_dir() {
+            return home.join("mc-supervisor");
+        }
+    }
+    config_dir.join("workspace")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+impl WorkspaceBook {
+    /// Fresh book with one `Default` workspace rooted at [`default_root`].
+    pub fn fresh(config_dir: &Path) -> WorkspaceBook {
+        WorkspaceBook {
+            active: DEFAULT_WORKSPACE.to_string(),
+            auto_link_done: false,
+            workspaces: vec![Workspace {
+                name: DEFAULT_WORKSPACE.to_string(),
+                path: default_root(config_dir),
+            }],
+        }
+    }
+
+    /// Load, or build the default book when the file is missing/malformed.
+    pub fn load(config_dir: &Path) -> WorkspaceBook {
+        let path = book_path(config_dir);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return WorkspaceBook::fresh(config_dir);
+        };
+        let Ok(mut book) = toml::from_str::<WorkspaceBook>(&text) else {
+            return WorkspaceBook::fresh(config_dir);
+        };
+        book.normalize(config_dir);
+        book
+    }
+
+    /// Guarantee at least one workspace and a resolvable active name.
+    fn normalize(&mut self, config_dir: &Path) {
+        if self.workspaces.is_empty() {
+            *self = WorkspaceBook::fresh(config_dir);
+            return;
+        }
+        if self.active_workspace().is_none() {
+            self.active = self.workspaces[0].name.clone();
+        }
+    }
+
+    /// Persist atomically (temp file + rename).
+    pub fn save(&self, config_dir: &Path) -> Result<()> {
+        let path = book_path(config_dir);
+        let text = toml::to_string(self).context("failed to encode workspaces.toml")?;
+        write_atomic(&path, text.as_bytes())
+    }
+
+    pub fn active_workspace(&self) -> Option<&Workspace> {
+        self.workspaces.iter().find(|w| w.name == self.active)
+    }
+
+    /// Find by name (case-insensitive), then by path.
+    pub fn find(&self, name_or_path: &str) -> Option<&Workspace> {
+        self.workspaces
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(name_or_path))
+            .or_else(|| {
+                let p = Path::new(name_or_path);
+                self.workspaces.iter().find(|w| w.path == p)
+            })
+    }
+}
+
+// -- workspace.json ---------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerKind {
+    /// Folder lives at `<workspace>/servers/<slug>`.
+    Managed,
+    /// Folder lives wherever the user pointed; never copied or deleted.
+    Linked,
+}
+
+impl ServerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ServerKind::Managed => "Managed Workspace Server",
+            ServerKind::Linked => "Linked External Folder",
+        }
+    }
+}
+
+/// One server registered in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerEntry {
+    pub slug: String,
+    pub kind: ServerKind,
+    pub name: String,
+    /// Absolute folder. Managed entries are resolved from the workspace when
+    /// empty, so a moved workspace keeps working.
+    #[serde(default)]
+    pub path: PathBuf,
+    /// Icon preset key (`grass`, `diamond`, …) or `custom`.
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub mc: String,
+    #[serde(default)]
+    pub build: u64,
+    #[serde(default = "default_jar_name")]
+    pub jar_name: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub playit: bool,
+    #[serde(default)]
+    pub java_override: Option<u32>,
+    #[serde(default = "default_max_players")]
+    pub max_players: u32,
+    /// Unix seconds of the last dashboard visit.
+    #[serde(default)]
+    pub last_active: u64,
+}
+
+impl ServerEntry {
+    pub fn managed(slug: &str, name: &str) -> ServerEntry {
+        ServerEntry {
+            slug: slug.to_string(),
+            kind: ServerKind::Managed,
+            name: name.to_string(),
+            path: PathBuf::new(),
+            icon: "grass".to_string(),
+            mc: String::new(),
+            build: 0,
+            jar_name: default_jar_name(),
+            port: default_port(),
+            playit: false,
+            java_override: None,
+            max_players: default_max_players(),
+            last_active: 0,
+        }
+    }
+
+    pub fn linked(slug: &str, name: &str, path: PathBuf) -> ServerEntry {
+        ServerEntry {
+            kind: ServerKind::Linked,
+            path,
+            ..ServerEntry::managed(slug, name)
+        }
+    }
+}
+
+/// `<workspace>/workspace.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceIndex {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub servers: Vec<ServerEntry>,
+}
+
+impl Default for WorkspaceIndex {
+    fn default() -> Self {
+        WorkspaceIndex {
+            version: INDEX_VERSION,
+            servers: Vec::new(),
+        }
+    }
+}
+
+impl WorkspaceIndex {
+    /// `<root>/workspace.json`.
+    pub fn path(root: &Path) -> PathBuf {
+        root.join(INDEX_FILE)
+    }
+
+    /// Missing or malformed files read as an empty index — never fatal.
+    pub fn load(root: &Path) -> WorkspaceIndex {
+        let Ok(text) = std::fs::read_to_string(Self::path(root)) else {
+            return WorkspaceIndex::default();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Atomic write: temp file + rename.
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let path = Self::path(root);
+        let json = serde_json::to_vec_pretty(self).context("failed to encode workspace.json")?;
+        write_atomic(&path, &json)
+    }
+
+    pub fn entry(&self, slug: &str) -> Option<&ServerEntry> {
+        self.servers.iter().find(|e| e.slug == slug)
+    }
+
+    pub fn entry_mut(&mut self, slug: &str) -> Option<&mut ServerEntry> {
+        self.servers.iter_mut().find(|e| e.slug == slug)
+    }
+
+    /// Insert or replace by slug.
+    pub fn upsert(&mut self, entry: ServerEntry) {
+        match self.entry_mut(&entry.slug) {
+            Some(existing) => *existing = entry,
+            None => self.servers.push(entry),
+        }
+    }
+
+    pub fn remove(&mut self, slug: &str) -> Option<ServerEntry> {
+        let idx = self.servers.iter().position(|e| e.slug == slug)?;
+        Some(self.servers.remove(idx))
+    }
+
+    /// A slug that no entry uses: `base`, then `base-2`, `base-3`, …
+    pub fn unique_slug(&self, base: &str) -> String {
+        let base = slugify(base);
+        if self.entry(&base).is_none() {
+            return base;
+        }
+        let mut n = 2;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if self.entry(&candidate).is_none() {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+}
+
+// -- Layout -----------------------------------------------------------------
+
+impl Workspace {
+    pub fn servers_dir(&self) -> PathBuf {
+        self.path.join("servers")
+    }
+    pub fn server_dir(&self, slug: &str) -> PathBuf {
+        self.servers_dir().join(slug)
+    }
+    pub fn tools_dir(&self) -> PathBuf {
+        self.path.join("tools")
+    }
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.path.join("runtimes")
+    }
+    pub fn cache_dir(&self) -> PathBuf {
+        self.path.join("cache").join("jars")
+    }
+    pub fn state_dir(&self, slug: &str) -> PathBuf {
+        self.path.join("state").join(slug)
+    }
+    pub fn backups_dir(&self, slug: &str) -> PathBuf {
+        self.path.join("backups").join(slug)
+    }
+
+    /// Create the shared layout (idempotent).
+    pub fn ensure_layout(&self) -> Result<()> {
+        for dir in [
+            self.path.clone(),
+            self.servers_dir(),
+            self.tools_dir(),
+            self.runtimes_dir(),
+            self.cache_dir(),
+            self.path.join("state"),
+            self.path.join("backups"),
+        ] {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Absolute folder for an entry: linked paths win, managed folders are
+    /// derived from the workspace so moving the workspace moves the servers.
+    pub fn server_path(&self, entry: &ServerEntry) -> PathBuf {
+        if entry.kind == ServerKind::Linked && !entry.path.as_os_str().is_empty() {
+            entry.path.clone()
+        } else {
+            self.server_dir(&entry.slug)
+        }
+    }
+
+    /// Short folder label for cards: workspace-relative when possible.
+    pub fn display_dir(&self, entry: &ServerEntry) -> String {
+        let path = self.server_path(entry);
+        path.strip_prefix(&self.path)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    /// Engine config for this entry, built in memory. Nothing is written to
+    /// `supervisor.toml`.
+    pub fn server_config(&self, entry: &ServerEntry) -> Config {
+        let mut cfg = Config::with_defaults(self.server_path(entry), entry.jar_name.clone());
+        cfg.server_name = entry.name.clone();
+        cfg.config_dir = self.path.clone();
+        cfg.workspace_root = Some(self.path.clone());
+        cfg.workspace_slug = Some(entry.slug.clone());
+        cfg.playit_enabled = entry.playit;
+        if !entry.mc.is_empty() {
+            cfg.minecraft_version = entry.mc.clone();
+        }
+        cfg.updates_dir = self.state_dir(&entry.slug);
+        cfg
+    }
+}
+
+// -- Disk usage -------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceUsage {
+    /// Bytes used by everything under the workspace root.
+    pub used_bytes: u64,
+    /// Capacity of the volume holding the workspace.
+    pub total_volume_bytes: u64,
+    /// Registered servers in the index.
+    pub server_count: usize,
+}
+
+/// Walk the workspace (symlinks are never followed) and look up the volume.
+pub fn usage(workspace: &Workspace, index: &WorkspaceIndex) -> WorkspaceUsage {
+    WorkspaceUsage {
+        used_bytes: dir_bytes(&workspace.path),
+        total_volume_bytes: volume_total(&workspace.path),
+        server_count: index.servers.len(),
+    }
+}
+
+/// Recursive byte count; unreadable entries are skipped.
+pub fn dir_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Total capacity of the disk holding `path`, or `0` when unknown.
+pub fn volume_total(path: &Path) -> u64 {
+    let probe = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Windows canonical paths carry a `\\?\` verbatim prefix that mount
+    // points do not, so compare lossy strings with the prefix removed.
+    let probe = probe.to_string_lossy().to_lowercase();
+    let probe = probe.strip_prefix(r"\\?\").unwrap_or(&probe);
+    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else {
+        return 0;
+    };
+    let mut best: Option<(usize, u64)> = None;
+    for disk in &disks {
+        let mount = disk.mount_point().to_string_lossy().to_lowercase();
+        if !probe.starts_with(&mount) {
+            continue;
+        }
+        let len = mount.len();
+        if best.map(|(l, _)| len >= l).unwrap_or(true) {
+            best = Some((len, disk.total_space()));
+        }
+    }
+    best.map(|(_, bytes)| bytes).unwrap_or(0)
+}
+
+// -- Slugs ------------------------------------------------------------------
+
+/// Lowercase ASCII slug: letters/digits kept, everything else collapses to a
+/// single dash. Empty input becomes `server`.
+pub fn slugify(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    }
+}
+
+// -- Auto-link --------------------------------------------------------------
+
+/// Link the pre-workspace server (from `app_settings.toml` / `supervisor.toml`)
+/// into the workspace exactly once. Returns `true` when an entry was added.
+///
+/// The server's files are never touched: it becomes a [`ServerKind::Linked`]
+/// entry pointing at the existing folder.
+pub fn auto_link_once(
+    config_dir: &Path,
+    book: &mut WorkspaceBook,
+    index: &mut WorkspaceIndex,
+) -> bool {
+    if book.auto_link_done || !index.servers.is_empty() {
+        book.auto_link_done = true;
+        return false;
+    }
+    let Some((name, server_dir, cfg)) = legacy_server(config_dir) else {
+        book.auto_link_done = true;
+        return false;
+    };
+    if !server_dir.is_dir() {
+        book.auto_link_done = true;
+        return false;
+    }
+
+    let slug = index.unique_slug(&name);
+    let mut entry = ServerEntry::linked(&slug, &name, server_dir.clone());
+    entry.icon = "grass".to_string();
+    entry.port = server_files::port(&server_dir).unwrap_or(25565);
+    entry.max_players = server_files::max_players(&server_dir).unwrap_or(20);
+    entry.playit = cfg.resolved_playit_command().is_some();
+    entry.jar_name = cfg.jar_name.clone();
+    if let Some(target) = versions::read_installed(&cfg) {
+        entry.mc = target.mc;
+        entry.build = target.build;
+    } else if let Some(boot) = versions::read_last_boot(&cfg) {
+        entry.mc = boot.mc;
+    }
+    index.upsert(entry);
+    book.auto_link_done = true;
+    true
+}
+
+/// `(display name, folder, config)` for the pre-workspace install, preferring
+/// GUI settings over `supervisor.toml` because the wizard owns the folder.
+fn legacy_server(config_dir: &Path) -> Option<(String, PathBuf, Config)> {
+    let cfg = Config::load(Some(&config_dir.join("supervisor.toml"))).ok();
+    let settings = load_settings(&crate::config::settings_path(config_dir));
+    let server_dir = settings
+        .as_ref()
+        .map(|s| s.server_dir.clone())
+        .or_else(|| cfg.as_ref().map(|c| c.server_dir.clone()))?;
+    let name = cfg
+        .as_ref()
+        .map(|c| c.server_name.clone())
+        .filter(|n| !n.trim().is_empty() && n != "My Minecraft Server")
+        .unwrap_or_else(|| {
+            server_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Server".to_string())
+        });
+    let mut base =
+        cfg.unwrap_or_else(|| Config::with_defaults(server_dir.clone(), "server.jar".into()));
+    if let Some(s) = &settings {
+        base.apply_settings(s);
+    }
+    base.config_dir = config_dir.to_path_buf();
+    base.updates_dir = config_dir.join("updates");
+    Some((name, server_dir, base))
+}
+
+// -- Helpers ----------------------------------------------------------------
+
+/// Write `bytes` to `path` via a sibling temp file, then rename over it.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, bytes).with_context(|| format!("cannot write {}", temp.display()))?;
+    std::fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn workspace(tmp: &TempDir) -> Workspace {
+        Workspace {
+            name: "Test".into(),
+            path: tmp.path().join("ws"),
+        }
+    }
+
+    #[test]
+    fn slugify_collapses_and_falls_back() {
+        assert_eq!(slugify("PvP Test Server"), "pvp-test-server");
+        assert_eq!(slugify("  Survival   Season 2! "), "survival-season-2");
+        assert_eq!(slugify("---"), "server");
+        assert_eq!(slugify("Ünïcode"), "n-code");
+    }
+
+    #[test]
+    fn unique_slug_counts_up() {
+        let mut index = WorkspaceIndex::default();
+        assert_eq!(index.unique_slug("Survival"), "survival");
+        index.upsert(ServerEntry::managed("survival", "Survival"));
+        assert_eq!(index.unique_slug("Survival"), "survival-2");
+        index.upsert(ServerEntry::managed("survival-2", "Survival"));
+        assert_eq!(index.unique_slug("Survival"), "survival-3");
+    }
+
+    #[test]
+    fn book_defaults_to_one_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let book = WorkspaceBook::load(tmp.path());
+        assert_eq!(book.active, DEFAULT_WORKSPACE);
+        assert_eq!(book.workspaces.len(), 1);
+        assert_eq!(book.workspaces[0].path, tmp.path().join("workspace"));
+        assert!(!book.auto_link_done);
+    }
+
+    #[test]
+    fn book_round_trips_and_repairs_the_active_name() {
+        let tmp = TempDir::new().unwrap();
+        let book = WorkspaceBook {
+            active: "gone".into(),
+            auto_link_done: true,
+            workspaces: vec![
+                Workspace {
+                    name: "Default".into(),
+                    path: tmp.path().join("a"),
+                },
+                Workspace {
+                    name: "Second".into(),
+                    path: tmp.path().join("b"),
+                },
+            ],
+        };
+        book.save(tmp.path()).unwrap();
+        assert!(book_path(tmp.path()).is_file());
+
+        let loaded = WorkspaceBook::load(tmp.path());
+        assert_eq!(loaded.active, "Default", "unknown active falls back");
+        assert_eq!(loaded.workspaces.len(), 2);
+        assert!(loaded.auto_link_done);
+        assert_eq!(loaded.find("second").unwrap().name, "Second");
+    }
+
+    #[test]
+    fn index_round_trips_and_ignores_unknown_fields() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut index = WorkspaceIndex::default();
+        let mut entry = ServerEntry::managed("pvp-test", "PvP Test");
+        entry.mc = "1.21.11".into();
+        entry.build = 132;
+        entry.playit = true;
+        index.upsert(entry);
+        index.save(&root).unwrap();
+
+        let loaded = WorkspaceIndex::load(&root);
+        assert_eq!(loaded, index);
+        assert_eq!(loaded.entry("pvp-test").unwrap().port, 25565);
+
+        // A newer build's extra keys must not break this one.
+        let text = fs::read_to_string(WorkspaceIndex::path(&root)).unwrap();
+        let patched = text.replace("\"version\": 1", "\"version\": 1, \"future\": true");
+        fs::write(WorkspaceIndex::path(&root), patched).unwrap();
+        assert_eq!(WorkspaceIndex::load(&root).servers.len(), 1);
+    }
+
+    #[test]
+    fn layout_creates_the_shared_directories() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        for dir in [
+            ws.servers_dir(),
+            ws.tools_dir(),
+            ws.runtimes_dir(),
+            ws.cache_dir(),
+            ws.path.join("state"),
+            ws.path.join("backups"),
+        ] {
+            assert!(dir.is_dir(), "missing {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn managed_paths_follow_the_workspace_and_linked_paths_stay_put() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        let managed = ServerEntry::managed("survival", "Survival");
+        assert_eq!(ws.server_path(&managed), ws.path.join("servers/survival"));
+        assert_eq!(ws.display_dir(&managed), "servers/survival");
+
+        let external = tmp.path().join("elsewhere");
+        let linked = ServerEntry::linked("pvp", "PvP", external.clone());
+        assert_eq!(ws.server_path(&linked), external);
+        assert_eq!(
+            ws.display_dir(&linked),
+            external.to_string_lossy().replace('\\', "/")
+        );
+    }
+
+    #[test]
+    fn server_config_routes_every_shared_path() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        let mut entry = ServerEntry::managed("survival", "Survival");
+        entry.mc = "1.20.4".into();
+        entry.playit = false;
+        entry.java_override = Some(17);
+
+        let cfg = ws.server_config(&entry);
+        assert_eq!(cfg.server_dir, ws.path.join("servers/survival"));
+        assert_eq!(cfg.server_name, "Survival");
+        assert_eq!(cfg.workspace_root, Some(ws.path.clone()));
+        assert_eq!(cfg.workspace_slug.as_deref(), Some("survival"));
+        assert!(!cfg.playit_enabled);
+        assert_eq!(cfg.minecraft_version, "1.20.4");
+        assert_eq!(cfg.cache_root(), ws.cache_dir());
+        assert_eq!(cfg.runtimes_root(), ws.runtimes_dir());
+        assert_eq!(cfg.backups_dir(), ws.backups_dir("survival"));
+        assert_eq!(cfg.updates_dir, ws.state_dir("survival"));
+    }
+
+    #[test]
+    fn usage_counts_files_and_reports_the_volume() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        fs::create_dir_all(ws.server_dir("a")).unwrap();
+        fs::write(ws.server_dir("a").join("world.dat"), vec![0u8; 1500]).unwrap();
+        fs::write(ws.path.join("workspace.json"), b"{}").unwrap();
+
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("a", "A"));
+        let usage = usage(&ws, &index);
+        assert_eq!(usage.used_bytes, 1502);
+        assert_eq!(usage.server_count, 1);
+        assert!(usage.total_volume_bytes >= usage.used_bytes);
+    }
+
+    #[test]
+    fn auto_link_registers_the_existing_server_once() {
+        let tmp = TempDir::new().unwrap();
+        let config_dir = tmp.path().join("app");
+        let server_dir = tmp.path().join("PvPTestServer");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(
+            config_dir.join("supervisor.toml"),
+            format!(
+                "server_name = \"PvP Test\"\nserver_dir = \"{}\"\njar_name = \"server.jar\"\n",
+                server_dir.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            server_dir.join("server.properties"),
+            "server-port=25570\nmax-players=30\n",
+        )
+        .unwrap();
+
+        let mut book = WorkspaceBook::fresh(&config_dir);
+        let mut index = WorkspaceIndex::default();
+        assert!(auto_link_once(&config_dir, &mut book, &mut index));
+
+        let entry = &index.servers[0];
+        assert_eq!(entry.kind, ServerKind::Linked);
+        assert_eq!(entry.name, "PvP Test");
+        assert_eq!(entry.path, server_dir);
+        assert_eq!(entry.port, 25570);
+        assert_eq!(entry.max_players, 30);
+        assert!(book.auto_link_done);
+
+        // Idempotent: a second run adds nothing.
+        assert!(!auto_link_once(&config_dir, &mut book, &mut index));
+        assert_eq!(index.servers.len(), 1);
+    }
+
+    #[test]
+    fn auto_link_is_skipped_when_the_index_already_has_servers() {
+        let tmp = TempDir::new().unwrap();
+        let config_dir = tmp.path().join("app");
+        fs::create_dir_all(&config_dir).unwrap();
+        let mut book = WorkspaceBook::fresh(&config_dir);
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("kept", "Kept"));
+
+        assert!(!auto_link_once(&config_dir, &mut book, &mut index));
+        assert_eq!(index.servers.len(), 1);
+        assert_eq!(index.servers[0].slug, "kept");
+    }
+}

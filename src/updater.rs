@@ -136,7 +136,7 @@ pub fn apply_updates(cfg: &Config) -> Result<Vec<String>> {
         }
         let live_jar = cfg.server_dir.join(&cfg.jar_name);
         if live_jar.is_file() {
-            let backup_dir = cfg.updates_backup_dir();
+            let backup_dir = cfg.backups_dir();
             std::fs::create_dir_all(&backup_dir)
                 .with_context(|| format!("cannot create {}", backup_dir.display()))?;
             let backup = backup_dir.join(format!("{}.{}", cfg.jar_name, stamp()));

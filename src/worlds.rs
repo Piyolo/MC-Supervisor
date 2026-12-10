@@ -36,7 +36,7 @@ pub fn backup_needed(cfg: &Config, target_mc: &str) -> bool {
     }
 }
 
-/// Copy every world folder into `updates/backups/worlds-<millis>/` and
+/// Copy every world folder into `<backups>/worlds-<millis>/` and
 /// return the created per-world directories (empty when there are none).
 pub fn backup_all(cfg: &Config) -> Result<Vec<PathBuf>> {
     let worlds = find_worlds(&cfg.server_dir);
@@ -47,7 +47,7 @@ pub fn backup_all(cfg: &Config) -> Result<Vec<PathBuf>> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let root = cfg.updates_backup_dir().join(format!("worlds-{stamp}"));
+    let root = cfg.backups_dir().join(format!("worlds-{stamp}"));
     std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
     let mut made = Vec::with_capacity(worlds.len());
     for world in &worlds {
