@@ -230,6 +230,10 @@ pub struct AppSettings {
     pub jar_name: String,
     /// RFC 3339 timestamp of the last successful validation.
     pub validated_at: String,
+    /// GUI-only Java major override: `None` = automatic selection.
+    /// (Attribute documents intent — serde already defaults a missing Option.)
+    #[serde(default)]
+    pub java_override: Option<u32>,
 }
 
 /// `<config_dir>/app_settings.toml`.
@@ -352,6 +356,7 @@ mod tests {
             server_dir: PathBuf::from("C:/servers/round-trip"),
             jar_name: "paper-1.21.11.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
+            java_override: None,
         };
         save_settings(&path, &s).unwrap();
 
@@ -360,6 +365,43 @@ mod tests {
         assert_eq!(loaded.jar_name, "paper-1.21.11.jar");
         assert_eq!(loaded.validated_at, "2026-12-08T00:00:00Z");
         assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn app_settings_round_trip_keeps_java_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = settings_path(tmp.path());
+
+        // save with Some(17) → load → Some(17)
+        let mut s = AppSettings {
+            server_dir: PathBuf::from("C:/servers/java-override"),
+            jar_name: "server.jar".to_string(),
+            validated_at: "2026-12-09T00:00:00Z".to_string(),
+            java_override: Some(17),
+        };
+        save_settings(&path, &s).unwrap();
+        assert_eq!(
+            load_settings(&path)
+                .expect("settings should load")
+                .java_override,
+            Some(17)
+        );
+
+        // An old file without the key → None (serde default), other fields intact.
+        std::fs::write(
+            &path,
+            "server_dir = \"C:/servers/old\"\njar_name = \"old.jar\"\n\
+             validated_at = \"2026-01-01T00:00:00Z\"\n",
+        )
+        .unwrap();
+        let old = load_settings(&path).expect("old settings should load");
+        assert_eq!(old.java_override, None);
+        assert_eq!(old.jar_name, "old.jar");
+
+        // Load → modify → save preserves the override.
+        s.java_override = Some(21);
+        save_settings(&path, &s).unwrap();
+        assert_eq!(load_settings(&path).unwrap().java_override, Some(21));
     }
 
     #[test]
@@ -394,6 +436,7 @@ mod tests {
             server_dir: PathBuf::from("C:/servers/new-choice"),
             jar_name: "custom.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
+            java_override: None,
         });
 
         // changed:
@@ -435,6 +478,7 @@ mod tests {
             server_dir: PathBuf::from("C:/servers/overlay"),
             jar_name: "overlay.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
+            java_override: None,
         });
 
         let after = std::fs::read(&cfg_path).unwrap();

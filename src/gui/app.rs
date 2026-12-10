@@ -46,6 +46,9 @@ pub struct App {
     awaiting_startup_validation: bool,
     /// Kept so Continue can respawn the worker against the new config.
     ctx: egui::Context,
+    /// Manual Java major override mirrored from `app_settings.toml`
+    /// (`None` = automatic). The worker learns it via `ConfigureJava`.
+    java_override: Option<u32>,
 }
 
 /// Rasterize `assets/logo.svg` into a GPU texture for the nav rail, once at
@@ -62,6 +65,7 @@ impl App {
     /// startup re-validation that decides the first screen (ruling 3).
     pub fn build(mut cfg: Config, ctx: egui::Context) -> App {
         let settings = load_settings(&settings_path(&cfg.config_dir));
+        let java_override = settings.as_ref().and_then(|s| s.java_override);
         if let Some(settings) = &settings {
             cfg.apply_settings(settings);
         }
@@ -79,9 +83,22 @@ impl App {
             last_state: None,
             awaiting_startup_validation: false,
             ctx,
+            java_override,
         };
         app.dashboard.logo = logo;
         app.refresh_dashboard_meta();
+        // The worker starts with automatic Java selection; hand it the
+        // persisted override immediately (fresh worker, fresh resolution cache).
+        if app
+            .handles
+            .cmds
+            .send(EngineCmd::ConfigureJava {
+                override_major: java_override,
+            })
+            .is_err()
+        {
+            app.alert = Some("Engine worker is not running".to_string());
+        }
         if let Some(settings) = settings {
             app.onboarding.path = settings.server_dir.to_string_lossy().into_owned();
             app.onboarding.busy = true;
@@ -113,6 +130,33 @@ impl App {
         };
         if self.handles.cmds.send(cmd).is_err() {
             self.onboarding.busy = false;
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Persist a manual Java major override (`None` = back to automatic)
+    /// and tell the worker. Load → modify → save keeps the other settings
+    /// intact; `app_settings.toml` is GUI-owned, `supervisor.toml` untouched.
+    pub fn set_java_override(&mut self, m: Option<u32>) {
+        let path = settings_path(&self.cfg.config_dir);
+        let mut s = load_settings(&path).unwrap_or_else(|| AppSettings {
+            server_dir: self.cfg.server_dir.clone(),
+            jar_name: self.cfg.jar_name.clone(),
+            validated_at: now_rfc3339(),
+            java_override: None,
+        });
+        s.java_override = m;
+        if let Err(err) = save_settings(&path, &s) {
+            self.alert = Some(format!("Could not save settings: {err:#}"));
+            return;
+        }
+        self.java_override = m;
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::ConfigureJava { override_major: m })
+            .is_err()
+        {
             self.alert = Some("Engine worker is not running".to_string());
         }
     }
@@ -203,6 +247,8 @@ impl App {
                 server_dir: report.server_dir.clone(),
                 jar_name: jar,
                 validated_at: now_rfc3339(),
+                // Load → modify → save: keep the persisted override.
+                java_override: self.java_override,
             }
         };
         if let Err(err) = save_settings(&settings_path(&self.cfg.config_dir), &settings) {
@@ -237,6 +283,18 @@ impl App {
             &mut self.handles,
             worker::spawn(self.cfg.clone(), self.ctx.clone()),
         ));
+        // Fresh worker → fresh Java resolution cache: resend the override.
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::ConfigureJava {
+                override_major: self.java_override,
+            })
+            .is_err()
+        {
+            self.alert = Some("Engine worker is not running".to_string());
+            return;
+        }
         if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
             self.alert = Some("Engine worker is not running".to_string());
             return;
@@ -580,6 +638,7 @@ mod tests {
             server_dir: server_dir.to_path_buf(),
             jar_name: "server.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
+            java_override: None,
         }
     }
 
