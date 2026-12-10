@@ -20,7 +20,6 @@ pub struct VersionsState {
     /// Version groups, newest first (sidebar).
     pub groups: Vec<VersionGroup>,
     pub selected_mc: Option<String>,
-    pub selected_build: Option<u64>,
     pub builds: Vec<Build>,
     /// MC version `builds` belongs to.
     pub builds_for: Option<String>,
@@ -58,6 +57,8 @@ pub struct VersionsState {
     /// Set by `select_mc`; consumed by the render's one-shot builds-scroll
     /// reset so switching versions never lands mid-list.
     pub reset_builds_scroll: bool,
+    /// `(mc, build)` whose row is asking "Confirm Delete" (two-step delete).
+    pub pending_delete: Option<(String, u64)>,
 }
 
 /// The tab's one-time startup commands: refresh targets and the version list.
@@ -91,11 +92,11 @@ impl VersionsState {
     /// Change the selected Minecraft version; the build list belongs to it.
     pub fn select_mc(&mut self, mc: &str) {
         self.selected_mc = Some(mc.to_string());
-        self.selected_build = None;
         self.builds.clear();
         self.builds_for = None;
         self.builds_requested_for = None;
         self.acknowledge_world_change = false;
+        self.pending_delete = None;
         self.reset_builds_scroll = true;
     }
 
@@ -120,10 +121,9 @@ impl VersionsState {
         }
     }
 
-    /// The selected build as an installable target.
-    pub fn selected_target(&self) -> Option<Target> {
-        let mc = self.selected_mc.clone()?;
-        let build_id = self.selected_build?;
+    /// Any build of the selected version as an installable target. Row
+    /// actions act on their own build; there is no build-selection concept.
+    pub fn target_for(&self, mc: &str, build_id: u64) -> Option<Target> {
         let build = self.builds.iter().find(|b| b.id == build_id)?;
         Some(Target {
             project: if self.project.is_empty() {
@@ -131,7 +131,7 @@ impl VersionsState {
             } else {
                 self.project.clone()
             },
-            mc,
+            mc: mc.to_string(),
             build: build.id,
             channel: build.channel,
             sha256: build.sha256.clone(),
@@ -147,25 +147,30 @@ impl VersionsState {
         )
     }
 
-    /// The single primary button's command, or `None` when it must be
-    /// disabled (busy, no target, already current/staged, unacked change).
-    pub fn primary_command(&self, state: ServerState) -> Option<VersionsCmd> {
-        if self.busy || self.requires_ack() && !self.acknowledge_world_change {
+    /// The command a row's install/switch/stage button emits, or `None`
+    /// when it must be disabled: busy, the current build, already staged,
+    /// or an unacknowledged cross-version change for *that row's* version.
+    pub fn row_install_command(
+        &self,
+        mc: &str,
+        build: u64,
+        engine_state: ServerState,
+    ) -> Option<VersionsCmd> {
+        if self.busy || self.is_current(mc, build) {
             return None;
         }
-        let target = self.selected_target()?;
-        if let Some(installed) = &self.installed {
-            if installed.mc == target.mc && installed.build == target.build && target.build > 0 {
-                return None;
-            }
+        let target = self.target_for(mc, build)?;
+        let needs_ack = requires_ack(self.installed.as_ref(), mc);
+        if needs_ack && !self.acknowledge_world_change {
+            return None;
         }
         if let Some(staged) = &self.staged {
-            if staged.mc == target.mc && staged.build == target.build {
+            if staged.mc == mc && staged.build == build {
                 return None;
             }
         }
-        let acknowledge_world_change = self.requires_ack() && self.acknowledge_world_change;
-        Some(match state {
+        let acknowledge_world_change = needs_ack && self.acknowledge_world_change;
+        Some(match engine_state {
             ServerState::Offline => VersionsCmd::Install {
                 target,
                 acknowledge_world_change,
@@ -176,6 +181,40 @@ impl VersionsState {
                 acknowledge_world_change,
             },
         })
+    }
+
+    /// Deletion is offered for cached, non-current builds only. It is
+    /// deliberately independent of the world-change acknowledgement: an
+    /// inactive jar never touches the world.
+    pub fn row_delete_enabled(&self, mc: &str, build: u64) -> bool {
+        !self.busy && self.is_cached(mc, build) && !self.is_current(mc, build)
+    }
+
+    /// First click on `Delete`: swap that row into its confirm state.
+    pub fn request_delete(&mut self, mc: &str, build: u64) {
+        if self.row_delete_enabled(mc, build) {
+            self.pending_delete = Some((mc.to_string(), build));
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    pub fn is_confirming_delete(&self, mc: &str, build: u64) -> bool {
+        self.pending_delete
+            .as_ref()
+            .is_some_and(|(m, b)| m == mc && *b == build)
+    }
+
+    /// Second click: consume the pending delete and answer with the command
+    /// (re-validated — the cache may have changed under the confirm row).
+    pub fn confirm_delete(&mut self) -> Option<VersionsCmd> {
+        let (mc, build) = self.pending_delete.take()?;
+        if !self.row_delete_enabled(&mc, build) {
+            return None;
+        }
+        Some(VersionsCmd::DeleteCached { mc, build })
     }
 
     /// The selected build is the installed one (`build > 0` = known build;
@@ -192,12 +231,9 @@ impl VersionsState {
         self.cache.iter().any(|e| e.mc == mc && e.build == build)
     }
 
-    /// The primary button's label for the current selection + engine state:
-    /// Current / Switch (offline + cached) / Install (offline) / Stage
-    /// (anything running always stages for the next start).
-    pub fn button_label(&self, engine_state: ServerState) -> &'static str {
-        let mc = self.selected_mc.as_deref().unwrap_or("");
-        let build = self.selected_build.unwrap_or(0);
+    /// A row's action label: Current / Switch (offline + cached) / Install
+    /// (offline) / Stage (anything running always stages for the next start).
+    pub fn row_label(&self, mc: &str, build: u64, engine_state: ServerState) -> &'static str {
         if self.is_current(mc, build) {
             return "Current";
         }
@@ -222,19 +258,18 @@ impl VersionsState {
     /// world has already booted on (the generic world-change warning still
     /// shows alongside — this is additive, per spec).
     pub fn downgrade_boot_warning(&self) -> Option<String> {
-        let target = self.selected_target()?;
+        let target_mc = self.selected_mc.as_deref()?;
         let installed = self.installed.as_ref()?;
-        if direction_from_order(&self.groups, &target.mc, &installed.mc) != WorldChange::Downgrade {
+        if direction_from_order(&self.groups, target_mc, &installed.mc) != WorldChange::Downgrade {
             return None;
         }
         let last = self.last_booted.as_deref()?;
-        if direction_from_order(&self.groups, last, &target.mc) != WorldChange::Upgrade {
+        if direction_from_order(&self.groups, last, target_mc) != WorldChange::Upgrade {
             return None;
         }
         Some(format!(
-            "This world has already run on Minecraft {last}; downgrading to {} can \
-             corrupt it.",
-            target.mc
+            "This world has already run on Minecraft {last}; downgrading to {target_mc} can \
+             corrupt it."
         ))
     }
 
@@ -290,6 +325,7 @@ impl VersionsState {
                 self.progress = (0, None);
                 self.staged = Some(target);
                 self.acknowledge_world_change = false;
+                self.pending_delete = None;
                 self.error = None;
             }
             VersionsEvent::Installed {
@@ -302,17 +338,26 @@ impl VersionsState {
                 self.installed = Some(target);
                 self.staged = None;
                 self.acknowledge_world_change = false;
+                self.pending_delete = None;
                 self.error = None;
             }
             VersionsEvent::Cancelled => {
                 self.busy = false;
                 self.progress = (0, None);
                 self.staged = None;
+                self.pending_delete = None;
                 self.error = None;
             }
             VersionsEvent::Cache { entries, bytes } => {
                 self.cache = entries;
                 self.cache_bytes = bytes;
+                // A confirm row whose jar vanished (deleted elsewhere) must
+                // not keep offering a delete that can no longer succeed.
+                if let Some((mc, build)) = &self.pending_delete {
+                    if !self.is_cached(mc, *build) {
+                        self.pending_delete = None;
+                    }
+                }
             }
             // Only fires when startup seeding actually copied a jar — the
             // toast lands with the table redesign; nothing to record yet.
@@ -391,183 +436,322 @@ fn staged_label(s: &Target) -> String {
     }
 }
 
-/// Build-grid tile metrics: square-ish cards, sized so a row always fits
-/// the free width of the right pane.
-const TILE_W_MIN: f32 = 180.0;
-const TILE_H: f32 = 104.0;
+/// Table geometry: one shared column layout for the pinned header and every
+/// row, so the columns always line up.
+const ROW_H: f32 = 40.0;
+const HEADER_H: f32 = 26.0;
+const COL_GAP: f32 = 8.0;
 
-/// Per-tile status, computed once per build before drawing.
-#[derive(Debug, Clone, Copy)]
-struct TileFlags {
-    selected: bool,
-    current: bool,
-    staged: bool,
-    recommended: bool,
-    /// In the local jar cache (raw cache membership; the badge and the
-    /// delete affordance additionally require `!current`).
-    cached: bool,
+/// Column widths for `Build | Release Date | File Size | Channel |
+/// Recommended | Cache Status | Actions` (2/2/1/1/2/1.5/2.5 of 12 units;
+/// actions gets the extra half-unit for its two-button rows).
+fn column_widths(avail: f32) -> [f32; 7] {
+    let units = [2.0, 2.0, 1.0, 1.0, 2.0, 1.5, 2.5];
+    let usable = (avail - COL_GAP * 6.0).max(140.0);
+    let unit = usable / 12.0;
+    units.map(|u| u * unit)
 }
 
-/// What a tile click resolved to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TileHit {
-    None,
-    Select,
-    Delete,
+/// Split a row rect into its seven cell rects, left to right.
+fn cells_of(rect: egui::Rect, widths: &[f32; 7]) -> [egui::Rect; 7] {
+    let mut x = rect.min.x + 10.0;
+    widths.map(|w| {
+        let cell =
+            egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(w, rect.height()));
+        x += w + COL_GAP;
+        cell
+    })
 }
 
-/// Resolve a click position against the tile and its optional delete
-/// affordance (the `×` in the top-right corner). Outside the tile or
-/// without a pointer → [`TileHit::None`].
-fn tile_hit(rect: egui::Rect, delete_rect: Option<egui::Rect>, pos: Option<egui::Pos2>) -> TileHit {
-    let Some(pos) = pos else {
-        return TileHit::None;
-    };
-    if !rect.contains(pos) {
-        return TileHit::None;
-    }
-    if let Some(d) = delete_rect {
-        if d.contains(pos) {
-            return TileHit::Delete;
-        }
-    }
-    TileHit::Select
-}
-
-/// Draw one build tile (number, channel, date, size, status badges) and
-/// report what was clicked. Painted manually: the tile is a fixed
-/// square, not a text widget.
-fn build_tile(ui: &mut egui::Ui, build: &Build, width: f32, flags: TileFlags) -> TileHit {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TILE_H), egui::Sense::click());
-
-    let fill = if flags.selected {
-        theme::SURFACE
-    } else if response.hovered() {
-        // Lift toward the card colour so the tile reads as interactive.
-        theme::INPUT.gamma_multiply(2.0)
-    } else {
-        theme::INPUT
-    };
-    let stroke = if flags.selected {
-        egui::Stroke::new(1.5, theme::ACCENT)
-    } else {
-        egui::Stroke::new(1.0, theme::BORDER)
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, egui::CornerRadius::same(7), fill);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(7),
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-
-    let x = rect.min.x + 10.0;
-    let mut y = rect.min.y + 9.0;
-
-    painter.text(
-        egui::pos2(x, y),
-        egui::Align2::LEFT_TOP,
-        format!("build {}", build.id),
-        egui::FontId::monospace(13.5),
-        theme::TEXT,
-    );
-    y += 18.0;
-
-    let channel_color = match build.channel {
+fn channel_color(channel: crate::versions::Channel) -> egui::Color32 {
+    match channel {
         crate::versions::Channel::Stable => theme::GREEN,
         crate::versions::Channel::Beta => theme::AMBER,
         crate::versions::Channel::Alpha => theme::PURPLE,
         crate::versions::Channel::Unknown => theme::MUTED,
-    };
-    painter.text(
-        egui::pos2(x, y),
-        egui::Align2::LEFT_TOP,
-        build.channel.label(),
-        egui::FontId::proportional(10.5),
-        channel_color,
-    );
-    y += 15.0;
-
-    if !build.published.is_empty() {
-        let date = &build.published;
-        let date = if date.len() >= 10 {
-            &date[..10]
-        } else {
-            date.as_str()
-        };
-        painter.text(
-            egui::pos2(x, y),
-            egui::Align2::LEFT_TOP,
-            date,
-            egui::FontId::monospace(10.5),
-            theme::MUTED,
-        );
-    }
-    y += 15.0;
-
-    painter.text(
-        egui::pos2(x, y),
-        egui::Align2::LEFT_TOP,
-        format!("{:.1} MiB", build.size as f64 / 1_048_576.0),
-        egui::FontId::monospace(10.5),
-        theme::MUTED,
-    );
-    y += 16.0;
-
-    // Status badges left to right, each in its own colour; a badge that
-    // would pass the right edge wraps to a second line (TILE_H fits two).
-    let badge_font = egui::FontId::proportional(9.5);
-    let mut bx = x;
-    let mut by = y;
-    for (text, color) in [
-        flags.recommended.then_some(("RECOMMENDED", theme::ACCENT)),
-        flags.current.then_some(("CURRENT", theme::GREEN)),
-        (flags.cached && !flags.current).then_some(("CACHED", theme::ACCENT_SOFT)),
-        flags.staged.then_some(("STAGED", theme::AMBER)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let galley = painter.layout_no_wrap(text.to_string(), badge_font.clone(), color);
-        let w = galley.size().x;
-        if bx > x && bx + w > rect.max.x - 8.0 {
-            bx = x;
-            by += 14.0;
-        }
-        painter.galley(egui::pos2(bx, by), galley, color);
-        bx += w + 8.0;
-    }
-
-    // Delete affordance: cached but not the current build. Muted at rest,
-    // red while the tile is hovered.
-    let delete_rect = (flags.cached && !flags.current).then(|| {
-        egui::Rect::from_min_size(rect.max - egui::vec2(20.0, 20.0), egui::vec2(14.0, 14.0))
-    });
-    if let Some(d) = delete_rect {
-        let color = if response.hovered() {
-            theme::RED
-        } else {
-            theme::MUTED
-        };
-        painter.text(
-            d.center(),
-            egui::Align2::CENTER_CENTER,
-            "×",
-            egui::FontId::proportional(12.0),
-            color,
-        );
-    }
-
-    if response.clicked() {
-        tile_hit(rect, delete_rect, response.interact_pointer_pos())
-    } else {
-        TileHit::None
     }
 }
 
-/// The Versions tab: header chips, version/build panes, safety gate and the
-/// primary action. Pure render — every side effect goes through `commands`.
+/// Draw a small coloured pill whose left edge sits at `left_center`.
+fn pill(painter: &egui::Painter, left_center: egui::Pos2, text: &str, color: egui::Color32) {
+    let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(10.5), color);
+    let pad = egui::vec2(6.0, 2.0);
+    let size = galley.size() + pad * 2.0;
+    let rect = egui::Rect::from_min_size(left_center - egui::vec2(0.0, size.y / 2.0), size);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(4),
+        color.gamma_multiply(0.16),
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, color.gamma_multiply(0.45)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, color);
+}
+
+/// Everything a row needs that comes from tab state, resolved by the caller.
+struct RowFlags {
+    current: bool,
+    recommended: bool,
+    cached: bool,
+    confirming: bool,
+    install_label: &'static str,
+    install_enabled: bool,
+    install_hint: &'static str,
+    delete_enabled: bool,
+}
+
+/// What a click on a row's action buttons resolved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowHit {
+    None,
+    Install,
+    Delete,
+    ConfirmDelete,
+    CancelDelete,
+}
+
+/// Pinned column header, sharing [`column_widths`] with the rows below.
+fn table_header(ui: &mut egui::Ui, widths: &[f32; 7]) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), HEADER_H),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(4),
+        theme::SURFACE.gamma_multiply(0.45),
+    );
+    let cells = cells_of(rect, widths);
+    for (i, title) in [
+        "BUILD",
+        "RELEASE DATE",
+        "FILE SIZE",
+        "CHANNEL",
+        "RECOMMENDED",
+        "CACHE STATUS",
+        "ACTIONS",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (anchor, align) = if i == 6 {
+            (
+                cells[i].right_center() - egui::vec2(2.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+            )
+        } else {
+            (cells[i].left_center(), egui::Align2::LEFT_CENTER)
+        };
+        painter.text(
+            anchor,
+            align,
+            *title,
+            egui::FontId::proportional(10.0),
+            theme::MUTED,
+        );
+    }
+}
+
+/// One table row: highlight, metric cells, badges and its action buttons.
+fn build_row(ui: &mut egui::Ui, build: &Build, widths: &[f32; 7], flags: RowFlags) -> RowHit {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ROW_H),
+        egui::Sense::hover(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return RowHit::None;
+    }
+
+    let painter = ui.painter_at(rect);
+    let fill = if flags.current {
+        theme::GREEN.gamma_multiply(0.09)
+    } else if response.hovered() {
+        theme::SURFACE.gamma_multiply(0.55)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(6), fill);
+    if flags.current {
+        // Left accent: this row is the jar on disk right now.
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + egui::vec2(0.0, 5.0),
+                egui::vec2(3.0, rect.height() - 10.0),
+            ),
+            egui::CornerRadius::same(2),
+            theme::GREEN,
+        );
+    }
+
+    let cells = cells_of(rect, widths);
+
+    // Build — emerald dot + bold mono on the current row.
+    let mut build_x = cells[0].left_center().x;
+    if flags.current {
+        painter.circle_filled(
+            egui::pos2(build_x + 3.0, rect.center().y),
+            3.0,
+            theme::GREEN,
+        );
+        build_x += 12.0;
+    }
+    painter.text(
+        egui::pos2(build_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("build {}", build.id),
+        egui::FontId::monospace(12.5),
+        if flags.current {
+            theme::GREEN
+        } else {
+            theme::TEXT
+        },
+    );
+
+    // Release date — Fill's RFC 3339 timestamp, trimmed to the day.
+    let date = if build.published.is_empty() {
+        "—"
+    } else if build.published.len() >= 10 {
+        &build.published[..10]
+    } else {
+        build.published.as_str()
+    };
+    painter.text(
+        cells[1].left_center(),
+        egui::Align2::LEFT_CENTER,
+        date,
+        egui::FontId::monospace(11.5),
+        theme::MUTED,
+    );
+
+    // File size.
+    painter.text(
+        cells[2].left_center(),
+        egui::Align2::LEFT_CENTER,
+        format!("{:.1} MiB", build.size as f64 / 1_048_576.0),
+        egui::FontId::monospace(11.5),
+        theme::MUTED,
+    );
+
+    // Channel pill.
+    pill(
+        &painter,
+        cells[3].left_center(),
+        build.channel.label(),
+        channel_color(build.channel),
+    );
+
+    // Recommended badge (latest stable of this version) or an em dash.
+    if flags.recommended {
+        pill(
+            &painter,
+            cells[4].left_center(),
+            "RECOMMENDED",
+            theme::ACCENT,
+        );
+    } else {
+        painter.text(
+            cells[4].left_center(),
+            egui::Align2::LEFT_CENTER,
+            "—",
+            egui::FontId::monospace(11.5),
+            theme::MUTED,
+        );
+    }
+
+    // Cache status: the current jar is always "CURRENT" (startup seeding
+    // keeps it in the cache too — one badge, not two).
+    if flags.current {
+        pill(&painter, cells[5].left_center(), "CURRENT", theme::GREEN);
+    } else if flags.cached {
+        pill(
+            &painter,
+            cells[5].left_center(),
+            "CACHED",
+            theme::ACCENT_SOFT,
+        );
+    } else {
+        painter.text(
+            cells[5].left_center(),
+            egui::Align2::LEFT_CENTER,
+            "—",
+            egui::FontId::monospace(11.5),
+            theme::MUTED,
+        );
+    }
+
+    // Actions: right-aligned buttons, drawn after the row so they win the
+    // hit test against the row background. The confirm pair borrows the
+    // cache cell's width so both buttons fit at the minimum window size.
+    let actions_rect = if flags.confirming {
+        egui::Rect::from_min_max(cells[5].min, cells[6].max)
+    } else {
+        cells[6]
+    };
+    let mut actions = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(actions_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    actions.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+    actions.spacing_mut().item_spacing.x = 6.0;
+    let mut hit = RowHit::None;
+    if flags.current {
+        actions
+            .add_enabled(false, egui::Button::new("Current"))
+            .on_disabled_hover_text("This build is already installed");
+    } else if flags.confirming {
+        if actions
+            .add(
+                egui::Button::new(RichText::new("Confirm Delete").color(egui::Color32::WHITE))
+                    .fill(theme::RED),
+            )
+            .clicked()
+        {
+            hit = RowHit::ConfirmDelete;
+        }
+        if actions.add(egui::Button::new("Cancel")).clicked() {
+            hit = RowHit::CancelDelete;
+        }
+    } else if flags.cached {
+        if actions
+            .add_enabled(
+                flags.delete_enabled,
+                egui::Button::new(RichText::new("Delete").size(12.5)),
+            )
+            .clicked()
+        {
+            hit = RowHit::Delete;
+        }
+        if actions
+            .add_enabled(
+                flags.install_enabled,
+                egui::Button::new(RichText::new(flags.install_label).size(12.5)),
+            )
+            .on_disabled_hover_text(flags.install_hint)
+            .clicked()
+        {
+            hit = RowHit::Install;
+        }
+    } else if actions
+        .add_enabled(
+            flags.install_enabled,
+            egui::Button::new(flags.install_label),
+        )
+        .on_disabled_hover_text(flags.install_hint)
+        .clicked()
+    {
+        hit = RowHit::Install;
+    }
+    hit
+}
+
+/// The Versions tab: header chips, version rail, build table and the safety
+/// gate. Pure render — every side effect goes through `commands`.
 pub fn versions_tab(
     ui: &mut egui::Ui,
     state: &mut VersionsState,
@@ -576,10 +760,10 @@ pub fn versions_tab(
 ) {
     theme::card().show(ui, |ui| {
         // The card spans the whole window; the panes below then have the
-        // full width to lay their tiles out in.
+        // full width to lay the table out in.
         ui.set_min_width(ui.available_width());
 
-        // --- pinned title row: heading, chips, primary action -------------
+        // --- pinned title row: heading, chips, cache readout ---------------
         ui.horizontal(|ui| {
             ui.label(RichText::new("Versions").size(18.0).strong());
             let current = match &state.installed {
@@ -597,10 +781,8 @@ pub fn versions_tab(
             if let Some(required) = state.java_required() {
                 match state.runtimes.iter().find(|r| r.major == required) {
                     Some(rt) => {
-                        ui.label(
-                            RichText::new(format!("Java {required} ✓")).color(theme::GREEN),
-                        )
-                        .on_hover_text(rt.java_exe.display().to_string());
+                        ui.label(RichText::new(format!("Java {required} ✓")).color(theme::GREEN))
+                            .on_hover_text(rt.java_exe.display().to_string());
                     }
                     None => {
                         if state.java_download == Some(required) {
@@ -615,10 +797,7 @@ pub fn versions_tab(
                         } else {
                             ui.colored_label(theme::AMBER, format!("Java {required} missing"));
                             let can = !state.busy && state.java_download.is_none();
-                            if ui
-                                .add_enabled(can, egui::Button::new("Download"))
-                                .clicked()
-                            {
+                            if ui.add_enabled(can, egui::Button::new("Download")).clicked() {
                                 commands.push(EngineCmd::Versions(VersionsCmd::DownloadJdk {
                                     major: required,
                                 }));
@@ -627,33 +806,17 @@ pub fn versions_tab(
                     }
                 }
             }
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if state.selected_target().is_none() {
-                        return;
-                    }
-                    let cmd = state.primary_command(engine_state);
-                    let label = state.button_label(engine_state);
-                    let hint = if state.busy {
-                        "Waiting for the current download…"
-                    } else if state.requires_ack() && !state.acknowledge_world_change {
-                        "Confirm the world-change warning first"
-                    } else if label == "Current" {
-                        "This build is already installed"
-                    } else {
-                        "This build is already installed or staged"
-                    };
-                    let response = ui
-                        .add_enabled(cmd.is_some(), egui::Button::new(label))
-                        .on_disabled_hover_text(hint);
-                    if response.clicked() {
-                        if let Some(cmd) = cmd {
-                            commands.push(EngineCmd::Versions(cmd));
-                        }
-                    }
-                },
-            );
+            // The old header action is gone: every row owns its own button.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::caption(
+                    ui,
+                    &format!(
+                        "cache {:.0} MiB ({} JARs)",
+                        state.cache_bytes as f64 / 1_048_576.0,
+                        state.cache.len()
+                    ),
+                );
+            });
         });
         ui.add_space(6.0);
 
@@ -663,7 +826,7 @@ pub fn versions_tab(
             ui.add_space(6.0);
         }
 
-        // --- staged banner + cancel -------------------------------------
+        // --- staged banner + cancel ---------------------------------------
         if let Some(s) = &state.staged {
             ui.horizontal(|ui| {
                 ui.label(
@@ -683,62 +846,58 @@ pub fn versions_tab(
             ui.add_space(6.0);
         }
 
-                // --- safety gate, directly under the action button -------------
-                if let Some(target) = state.selected_target() {
-                    if state.requires_ack() {
-                        let direction = state
-                            .installed
-                            .as_ref()
-                            .map(|i| direction_from_order(&state.groups, &target.mc, &i.mc))
-                            .unwrap_or(WorldChange::Unknown);
-                        let warning = match direction {
-                            WorldChange::Upgrade => {
-                                "Worlds will be upgraded to the new format and cannot be downgraded"
-                            }
-                            WorldChange::Downgrade => {
-                                "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
-                            }
-                            WorldChange::Same => {
-                                "Current world version is unknown; confirm before installing"
-                            }
-                            WorldChange::Unknown => {
-                                "Current world version is unknown; confirm before installing"
-                            }
-                        };
-                        ui.colored_label(theme::AMBER, warning);
-                        // Extra detail: this world already booted on a
-                        // newer version than the install target.
-                        if let Some(extra) = state.downgrade_boot_warning() {
-                            ui.colored_label(theme::AMBER, extra);
-                        }
-                        ui.add_space(4.0);
-                        ui.checkbox(&mut state.acknowledge_world_change, "I understand");
-                        ui.add_space(6.0);
-                    }
+        // --- safety gate, pinned under the header -------------------------
+        if state.selected_mc.is_some() && state.requires_ack() {
+            let target_mc = state.selected_mc.clone().unwrap_or_default();
+            let direction = state
+                .installed
+                .as_ref()
+                .map(|i| direction_from_order(&state.groups, &target_mc, &i.mc))
+                .unwrap_or(WorldChange::Unknown);
+            let warning = match direction {
+                WorldChange::Upgrade => {
+                    "Worlds will be upgraded to the new format and cannot be downgraded"
                 }
+                WorldChange::Downgrade => {
+                    "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
+                }
+                WorldChange::Same | WorldChange::Unknown => {
+                    "Current world version is unknown; confirm before installing"
+                }
+            };
+            ui.colored_label(theme::AMBER, warning);
+            // Extra detail: this world already booted on a newer version
+            // than the install target.
+            if let Some(extra) = state.downgrade_boot_warning() {
+                ui.colored_label(theme::AMBER, extra);
+            }
+            ui.add_space(4.0);
+            ui.checkbox(&mut state.acknowledge_world_change, "I understand");
+            ui.add_space(6.0);
+        }
 
-                // --- download progress, next to the button that started it -----
-                if state.busy {
-                    let (downloaded, total) = state.progress;
-                    match total {
-                        Some(total) if total > 0 => {
-                            ui.add(
-                                egui::ProgressBar::new(downloaded as f32 / total as f32)
-                                    .show_percentage(),
-                            );
-                        }
-                        _ => {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new());
-                                ui.label(format!(
-                                    "{:.1} MiB downloaded",
-                                    downloaded as f64 / 1_048_576.0
-                                ));
-                            });
-                        }
-                    }
-                    ui.add_space(6.0);
+        // --- download progress, next to the rows that started it ----------
+        if state.busy {
+            let (downloaded, total) = state.progress;
+            match total {
+                Some(total) if total > 0 => {
+                    ui.add(
+                        egui::ProgressBar::new(downloaded as f32 / total as f32)
+                            .show_percentage(),
+                    );
                 }
+                _ => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(format!(
+                            "{:.1} MiB downloaded",
+                            downloaded as f64 / 1_048_576.0
+                        ));
+                    });
+                }
+            }
+            ui.add_space(6.0);
+        }
 
         // --- two panes, exactly the remaining viewport ---------------------
         let (panes, _) = ui.allocate_exact_size(
@@ -759,7 +918,9 @@ pub fn versions_tab(
             egui::Stroke::new(1.0, theme::BORDER),
         );
 
-        // LEFT — pinned header + filter, then its own scroll area.
+        // LEFT — pinned header + filter, then its own scroll area. The
+        // scroll area fills the rail (`auto_shrink` off) so the scrollbar
+        // mounts at the far-right edge and the wheel works anywhere.
         let mut left = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(left_rect)
@@ -767,14 +928,25 @@ pub fn versions_tab(
         );
         theme::caption(&mut left, "MINECRAFT VERSIONS");
         left.add_space(4.0);
-        left.add(
-            egui::TextEdit::singleline(&mut state.version_filter)
-                .hint_text("filter…")
-                .desired_width(left_w - 4.0),
-        );
+        left.horizontal(|ui| {
+            let clear_w = if state.version_filter.is_empty() {
+                0.0
+            } else {
+                24.0
+            };
+            let w = (ui.available_width() - clear_w - ui.spacing().item_spacing.x).max(40.0);
+            ui.add_sized(
+                [w, 24.0],
+                egui::TextEdit::singleline(&mut state.version_filter).hint_text("filter…"),
+            );
+            if clear_w > 0.0 && ui.small_button("✕").clicked() {
+                state.version_filter.clear();
+            }
+        });
         left.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("versions_rail_scroll")
+            .auto_shrink([false, false])
             .max_height(left.available_height())
             .show(&mut left, |ui| {
                 if state.groups.is_empty() {
@@ -796,6 +968,7 @@ pub fn versions_tab(
                     if versions.is_empty() {
                         continue;
                     }
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(group.major.as_str())
                             .strong()
@@ -812,7 +985,12 @@ pub fn versions_tab(
                         } else {
                             RichText::new(version.as_str())
                         };
-                        if ui.selectable_label(selected, label).clicked() && !selected {
+                        // Full-width row: hover/click across the whole column.
+                        let row = ui.add_sized(
+                            [ui.available_width(), 22.0],
+                            egui::Button::selectable(selected, label),
+                        );
+                        if row.clicked() && !selected {
                             clicked = Some(version.clone());
                         }
                     }
@@ -822,7 +1000,7 @@ pub fn versions_tab(
                 }
             });
 
-        // RIGHT — pinned toolbar, then its own scroll area.
+        // RIGHT — pinned toolbar + column header, then the table body.
         let mut right = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(right_rect)
@@ -834,17 +1012,22 @@ pub fn versions_tab(
                 // The recommended/visible set changes in place.
                 ui.ctx().request_repaint();
             }
-            theme::caption(
-                ui,
-                &format!(
-                    "cache {:.0} MiB",
-                    state.cache_bytes as f64 / 1_048_576.0
-                ),
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::caption(
+                    ui,
+                    "Active row highlighted in emerald · cached builds switch instantly",
+                );
+            });
         });
-        right.add_space(6.0);
+        right.add_space(4.0);
+
+        let header_widths = column_widths(right.available_width());
+        table_header(&mut right, &header_widths);
+        right.add_space(2.0);
+
         egui::ScrollArea::vertical()
-            .id_salt("builds_grid_scroll")
+            .id_salt("builds_table_scroll")
+            .auto_shrink([false, false])
             .max_height(right.available_height())
             .show(&mut right, |ui| {
                 // One-shot: a freshly selected version starts at the top.
@@ -857,120 +1040,119 @@ pub fn versions_tab(
                     );
                 }
 
-                        if state.selected_mc.is_none() {
-                            ui.label(
-                                RichText::new("Pick a Minecraft version on the left.")
-                                    .color(theme::MUTED),
-                            );
-                            return;
-                        }
+                if state.selected_mc.is_none() {
+                    ui.label(
+                        RichText::new("Pick a Minecraft version on the left.").color(theme::MUTED),
+                    );
+                    return;
+                }
 
-                        // Only a response still in flight may read as
-                        // loading; a filtered-out list must say so.
-                        match state.builds_pane() {
-                            BuildsPane::Loading => {
-                                ui.label(
-                                    RichText::new("Loading builds…").color(theme::MUTED),
-                                );
-                                return;
+                // Only a response still in flight may read as loading; a
+                // filtered-out list must say so.
+                match state.builds_pane() {
+                    BuildsPane::Loading => {
+                        ui.label(RichText::new("Loading builds…").color(theme::MUTED));
+                        return;
+                    }
+                    BuildsPane::Empty => {
+                        ui.label(
+                            RichText::new("No builds published for this version.")
+                                .color(theme::MUTED),
+                        );
+                        return;
+                    }
+                    BuildsPane::Filtered { hidden } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "All {hidden} builds for this version are \
+                                 experimental — none are stable yet."
+                            ))
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        if ui.button("Show experimental builds").clicked() {
+                            state.show_experimental = true;
+                            ui.ctx().request_repaint();
+                        }
+                        return;
+                    }
+                    BuildsPane::Ready => {}
+                }
+
+                // Clone out of the borrow so the rows can mutate the
+                // pending-delete state while they exist.
+                let builds: Vec<Build> = visible_builds(&state.builds, state.show_experimental)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let recommended = latest_stable(&state.builds).map(|b| b.id);
+                let selected_mc = state.selected_mc.clone().unwrap_or_default();
+                let installed = state.installed.clone();
+                let staged = state.staged.clone();
+                // Cached builds of the selected version, from the cloned
+                // data so the row loop never holds `state`.
+                let cached_builds: std::collections::HashSet<u64> = state
+                    .cache
+                    .iter()
+                    .filter(|e| e.mc == selected_mc)
+                    .map(|e| e.build)
+                    .collect();
+
+                let widths = column_widths(ui.available_width());
+                let mut hit: Option<(RowHit, u64)> = None;
+                for build in &builds {
+                    let current = installed
+                        .as_ref()
+                        .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
+                    let staged_here = staged
+                        .as_ref()
+                        .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
+                    let install_hint = if state.busy {
+                        "Waiting for the current download…"
+                    } else if state.requires_ack() && !state.acknowledge_world_change {
+                        "Confirm the world-change warning first"
+                    } else if staged_here {
+                        "This build is already staged"
+                    } else {
+                        "This build is already installed"
+                    };
+                    let flags = RowFlags {
+                        current,
+                        recommended: recommended == Some(build.id),
+                        cached: cached_builds.contains(&build.id),
+                        confirming: state.is_confirming_delete(&selected_mc, build.id),
+                        install_label: state.row_label(&selected_mc, build.id, engine_state),
+                        install_enabled: state
+                            .row_install_command(&selected_mc, build.id, engine_state)
+                            .is_some(),
+                        install_hint,
+                        delete_enabled: state.row_delete_enabled(&selected_mc, build.id),
+                    };
+                    match build_row(ui, build, &widths, flags) {
+                        RowHit::None => {}
+                        other => hit = Some((other, build.id)),
+                    }
+                }
+
+                if let Some((hit, build)) = hit {
+                    match hit {
+                        RowHit::Install => {
+                            if let Some(cmd) =
+                                state.row_install_command(&selected_mc, build, engine_state)
+                            {
+                                commands.push(EngineCmd::Versions(cmd));
                             }
-                            BuildsPane::Empty => {
-                                ui.label(
-                                    RichText::new("No builds published for this version.")
-                                        .color(theme::MUTED),
-                                );
-                                return;
+                        }
+                        RowHit::Delete => state.request_delete(&selected_mc, build),
+                        RowHit::ConfirmDelete => {
+                            if let Some(cmd) = state.confirm_delete() {
+                                commands.push(EngineCmd::Versions(cmd));
                             }
-                            BuildsPane::Filtered { hidden } => {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "All {hidden} builds for this version are \
-                                         experimental — none are stable yet."
-                                    ))
-                                    .color(theme::MUTED),
-                                );
-                                ui.add_space(4.0);
-                                if ui.button("Show experimental builds").clicked() {
-                                    state.show_experimental = true;
-                                    ui.ctx().request_repaint();
-                                }
-                                return;
-                            }
-                            BuildsPane::Ready => {}
                         }
-
-                        // Clone out of the borrow so the rows can mutate the
-                        // selection while they exist.
-                        let builds: Vec<Build> =
-                            visible_builds(&state.builds, state.show_experimental)
-                                .into_iter()
-                                .cloned()
-                                .collect();
-
-                        let recommended = latest_stable(&state.builds).map(|b| b.id);
-                        let selected_mc = state.selected_mc.clone().unwrap_or_default();
-                        // Cloned out of the borrow so the row closures can
-                        // paint without holding `state`.
-                        let installed = state.installed.clone();
-                        let staged = state.staged.clone();
-                        let selected_build = state.selected_build;
-
-                        // One row at a time; each row divides the free width
-                        // evenly so the grid fills the whole right pane.
-                        let spacing = ui.spacing().item_spacing.x;
-                        let avail = ui.available_width();
-                        let cols = (((avail + spacing) / (TILE_W_MIN + spacing)).floor() as usize)
-                            .max(1);
-                        let tile_w =
-                            ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).max(96.0);
-
-                        // Cached builds of the selected version, from the
-                        // cloned data so the row closure never holds `state`.
-                        let cached_builds: std::collections::HashSet<u64> = state
-                            .cache
-                            .iter()
-                            .filter(|e| e.mc == selected_mc)
-                            .map(|e| e.build)
-                            .collect();
-
-                        let mut clicked: Option<u64> = None;
-                        let mut delete: Option<(String, u64)> = None;
-                        for row in builds.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                for build in row {
-                                    let flags = TileFlags {
-                                        selected: selected_build == Some(build.id),
-                                        current: installed.as_ref().is_some_and(|t| {
-                                            t.mc == selected_mc && t.build == build.id
-                                        }),
-                                        staged: staged.as_ref().is_some_and(|t| {
-                                            t.mc == selected_mc && t.build == build.id
-                                        }),
-                                        recommended: recommended == Some(build.id),
-                                        cached: cached_builds.contains(&build.id),
-                                    };
-                                    match build_tile(ui, build, tile_w, flags) {
-                                        TileHit::Select => clicked = Some(build.id),
-                                        TileHit::Delete => {
-                                            delete = Some((selected_mc.clone(), build.id));
-                                        }
-                                        TileHit::None => {}
-                                    }
-                                }
-                            });
-                        }
-                        if let Some(id) = clicked {
-                            state.selected_build = Some(id);
-                            state.acknowledge_world_change = false;
-                        }
-                        if let Some((mc, build)) = delete {
-                            // The worker answers with a fresh `Cache` event,
-                            // which updates the badge and the readout.
-                            commands.push(EngineCmd::Versions(VersionsCmd::DeleteCached {
-                                mc,
-                                build,
-                            }));
-                        }
+                        RowHit::CancelDelete => state.cancel_delete(),
+                        RowHit::None => {}
+                    }
+                }
             });
     });
 }
@@ -993,7 +1175,6 @@ mod tests {
     fn selecting(mc: &str, build: u64) -> VersionsState {
         VersionsState {
             selected_mc: Some(mc.into()),
-            selected_build: Some(build),
             builds: vec![Build {
                 id: build,
                 channel: Channel::Stable,
@@ -1028,35 +1209,62 @@ mod tests {
         assert!(matches!(cmds[3], VersionsCmd::ScanJava));
     }
 
-    #[test]
-    fn button_label_matrix() {
-        let mut state = selecting("1.21.11", 133);
-
-        // uncached: Offline → Install, running → Stage.
-        assert_eq!(state.button_label(ServerState::Offline), "Install");
-        assert_eq!(state.button_label(ServerState::Online), "Stage");
-        assert_eq!(state.button_label(ServerState::Starting), "Stage");
-
-        // cached: Offline → Switch (the jar comes from the cache), but a
-        // running server always stages for the next start.
+    /// Fold a one-entry cache event into the state (the worker answers
+    /// `ScanCache`/`DeleteCached` with a fresh `Cache`).
+    fn with_cache(state: &mut VersionsState, mc: &str, build: u64) {
         state.on_event(VersionsEvent::Cache {
             entries: vec![crate::cache::CacheEntry {
-                mc: "1.21.11".into(),
-                build: 133,
+                mc: mc.into(),
+                build,
                 sha256: "aa".into(),
                 path: std::path::PathBuf::from("x.jar"),
                 bytes: 1,
             }],
             bytes: 1,
         });
+    }
+
+    #[test]
+    fn row_labels_follow_cache_and_engine_state() {
+        let mut state = selecting("1.21.11", 133);
+        state.installed = Some(target("1.21.11", 132));
+
+        // uncached: Offline → Install, running → Stage.
+        assert_eq!(
+            state.row_label("1.21.11", 133, ServerState::Offline),
+            "Install"
+        );
+        assert_eq!(
+            state.row_label("1.21.11", 133, ServerState::Online),
+            "Stage"
+        );
+        assert_eq!(
+            state.row_label("1.21.11", 133, ServerState::Starting),
+            "Stage"
+        );
+
+        // cached: Offline → Switch (the jar comes from the cache), but a
+        // running server always stages for the next start.
+        with_cache(&mut state, "1.21.11", 133);
         assert!(state.is_cached("1.21.11", 133));
-        assert_eq!(state.button_label(ServerState::Offline), "Switch");
-        assert_eq!(state.button_label(ServerState::Online), "Stage");
+        assert_eq!(
+            state.row_label("1.21.11", 133, ServerState::Offline),
+            "Switch"
+        );
+        assert_eq!(
+            state.row_label("1.21.11", 133, ServerState::Online),
+            "Stage"
+        );
 
         // current wins over everything, in every state.
-        state.installed = Some(target("1.21.11", 133));
-        assert_eq!(state.button_label(ServerState::Offline), "Current");
-        assert_eq!(state.button_label(ServerState::Online), "Current");
+        assert_eq!(
+            state.row_label("1.21.11", 132, ServerState::Offline),
+            "Current"
+        );
+        assert_eq!(
+            state.row_label("1.21.11", 132, ServerState::Online),
+            "Current"
+        );
     }
 
     #[test]
@@ -1230,34 +1438,143 @@ mod tests {
     }
 
     #[test]
-    fn primary_command_is_install_offline_and_stage_when_running() {
+    fn row_install_commands_are_gated_by_ack_busy_and_staged() {
         let mut state = selecting("1.21.11", 133);
         state.installed = Some(target("1.21.11", 132));
+
+        // Offline row, same MC version → no acknowledgement needed.
         assert!(matches!(
-            state.primary_command(ServerState::Offline),
-            Some(VersionsCmd::Install { .. })
+            state.row_install_command("1.21.11", 133, ServerState::Offline),
+            Some(VersionsCmd::Install {
+                acknowledge_world_change: false,
+                ..
+            })
         ));
+        // A running server always stages for the next start.
         assert!(matches!(
-            state.primary_command(ServerState::Online),
+            state.row_install_command("1.21.11", 133, ServerState::Online),
             Some(VersionsCmd::Stage { .. })
         ));
+
+        // The current build never offers an action.
+        assert!(state
+            .row_install_command("1.21.11", 132, ServerState::Offline)
+            .is_none());
+
+        // Busy blocks every row action.
+        state.busy = true;
+        assert!(state
+            .row_install_command("1.21.11", 133, ServerState::Offline)
+            .is_none());
+        state.busy = false;
+
+        // A staged target is already handled.
+        state.staged = Some(target("1.21.11", 133));
+        assert!(state
+            .row_install_command("1.21.11", 133, ServerState::Offline)
+            .is_none());
+        state.staged = None;
+
+        // The row's own MC version gates the acknowledgement — not the
+        // version selected in the rail.
+        state.installed = Some(target("26.4", 10));
+        assert!(state
+            .row_install_command("1.21.11", 133, ServerState::Offline)
+            .is_none());
+        state.acknowledge_world_change = true;
         assert!(matches!(
-            state.primary_command(ServerState::Starting),
-            Some(VersionsCmd::Stage { .. })
+            state.row_install_command("1.21.11", 133, ServerState::Offline),
+            Some(VersionsCmd::Install {
+                acknowledge_world_change: true,
+                ..
+            })
         ));
     }
 
     #[test]
-    fn primary_command_is_disabled_for_the_current_build_and_until_acknowledged() {
+    fn delete_is_two_step_and_exempt_from_the_world_change_gate() {
+        let mut state = selecting("1.21.11", 133);
+        // Cross-version target: the ack gate is active, but deletion of an
+        // inactive jar never touches the world.
+        state.installed = Some(target("26.4", 10));
+        with_cache(&mut state, "1.21.11", 133);
+
+        assert!(!state.acknowledge_world_change);
+        assert!(state.row_delete_enabled("1.21.11", 133));
+        assert!(!state.is_confirming_delete("1.21.11", 133));
+
+        state.request_delete("1.21.11", 133);
+        assert!(state.is_confirming_delete("1.21.11", 133));
+        assert_eq!(state.pending_delete, Some(("1.21.11".into(), 133)));
+
+        state.cancel_delete();
+        assert!(!state.is_confirming_delete("1.21.11", 133));
+        assert!(
+            state.confirm_delete().is_none(),
+            "cancel drops the pending delete"
+        );
+
+        state.request_delete("1.21.11", 133);
+        assert!(matches!(
+            state.confirm_delete(),
+            Some(VersionsCmd::DeleteCached { mc, build }) if mc == "1.21.11" && build == 133
+        ));
+        assert!(
+            !state.is_confirming_delete("1.21.11", 133),
+            "confirm consumes the pending delete"
+        );
+    }
+
+    #[test]
+    fn delete_is_only_offered_for_cached_non_current_builds() {
         let mut state = selecting("1.21.11", 133);
         state.installed = Some(target("1.21.11", 133));
-        assert!(state.primary_command(ServerState::Offline).is_none());
+        assert!(
+            !state.row_delete_enabled("1.21.11", 133),
+            "the current build is never deletable"
+        );
+
+        with_cache(&mut state, "1.21.11", 132);
+        assert!(state.row_delete_enabled("1.21.11", 132));
+        assert!(!state.row_delete_enabled("1.21.11", 131), "not cached");
+
+        state.busy = true;
+        assert!(!state.row_delete_enabled("1.21.11", 132));
+        state.busy = false;
+
+        state.request_delete("1.21.11", 131); // not cached → no-op
+        assert!(!state.is_confirming_delete("1.21.11", 131));
+    }
+
+    #[test]
+    fn version_switch_and_finished_jobs_clear_a_pending_delete() {
+        let mut state = selecting("1.21.11", 133);
         state.installed = Some(target("1.21.11", 132));
-        state.acknowledge_world_change = false;
-        state.selected_mc = Some("26.4".into());
-        assert!(state.primary_command(ServerState::Offline).is_none());
-        state.acknowledge_world_change = true;
-        assert!(state.primary_command(ServerState::Offline).is_some());
+        with_cache(&mut state, "1.21.11", 133);
+
+        state.request_delete("1.21.11", 133);
+        state.select_mc("26.4");
+        assert!(state.pending_delete.is_none(), "version switch clears it");
+
+        state.select_mc("1.21.11");
+        with_cache(&mut state, "1.21.11", 133);
+        state.request_delete("1.21.11", 133);
+        state.on_event(VersionsEvent::Installed {
+            target: target("1.21.11", 132),
+            world_change: WorldChange::Same,
+            backup: None,
+        });
+        assert!(state.pending_delete.is_none(), "a completed job clears it");
+    }
+
+    #[test]
+    fn cache_refresh_drops_a_pending_delete_that_vanished() {
+        let mut state = selecting("1.21.11", 133);
+        state.installed = Some(target("1.21.11", 132));
+        with_cache(&mut state, "1.21.11", 133);
+        state.request_delete("1.21.11", 133);
+        with_cache(&mut state, "1.21.11", 132); // 133 is gone
+        assert!(state.pending_delete.is_none());
     }
 
     #[test]
@@ -1367,41 +1684,19 @@ mod tests {
     }
 
     #[test]
-    fn tile_hit_geometry() {
-        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(150.0, 96.0));
-        let delete_rect =
-            egui::Rect::from_min_size(rect.max - egui::vec2(20.0, 20.0), egui::vec2(14.0, 14.0));
-
-        // Click inside the delete affordance → Delete.
-        assert_eq!(
-            tile_hit(rect, Some(delete_rect), Some(delete_rect.center())),
-            TileHit::Delete
+    fn table_columns_divide_the_available_width() {
+        let widths = column_widths(1000.0);
+        assert_eq!(widths.len(), 7);
+        let total: f32 = widths.iter().sum::<f32>() + COL_GAP * 6.0;
+        assert!(
+            (total - 1000.0).abs() < 0.5,
+            "columns fill the row: {total}"
         );
-        // Elsewhere inside the tile → Select.
-        assert_eq!(
-            tile_hit(
-                rect,
-                Some(delete_rect),
-                Some(rect.min + egui::vec2(10.0, 10.0))
-            ),
-            TileHit::Select
-        );
-        // No affordance → any click inside the tile selects.
-        assert_eq!(
-            tile_hit(rect, None, Some(delete_rect.center())),
-            TileHit::Select
-        );
-        // Click outside the tile → nothing.
-        assert_eq!(
-            tile_hit(rect, Some(delete_rect), Some(egui::pos2(10.0, 10.0))),
-            TileHit::None
-        );
-        // No pointer (not a click) → nothing.
-        assert_eq!(tile_hit(rect, Some(delete_rect), None), TileHit::None);
+        assert!(widths.iter().all(|w| *w > 0.0));
     }
 
     #[test]
-    fn versions_tab_renders_cached_tiles_without_commands() {
+    fn versions_tab_renders_cached_rows_without_commands() {
         let ctx = egui::Context::default();
         let mut state = selecting("1.21.11", 133);
         state.groups = vec![VersionGroup {
@@ -1410,22 +1705,34 @@ mod tests {
         }];
         state.builds_for = Some("1.21.11".into());
         state.installed = Some(target("1.21.11", 132));
-        state.on_event(VersionsEvent::Cache {
-            entries: vec![crate::cache::CacheEntry {
-                mc: "1.21.11".into(),
-                build: 133,
-                sha256: "aa".into(),
-                path: std::path::PathBuf::from("x.jar"),
-                bytes: 1,
-            }],
-            bytes: 1,
-        });
+        with_cache(&mut state, "1.21.11", 133);
         let mut commands = Vec::new();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
         });
         output.drop_without_applying_deltas();
         assert!(commands.is_empty(), "a headless frame clicks nothing");
+    }
+
+    #[test]
+    fn versions_tab_renders_a_pending_delete_row_without_commands() {
+        let ctx = egui::Context::default();
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![VersionGroup {
+            major: "1.21".into(),
+            versions: vec!["1.21.11".into()],
+        }];
+        state.builds_for = Some("1.21.11".into());
+        state.installed = Some(target("1.21.11", 132));
+        with_cache(&mut state, "1.21.11", 133);
+        state.request_delete("1.21.11", 133);
+        let mut commands = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        output.drop_without_applying_deltas();
+        assert!(commands.is_empty(), "a headless frame clicks nothing");
+        assert!(state.is_confirming_delete("1.21.11", 133));
     }
 
     #[test]
