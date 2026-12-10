@@ -294,6 +294,13 @@ fn delete_cached_answers_with_a_fresh_index_only() {
         }))
         .expect("worker alive");
     match recv_versions(&h) {
+        VersionsEvent::Deleted { mc, build } => {
+            assert_eq!(mc, "1.21.11");
+            assert_eq!(build, 131, "the deleted build is named for the toast");
+        }
+        other => panic!("expected Deleted for the removed build, got {other:?}"),
+    }
+    match recv_versions(&h) {
         VersionsEvent::Cache { entries, bytes } => {
             assert_eq!(entries.len(), 1, "the inactive build is gone");
             assert_eq!(entries[0].build, 132, "the live jar stays cached");

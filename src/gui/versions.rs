@@ -59,7 +59,19 @@ pub struct VersionsState {
     pub reset_builds_scroll: bool,
     /// `(mc, build)` whose row is asking "Confirm Delete" (two-step delete).
     pub pending_delete: Option<(String, u64)>,
+    /// Bottom-right toast: newest message wins, auto-expires.
+    pub toast: Option<Toast>,
 }
+
+/// A short-lived confirmation bubble (install, switch, delete, JDK, seed).
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub message: String,
+    pub expires_at: std::time::Instant,
+}
+
+/// How long a toast stays on screen.
+const TOAST_SECS: f32 = 4.0;
 
 /// The tab's one-time startup commands: refresh targets and the version list.
 impl VersionsState {
@@ -323,6 +335,10 @@ impl VersionsState {
             VersionsEvent::Staged { target } => {
                 self.busy = false;
                 self.progress = (0, None);
+                self.notify(format!(
+                    "Staged {} build {} — applies on next start",
+                    target.mc, target.build
+                ));
                 self.staged = Some(target);
                 self.acknowledge_world_change = false;
                 self.pending_delete = None;
@@ -331,10 +347,26 @@ impl VersionsState {
             VersionsEvent::Installed {
                 target,
                 world_change: _,
-                backup: _,
+                backup,
             } => {
                 self.busy = false;
                 self.progress = (0, None);
+                let verb = if self.is_cached(&target.mc, target.build) {
+                    "Switched instantly to"
+                } else {
+                    "Installed & cached"
+                };
+                match &backup {
+                    Some(path) => self.notify(format!(
+                        "{verb} Paper {} build {} — world backed up to {}",
+                        target.mc,
+                        target.build,
+                        path.display()
+                    )),
+                    None => {
+                        self.notify(format!("{verb} Paper {} build {}", target.mc, target.build))
+                    }
+                }
                 self.installed = Some(target);
                 self.staged = None;
                 self.acknowledge_world_change = false;
@@ -359,9 +391,13 @@ impl VersionsState {
                     }
                 }
             }
-            // Only fires when startup seeding actually copied a jar — the
-            // toast lands with the table redesign; nothing to record yet.
-            VersionsEvent::Seeded { .. } => {}
+            // Only fires when startup seeding actually copied a jar.
+            VersionsEvent::Seeded { mc, build } => {
+                self.notify(format!("Cached the running jar: {mc} build {build}"));
+            }
+            VersionsEvent::Deleted { mc, build } => {
+                self.notify(format!("Deleted cached JAR for Paper {mc} build {build}"));
+            }
             VersionsEvent::Failed(msg) => {
                 self.busy = false;
                 self.progress = (0, None);
@@ -383,10 +419,32 @@ impl VersionsState {
                 self.java_progress = (downloaded, total);
             }
             // A fresh `Runtimes` was sent just before this.
-            VersionsEvent::JdkReady { .. } => {
+            VersionsEvent::JdkReady { major } => {
                 self.java_download = None;
                 self.java_progress = (0, None);
+                self.notify(format!(
+                    "Installed portable Eclipse Temurin Java {major} into runtimes/jdk-{major}/"
+                ));
             }
+        }
+    }
+
+    /// Show a bottom-right toast; the newest message always wins.
+    pub fn notify(&mut self, message: impl Into<String>) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs_f32(TOAST_SECS),
+        });
+    }
+
+    /// Drop the toast once its lifetime elapsed (called every frame).
+    pub fn expire_toast(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.expires_at <= std::time::Instant::now())
+        {
+            self.toast = None;
         }
     }
 }
@@ -1155,6 +1213,46 @@ pub fn versions_tab(
                 }
             });
     });
+
+    // --- toast: bottom-right of the tab, newest wins, auto-expiring ------
+    state.expire_toast();
+    if let Some(toast) = &state.toast {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+        let screen = ui.max_rect();
+        let pad = egui::vec2(14.0, 9.0);
+        let max_text_w = (screen.width() * 0.45).clamp(180.0, 460.0);
+        let painter = ui.painter();
+        let galley = painter.layout(
+            toast.message.clone(),
+            egui::FontId::proportional(12.0),
+            theme::TEXT,
+            max_text_w,
+        );
+        let size = galley.size() + pad * 2.0;
+        let rect = egui::Rect::from_min_size(screen.max - size - egui::vec2(18.0, 16.0), size);
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(8),
+            theme::SURFACE.gamma_multiply(0.98),
+        );
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(8),
+            egui::Stroke::new(1.0, theme::GREEN.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        // Left accent bar, matching the emerald "done" language of the rows.
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + egui::vec2(0.0, 6.0),
+                egui::vec2(3.0, rect.height() - 12.0),
+            ),
+            egui::CornerRadius::same(2),
+            theme::GREEN,
+        );
+        painter.galley(rect.min + pad, galley, theme::TEXT);
+    }
 }
 
 #[cfg(test)]
@@ -1776,6 +1874,57 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn install_and_seed_events_raise_toasts() {
+        let mut state = VersionsState::default();
+        assert!(state.toast.is_none());
+
+        state.on_event(VersionsEvent::Seeded {
+            mc: "1.21.11".into(),
+            build: 132,
+        });
+        let toast = state.toast.as_ref().expect("seeding toast");
+        assert!(toast.message.contains("1.21.11"), "{}", toast.message);
+        assert!(toast.message.contains("132"), "{}", toast.message);
+
+        state.on_event(VersionsEvent::Installed {
+            target: target("1.21.11", 132),
+            world_change: WorldChange::Same,
+            backup: Some(std::path::PathBuf::from("updates/backups/worlds-1")),
+        });
+        let toast = state.toast.as_ref().expect("install toast");
+        assert!(
+            toast.message.contains("world backed up"),
+            "{}",
+            toast.message
+        );
+
+        state.on_event(VersionsEvent::JdkReady { major: 21 });
+        assert!(
+            state.toast.as_ref().unwrap().message.contains("Java 21"),
+            "JDK toast names the major"
+        );
+
+        state.on_event(VersionsEvent::Deleted {
+            mc: "1.21.11".into(),
+            build: 131,
+        });
+        assert!(state.toast.as_ref().unwrap().message.contains("131"));
+    }
+
+    #[test]
+    fn newest_toast_wins_and_expiry_clears_it() {
+        let mut state = VersionsState::default();
+        state.notify("first");
+        state.notify("second");
+        assert_eq!(state.toast.as_ref().unwrap().message, "second");
+
+        state.toast.as_mut().unwrap().expires_at =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
+        state.expire_toast();
+        assert!(state.toast.is_none());
     }
 
     fn build(id: u64) -> Build {

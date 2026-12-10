@@ -150,6 +150,11 @@ pub enum VersionsEvent {
         entries: Vec<crate::cache::CacheEntry>,
         bytes: u64,
     },
+    /// One cached jar was removed successfully; the toast names it.
+    Deleted {
+        mc: String,
+        build: u64,
+    },
     /// Startup/target-load seeding copied the live jar into the cache.
     /// Fires only on an actual copy — routine no-op scans stay silent, so
     /// the GUI toasts this exactly once per newly discovered jar.
@@ -351,7 +356,11 @@ fn handle(
                 VersionsCmd::DeleteCached { mc, build } => {
                     let outcome = crate::cache::delete(sup.config(), &mc, build);
                     match outcome {
-                        Ok(_) => push_cache(msg_tx, ctx, sup.config()),
+                        Ok(_) => {
+                            let _ = msg_tx
+                                .send(WorkerMsg::Versions(VersionsEvent::Deleted { mc, build }));
+                            push_cache(msg_tx, ctx, sup.config());
+                        }
                         Err(e) => {
                             let _ = msg_tx
                                 .send(WorkerMsg::Versions(VersionsEvent::Failed(e.to_string())));
