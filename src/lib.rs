@@ -6,6 +6,7 @@ pub mod cache;
 pub mod commands;
 pub mod config;
 pub mod gui;
+pub mod java;
 pub mod process;
 pub mod server_files;
 pub mod updater;

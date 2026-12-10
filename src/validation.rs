@@ -95,7 +95,10 @@ impl Report {
 
     /// Number of failed checks, for the UI's "Fix N issue(s)" summary.
     pub fn failure_count(&self) -> usize {
-        self.checks.iter().filter(|c| c.verdict == Verdict::Fail).count()
+        self.checks
+            .iter()
+            .filter(|c| c.verdict == Verdict::Fail)
+            .count()
     }
 }
 
@@ -249,11 +252,9 @@ fn validate_with<F: FnOnce() -> JavaProbe>(
     match fs::read_to_string(server_dir.join("server.properties")) {
         Ok(text) => {
             report.port = server_port(&text);
-            report.checks.push(check(
-                CheckId::ServerPropertiesExists,
-                Verdict::Pass,
-                "",
-            ));
+            report
+                .checks
+                .push(check(CheckId::ServerPropertiesExists, Verdict::Pass, ""));
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             report.checks.push(check(
@@ -370,7 +371,7 @@ fn probe_java(java_bin: &str) -> JavaProbe {
 
 /// Pull the major version out of `java -version` output: the first quoted
 /// string, where `1.8.0` means 8 and `21.0.4` means 21.
-fn parse_java_version(output: &str) -> Option<u32> {
+pub(crate) fn parse_java_version(output: &str) -> Option<u32> {
     let quoted = output.split('"').nth(1)?;
     let mut parts = quoted.trim().split('.');
     let first = parts.next()?.trim();
@@ -425,7 +426,10 @@ fn xmx_mb(java_args: &[String]) -> Option<u64> {
     let value = raw.strip_prefix("-Xmx")?;
     let last = value.chars().last()?;
     let (digits, unit) = if last.is_ascii_alphabetic() {
-        (&value[..value.len() - last.len_utf8()], last.to_ascii_uppercase())
+        (
+            &value[..value.len() - last.len_utf8()],
+            last.to_ascii_uppercase(),
+        )
     } else {
         (value, 'B')
     };
@@ -555,7 +559,10 @@ mod tests {
 
         assert_eq!(
             pick_jar(tmp.path()),
-            (Some("custom.jar".to_string()), vec!["custom.jar".to_string()])
+            (
+                Some("custom.jar".to_string()),
+                vec!["custom.jar".to_string()]
+            )
         );
     }
 
