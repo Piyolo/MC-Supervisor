@@ -37,6 +37,11 @@ fn default_port() -> u16 {
 fn default_max_players() -> u32 {
     20
 }
+/// Default heap pick (MB) for new and legacy entries — the free edition's
+/// 2 GB starting point inside the [`PlanLimits`] `1024..=4096` window.
+pub fn default_ram_mb() -> u64 {
+    2048
+}
 
 // -- workspaces.toml --------------------------------------------------------
 
@@ -220,6 +225,10 @@ pub struct ServerEntry {
     pub java_override: Option<u32>,
     #[serde(default = "default_max_players")]
     pub max_players: u32,
+    /// GUI-chosen heap (`-Xms`/`-Xmx`, MB) for the next start. Clamped to
+    /// the plan window by [`PlanLimits::clamp_ram_mb`] before it is saved.
+    #[serde(default = "default_ram_mb")]
+    pub ram_mb: u64,
     /// Unix seconds of the last dashboard visit.
     #[serde(default)]
     pub last_active: u64,
@@ -240,6 +249,7 @@ impl ServerEntry {
             playit: false,
             java_override: None,
             max_players: default_max_players(),
+            ram_mb: default_ram_mb(),
             last_active: 0,
         }
     }
@@ -1084,6 +1094,12 @@ pub fn auto_link_once(
     } else if let Some(boot) = versions::read_last_boot(&cfg) {
         entry.mc = boot.mc;
     }
+    // Seed the heap pick from hand-written supervisor.toml flags so the
+    // Settings slider starts where the old `-Xmx` left off (clamped to the
+    // plan window).
+    if let Some(mb) = crate::validation::xmx_mb(&cfg.java_args) {
+        entry.ram_mb = PlanLimits::free().clamp_ram_mb(mb);
+    }
     index.upsert(entry);
     book.auto_link_done = true;
     true
@@ -1223,6 +1239,55 @@ mod tests {
         let patched = text.replace("\"version\": 1", "\"version\": 1, \"future\": true");
         fs::write(WorkspaceIndex::path(&root), patched).unwrap();
         assert_eq!(WorkspaceIndex::load(&root).servers.len(), 1);
+    }
+
+    #[test]
+    fn entries_default_to_the_two_gb_heap_and_round_trip_the_pick() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("pvp-test", "PvP Test"));
+        index.save(&root).unwrap();
+        assert_eq!(
+            WorkspaceIndex::load(&root)
+                .entry("pvp-test")
+                .unwrap()
+                .ram_mb,
+            default_ram_mb()
+        );
+        assert_eq!(default_ram_mb(), 2048);
+
+        let mut entry = index.entry("pvp-test").unwrap().clone();
+        entry.ram_mb = 3072;
+        index.upsert(entry);
+        index.save(&root).unwrap();
+        assert_eq!(
+            WorkspaceIndex::load(&root)
+                .entry("pvp-test")
+                .unwrap()
+                .ram_mb,
+            3072,
+            "the pick round-trips through workspace.json"
+        );
+    }
+
+    #[test]
+    fn an_index_without_the_ram_key_loads_with_the_default() {
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("old", "Old"));
+        let text = serde_json::to_string_pretty(&index).unwrap();
+        // A pre-ram_mb workspace.json simply lacks the key.
+        let text: String = text
+            .lines()
+            .filter(|l| !l.contains("\"ram_mb\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("ram_mb"), "the key really is gone");
+
+        let loaded: WorkspaceIndex = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded.entry("old").unwrap().ram_mb, default_ram_mb());
     }
 
     #[test]

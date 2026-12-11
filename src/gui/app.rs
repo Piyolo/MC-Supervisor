@@ -64,6 +64,13 @@ pub struct App {
     /// Manual Java major override mirrored from `app_settings.toml`
     /// (`None` = automatic). The worker learns it via `ConfigureJava`.
     java_override: Option<u32>,
+    /// The focused server's heap pick (MB) for the Settings slider: the
+    /// persisted `workspace.json` value (via `Attached`) while idle, the
+    /// draft while dragging.
+    ram_mb: u64,
+    /// The last heap value sent to the worker, so a no-op slider release
+    /// does not re-save `workspace.json`.
+    ram_applied: u64,
 }
 
 /// Rasterize `assets/logo.svg` into a GPU texture for the nav rail, once at
@@ -102,6 +109,8 @@ impl App {
             awaiting_create: None,
             ctx,
             java_override,
+            ram_mb: crate::workspace::default_ram_mb(),
+            ram_applied: crate::workspace::default_ram_mb(),
         };
         app.dashboard.logo = logo;
         app.refresh_dashboard_meta();
@@ -179,6 +188,16 @@ impl App {
         }
     }
 
+    /// Persist the focused server's heap pick for its next start. The worker
+    /// clamps to the plan window and writes `workspace.json` (server settings
+    /// live there; `app_settings.toml` and `supervisor.toml` are untouched).
+    pub fn set_ram(&mut self, mb: u64) {
+        self.ram_applied = mb;
+        if self.handles.cmds.send(EngineCmd::SetRam { mb }).is_err() {
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
     /// Drain everything the worker said since the last frame — non-blocking,
     /// once per frame, in [`eframe::App::ui`].
     fn poll_messages(&mut self) {
@@ -201,6 +220,7 @@ impl App {
                 // Focus moved: the dashboard's live channels now belong to
                 // the newly focused server. Its console starts clean.
                 WorkerMsg::Attached {
+                    ram_mb,
                     state,
                     telemetry,
                     logs,
@@ -209,6 +229,9 @@ impl App {
                     self.handles.state = state;
                     self.handles.telemetry = telemetry;
                     self.handles.logs = logs;
+                    // The Settings slider shows this server's heap pick.
+                    self.ram_mb = ram_mb;
+                    self.ram_applied = ram_mb;
                     self.dashboard.console.clear();
                     // Snapshots and plugins belong to the previously
                     // focused server.
@@ -740,9 +763,10 @@ impl App {
         }
     }
 
-    /// The Settings tab: today just the GUI-only Java override (everything
-    /// else arrives in a later pass). Persists through
-    /// [`App::set_java_override`] → `app_settings.toml` + `ConfigureJava`.
+    /// The Settings tab: the GUI-only Java override and the focused server's
+    /// heap slider. Persists through [`App::set_java_override`] →
+    /// `app_settings.toml` + `ConfigureJava`, and [`App::set_ram`] →
+    /// `workspace.json` (via the worker) + `SetRam`.
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         theme::card().show(ui, |ui| {
             ui.label(egui::RichText::new("Settings").size(18.0).strong());
@@ -779,6 +803,37 @@ impl App {
                         self.set_java_override(next);
                     }
                 });
+
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("Server memory").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Heap the server JVM is started with (-Xms/-Xmx) on its next \
+                     start. The free edition allows 1–4 GB.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            let limits = crate::workspace::PlanLimits::free();
+            let response = ui.add(
+                egui::Slider::new(&mut self.ram_mb, limits.min_ram_mb..=limits.max_ram_mb)
+                    .step_by(256.0)
+                    .custom_formatter(|v, _| format!("{:.1} GB", v / 1024.0)),
+            );
+            // Commit on release or keyboard step — never once per drag frame,
+            // and never for a release that changed nothing (each commit
+            // writes `workspace.json`).
+            if (response.drag_stopped() || (response.changed() && !response.dragged()))
+                && self.ram_mb != self.ram_applied
+            {
+                self.set_ram(self.ram_mb);
+            }
+            ui.label(
+                egui::RichText::new(format!("-Xms{}M -Xmx{}M", self.ram_mb, self.ram_mb))
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
         });
     }
 
@@ -1686,6 +1741,7 @@ mod tests {
         app.screen = Screen::Dashboard;
         app.dashboard.tab = dashboard::Tab::Settings;
         assert_eq!(app.java_override, None);
+        assert_eq!(app.ram_mb, 2048, "plan default until a server attaches");
 
         let ctx = app.ctx.clone();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1699,8 +1755,28 @@ mod tests {
 
         // Rendering alone persists nothing and dispatches nothing.
         assert_eq!(app.java_override, None);
+        assert_eq!(
+            app.ram_mb, app.ram_applied,
+            "no slider interaction → nothing committed"
+        );
         assert!(app.alert.is_none());
         assert_eq!(app.screen, Screen::Dashboard);
+    }
+
+    #[test]
+    fn the_settings_slider_shows_the_attached_server_heap() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        assert_eq!(app.ram_mb, 2048, "plan default before the attach lands");
+
+        app.poll_messages();
+        // The base server migrates from `supervisor.toml`, whose `-Xmx3G`
+        // seeds the pick — the slider must not silently fall back to 2 GB.
+        assert_eq!(app.ram_mb, 3072);
+        assert_eq!(app.ram_applied, 3072, "the attached value needs no commit");
+
+        app.set_ram(2048);
+        assert_eq!(app.ram_applied, 2048, "a commit updates the guard value");
     }
 
     #[test]

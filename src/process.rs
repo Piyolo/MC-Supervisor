@@ -132,6 +132,10 @@ pub struct Supervisor {
     /// which is exactly what the CLI uses). Written by the worker before a
     /// lifecycle Start, read once in `start()`.
     java_launch: std::sync::RwLock<Option<PathBuf>>,
+    /// GUI-chosen heap (MB) for the next start (None → `cfg.java_args`
+    /// unchanged, which is exactly what the CLI uses). Written by the worker
+    /// before a lifecycle Start, read once in `start()`.
+    ram_mb: std::sync::RwLock<Option<u64>>,
     /// A watch `Sender` only persists/notifies while a receiver exists.
     /// We hold one alive for the process lifetime so `send()` always works
     /// (state transitions + `changed()` waiters), rather than failing because
@@ -161,6 +165,7 @@ impl Supervisor {
             cfg,
             state_tx,
             java_launch: std::sync::RwLock::new(None),
+            ram_mb: std::sync::RwLock::new(None),
             _state_rx: state_rx,
             log_tx,
             telemetry_tx,
@@ -184,6 +189,18 @@ impl Supervisor {
     pub fn set_java_launch(&self, p: Option<PathBuf>) {
         if let Ok(mut g) = self.java_launch.write() {
             *g = p;
+        }
+    }
+
+    /// The heap size (MB) the next `start()` will use, if the GUI picked one.
+    pub fn ram_mb(&self) -> Option<u64> {
+        self.ram_mb.read().ok().and_then(|g| *g)
+    }
+
+    /// Set (or clear) the heap size (MB) for the next start.
+    pub fn set_ram_mb(&self, mb: Option<u64>) {
+        if let Ok(mut g) = self.ram_mb.write() {
+            *g = mb;
         }
     }
 
@@ -601,6 +618,24 @@ fn world_lock_held(server_dir: &Path) -> bool {
     held
 }
 
+/// The JVM args for one start: a GUI-chosen heap replaces the configured
+/// `-Xms`/`-Xmx` pair (every other flag survives); `None` keeps the args
+/// byte-identical, which is what the CLI runs with.
+fn effective_java_args(args: &[String], ram_mb: Option<u64>) -> Vec<String> {
+    let Some(mb) = ram_mb else {
+        return args.to_vec();
+    };
+    let mut out = Vec::with_capacity(args.len() + 2);
+    out.push(format!("-Xms{mb}M"));
+    out.push(format!("-Xmx{mb}M"));
+    out.extend(
+        args.iter()
+            .filter(|a| !(a.starts_with("-Xms") || a.starts_with("-Xmx")))
+            .cloned(),
+    );
+    out
+}
+
 impl Supervisor {
     /// Spawn the server process and wire up streaming + telemetry.
     pub async fn start(self: Arc<Self>) -> Result<()> {
@@ -626,7 +661,7 @@ impl Supervisor {
             .and_then(|g| g.clone())
             .unwrap_or_else(|| self.cfg.java_bin.clone().into());
         let mut cmd = Command::new(&java_bin);
-        cmd.args(&self.cfg.java_args)
+        cmd.args(effective_java_args(&self.cfg.java_args, self.ram_mb()))
             .arg("-jar")
             .arg(&self.cfg.jar_name)
             .arg("--nogui")
@@ -1046,5 +1081,52 @@ mod tests {
 
         sup.set_java_launch(None);
         assert_eq!(sup.java_launch(), None, "clearing falls back to the config");
+    }
+
+    #[test]
+    fn ram_mb_defaults_to_none_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::with_defaults(dir.path().join("server"), "server.jar".into());
+        let sup = Supervisor::new(cfg);
+
+        assert_eq!(sup.ram_mb(), None, "CLI default: cfg.java_args unchanged");
+
+        sup.set_ram_mb(Some(3072));
+        assert_eq!(sup.ram_mb(), Some(3072));
+
+        sup.set_ram_mb(None);
+        assert_eq!(sup.ram_mb(), None, "clearing falls back to the config args");
+    }
+
+    #[test]
+    fn effective_java_args_replaces_only_the_heap_flags() {
+        let args = vec![
+            "-Xms1G".to_string(),
+            "-Xmx3G".to_string(),
+            "-Dlegacy.marker=1".to_string(),
+        ];
+
+        assert_eq!(
+            effective_java_args(&args, None),
+            args,
+            "no override → byte-identical (the CLI path)"
+        );
+
+        let overridden = effective_java_args(&args, Some(2048));
+        assert_eq!(
+            overridden,
+            vec![
+                "-Xms2048M".to_string(),
+                "-Xmx2048M".to_string(),
+                "-Dlegacy.marker=1".to_string(),
+            ],
+            "the heap pair is replaced and every other flag survives"
+        );
+        assert_eq!(
+            effective_java_args(&[String::from("-Xmx3G")], Some(4096)),
+            vec!["-Xms4096M".to_string(), "-Xmx4096M".to_string()],
+            "an override also works on args without a -Xms"
+        );
     }
 }

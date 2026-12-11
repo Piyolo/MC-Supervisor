@@ -153,6 +153,11 @@ pub enum EngineCmd {
         slug: String,
         on: bool,
     },
+    /// Set the focused server's heap (MB) for its next start; clamped to the
+    /// plan window and persisted in `workspace.json`.
+    SetRam {
+        mb: u64,
+    },
     /// Re-point the active workspace at another folder on disk. Refused
     /// while servers are running.
     RelocateWorkspace {
@@ -242,6 +247,8 @@ pub enum WorkerMsg {
     /// Focus changed: the GUI swaps its live receivers to this server.
     Attached {
         slug: String,
+        /// The server's persisted heap pick (MB) for the Settings slider.
+        ram_mb: u64,
         state: watch::Receiver<ServerState>,
         telemetry: watch::Receiver<Telemetry>,
         logs: broadcast::Receiver<LogLine>,
@@ -791,6 +798,13 @@ fn handle(
             }
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
+        // The Settings slider edits the *focused* server's heap, but the
+        // write touches `workspace.json`, so it runs here where the registry
+        // is mutable (not in `handle_focused`).
+        EngineCmd::SetRam { mb } => match reg.set_ram(mb) {
+            Ok(note) => Some(WorkerMsg::Info(note)),
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
         // The JDK scan probes the shared runtimes dir — hub level, so the
         // create panel can badge Java without a focused server.
         EngineCmd::Versions(VersionsCmd::ScanJava) => {
@@ -1326,10 +1340,11 @@ impl Registry {
         let previous = self.focused.replace(slug.to_string());
         let _ = self.focus_tx.send(Some(slug.to_string()));
         self.touch_last_active(slug);
-        let (sup, state, telemetry, logs) = {
+        let (sup, ram_mb, state, telemetry, logs) = {
             let r = self.runtimes.get(slug).expect("runtime just ensured");
             (
                 Arc::clone(&r.sup),
+                self.index.entry(slug).map(|e| e.ram_mb).unwrap_or(2048),
                 r.sup.state_watch(),
                 r.sup.telemetry_watch(),
                 r.sup.subscribe_logs(),
@@ -1337,6 +1352,7 @@ impl Registry {
         };
         let _ = tx.send(WorkerMsg::Attached {
             slug: slug.to_string(),
+            ram_mb,
             state,
             telemetry,
             logs,
@@ -1368,6 +1384,8 @@ impl Registry {
         })?;
         let cfg = self.runtime_config(&entry);
         let sup = Supervisor::new(cfg.clone());
+        // The entry's persisted heap pick governs every GUI start.
+        sup.set_ram_mb(Some(entry.ram_mb));
         let playit = Arc::new(Mutex::new(PlayitInfo {
             configured: cfg.resolved_playit_command().is_some(),
             ..PlayitInfo::default()
@@ -1607,6 +1625,29 @@ impl Registry {
         ))
     }
 
+    /// Set the focused server's heap (MB) for its next start: clamped to the
+    /// plan window, persisted in `workspace.json`, and pushed into the live
+    /// supervisor so the very next boot spawns with it.
+    fn set_ram(&mut self, mb: u64) -> anyhow::Result<String> {
+        let mb = workspace::PlanLimits::free().clamp_ram_mb(mb);
+        let Some(slug) = self.focused.clone() else {
+            anyhow::bail!("no server is focused — open a project from Home & Projects");
+        };
+        let Some(entry) = self.index.entry_mut(&slug) else {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        };
+        entry.ram_mb = mb;
+        let name = entry.name.clone();
+        let _ = self.index.save(&self.ws.path);
+        if let Some(rt) = self.runtimes.get(&slug) {
+            rt.sup.set_ram_mb(Some(mb));
+        }
+        Ok(format!(
+            "Server memory for {name} set to {:.1} GB — applies on the next start",
+            mb as f64 / 1024.0
+        ))
+    }
+
     /// Re-point the active workspace at `path`. Refused while any server
     /// runs: every runtime resolves its folders through the workspace root,
     /// so a swap under live children would detach them (same rule as a
@@ -1730,6 +1771,11 @@ fn legacy_entry(index: &WorkspaceIndex, cfg: &Config) -> ServerEntry {
     entry.jar_name = cfg.jar_name.clone();
     entry.port = server_files::port(&cfg.server_dir).unwrap_or(25565);
     entry.max_players = server_files::max_players(&cfg.server_dir).unwrap_or(20);
+    // Seed the heap picker from hand-written supervisor.toml flags so the
+    // slider starts where the old `-Xmx` left off (clamped to the plan).
+    if let Some(mb) = validation::xmx_mb(&cfg.java_args) {
+        entry.ram_mb = workspace::PlanLimits::free().clamp_ram_mb(mb);
+    }
     entry.playit = cfg.resolved_playit_command().is_some();
     entry.mc = versions::read_installed(cfg)
         .map(|t| t.mc)
@@ -2555,6 +2601,63 @@ mod tests {
         assert!(
             reg.index.entry("beta").unwrap().last_active > 0,
             "visiting a dashboard records the visit"
+        );
+    }
+
+    #[test]
+    fn set_ram_clamps_persists_and_moves_the_live_override() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+
+        let reply = handle(&rt, &mut reg, EngineCmd::SetRam { mb: 2048 }, &ctx, &tx);
+        assert!(
+            matches!(reply, Some(WorkerMsg::Error(_))),
+            "no server focused → a refusal, not a crash"
+        );
+
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        assert_eq!(sup.ram_mb(), Some(2048), "the entry's pick applies at boot");
+
+        let reply = handle(&rt, &mut reg, EngineCmd::SetRam { mb: 99_999 }, &ctx, &tx);
+        assert!(
+            matches!(reply, Some(WorkerMsg::Info(_))),
+            "a committed slider reports back through the status line"
+        );
+        assert_eq!(
+            reg.index.entry("alpha").unwrap().ram_mb,
+            4096,
+            "clamped to the free-edition plan window"
+        );
+        assert_eq!(sup.ram_mb(), Some(4096), "the live override followed");
+        assert_eq!(
+            WorkspaceIndex::load(&reg.ws.path)
+                .entry("alpha")
+                .unwrap()
+                .ram_mb,
+            4096,
+            "persisted in workspace.json"
+        );
+    }
+
+    #[test]
+    fn the_legacy_entry_takes_its_heap_from_hand_written_flags() {
+        let tmp = TempDir::new().unwrap();
+        let reg = registry(&tmp);
+
+        // base_cfg carries `-Xmx3G` in the fixture: the slider starts at 3 GB
+        // instead of silently dropping the hand-written heap to the default.
+        assert_eq!(legacy_entry(&reg.index, &reg.base_cfg).ram_mb, 3072);
+
+        let mut cfg = reg.base_cfg.clone();
+        cfg.java_args = vec!["-Dlegacy.marker=1".to_string()];
+        assert_eq!(
+            legacy_entry(&reg.index, &cfg).ram_mb,
+            workspace::default_ram_mb(),
+            "no -Xmx flag → the plan default"
         );
     }
 

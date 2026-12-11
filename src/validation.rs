@@ -421,7 +421,7 @@ fn server_port(properties: &str) -> u16 {
 }
 
 /// The `-Xmx` heap cap in megabytes (`-Xmx3G` → 3072), if one was given.
-fn xmx_mb(java_args: &[String]) -> Option<u64> {
+pub(crate) fn xmx_mb(java_args: &[String]) -> Option<u64> {
     let raw = java_args.iter().find(|arg| arg.starts_with("-Xmx"))?;
     let value = raw.strip_prefix("-Xmx")?;
     let last = value.chars().last()?;
