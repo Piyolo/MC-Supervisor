@@ -326,21 +326,38 @@ fn find_config() -> Result<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    if let Some(found) = find_config_in(cwd.as_deref(), exe_dir.as_deref()) {
+    if let Some(found) =
+        find_config_in(cwd.as_deref(), exe_dir.as_deref(), appdata_dir().as_deref())
+    {
         return Ok(found);
     }
     bail!(
         "supervisor.toml not found (searched the current directory, the executable's \
-         directory, and its parent directories). Create one next to the binary or \
-         pass --config <path>."
+         directory, its parent directories, and %APPDATA%\\mc-supervisor). Create one \
+         next to the binary or pass --config <path>."
     );
 }
 
+/// `%APPDATA%` — the per-user folder the Windows installer keeps the config
+/// in, so an install under Program Files still has a writable home.
+fn appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Search order: `<cwd>/supervisor.toml`, then `<exe_dir>/supervisor.toml`,
-/// then each ancestor of `exe_dir`. The ancestor walk is what makes a
-/// double-clicked `target/release/mc-supervisor-gui.exe` find the project
-/// root's config (the shell's working directory is the exe's folder).
-fn find_config_in(cwd: Option<&Path>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+/// then each ancestor of `exe_dir`, then `%APPDATA%\mc-supervisor\`. The
+/// ancestor walk is what makes a double-clicked
+/// `target/release/mc-supervisor-gui.exe` find the project root's config (the
+/// shell's working directory is the exe's folder); the `%APPDATA%` fallback
+/// is the installer's config home and is deliberately last, so a dev or
+/// portable config always wins.
+fn find_config_in(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    appdata: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(cwd) = cwd {
         let candidate = cwd.join("supervisor.toml");
         if candidate.is_file() {
@@ -355,7 +372,8 @@ fn find_config_in(cwd: Option<&Path>, exe_dir: Option<&Path>) -> Option<PathBuf>
         }
         dir = d.parent();
     }
-    None
+    let candidate = appdata?.join("mc-supervisor").join("supervisor.toml");
+    candidate.is_file().then_some(candidate)
 }
 
 #[cfg(test)]
@@ -568,7 +586,7 @@ mod tests {
         )
         .unwrap();
 
-        let found = find_config_in(Some(&exe_dir), Some(&exe_dir));
+        let found = find_config_in(Some(&exe_dir), Some(&exe_dir), None);
         assert_eq!(found.as_deref(), Some(cfg_path.as_path()));
     }
 
@@ -580,7 +598,7 @@ mod tests {
         std::fs::write(exe.path().join("supervisor.toml"), "x = 2").unwrap();
 
         assert_eq!(
-            find_config_in(Some(cwd.path()), Some(exe.path())),
+            find_config_in(Some(cwd.path()), Some(exe.path()), None),
             Some(cwd.path().join("supervisor.toml"))
         );
     }
@@ -588,7 +606,41 @@ mod tests {
     #[test]
     fn config_search_returns_none_when_nothing_exists() {
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(find_config_in(Some(empty.path()), Some(empty.path())), None);
+        assert_eq!(
+            find_config_in(Some(empty.path()), Some(empty.path()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn config_search_falls_back_to_the_installed_appdata_home() {
+        let empty = tempfile::tempdir().unwrap();
+        let appdata = tempfile::tempdir().unwrap();
+        let home = appdata.path().join("mc-supervisor");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("supervisor.toml"), "x = 1").unwrap();
+
+        assert_eq!(
+            find_config_in(Some(empty.path()), Some(empty.path()), Some(appdata.path())),
+            Some(home.join("supervisor.toml")),
+            "the installer's config home is searched last"
+        );
+    }
+
+    #[test]
+    fn config_search_never_lets_appdata_shadow_a_local_config() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("supervisor.toml"), "x = 1").unwrap();
+        let appdata = tempfile::tempdir().unwrap();
+        let home = appdata.path().join("mc-supervisor");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("supervisor.toml"), "x = 2").unwrap();
+
+        assert_eq!(
+            find_config_in(Some(cwd.path()), Some(cwd.path()), Some(appdata.path())),
+            Some(cwd.path().join("supervisor.toml")),
+            "a dev or portable config always wins over the install"
+        );
     }
 
     // -- playit agent resolution (bounded batch) ---------------------------
