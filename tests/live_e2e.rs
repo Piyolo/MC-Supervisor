@@ -96,7 +96,8 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::WorkspaceChanged { .. }
             | WorkerMsg::HubVersions { .. }
             | WorkerMsg::HubBuilds { .. }
-            | WorkerMsg::Create(_) => continue,
+            | WorkerMsg::Create(_)
+            | WorkerMsg::Migration(_) => continue,
         }
     };
     assert!(
@@ -132,7 +133,8 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::WorkspaceChanged { .. }
             | WorkerMsg::HubVersions { .. }
             | WorkerMsg::HubBuilds { .. }
-            | WorkerMsg::Create(_) => continue,
+            | WorkerMsg::Create(_)
+            | WorkerMsg::Migration(_) => continue,
         }
     };
     println!(
@@ -176,7 +178,8 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::WorkspaceChanged { .. }
             | WorkerMsg::HubVersions { .. }
             | WorkerMsg::HubBuilds { .. }
-            | WorkerMsg::Create(_) => continue,
+            | WorkerMsg::Create(_)
+            | WorkerMsg::Migration(_) => continue,
         }
     };
     assert!(

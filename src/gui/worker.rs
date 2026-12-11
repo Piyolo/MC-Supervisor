@@ -125,6 +125,28 @@ pub enum EngineCmd {
     CreateServer {
         request: workspace::CreateRequest,
     },
+
+    // -- Migration Assistant (hub level) -----------------------------------
+    /// Fingerprint an existing server folder; answered with
+    /// [`WorkerMsg::Migration`].
+    ScanFolder {
+        path: PathBuf,
+    },
+    /// Bring a scanned folder into the workspace (copy or link); answered
+    /// with [`WorkerMsg::Migration`].
+    ImportServer {
+        request: workspace::ImportRequest,
+    },
+    /// Toggle one server's tunnel agent on its next start.
+    SetPlayit {
+        slug: String,
+        on: bool,
+    },
+    /// Re-point the active workspace at another folder on disk. Refused
+    /// while servers are running.
+    RelocateWorkspace {
+        path: String,
+    },
 }
 
 /// One server's live summary, as the hub's cards render it. Metadata the hub
@@ -230,6 +252,8 @@ pub enum WorkerMsg {
     },
     /// Create Server job progress and outcome.
     Create(CreateEvent),
+    /// Migration Assistant: scan results and import outcomes.
+    Migration(MigrationEvent),
 }
 
 /// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
@@ -262,6 +286,8 @@ pub enum VersionsCmd {
     ScanJava,
     /// Download + unpack a portable Temurin JDK into runtimes/ (guarded).
     DownloadJdk { major: u32 },
+    /// Remove the workspace-managed `runtimes/jdk-<major>/` folder.
+    RemoveJdk { major: u32 },
 }
 
 /// Events flowing back to the Versions tab. The tab clears its busy state on
@@ -329,6 +355,11 @@ pub enum VersionsEvent {
     JdkReady {
         major: u32,
     },
+    /// A managed `runtimes/jdk-<major>/` folder was removed; a fresh
+    /// `Runtimes` was sent just before it.
+    JdkRemoved {
+        major: u32,
+    },
     Failed(String),
 }
 
@@ -342,6 +373,17 @@ pub enum CreateEvent {
     Created { slug: String },
     /// A create-panel fetch or job failed. A provisioned entry stays
     /// registered so the Versions tab can retry the install.
+    Failed(String),
+}
+
+/// Migration Assistant outcomes: the folder fingerprint and the import run.
+#[derive(Debug)]
+pub enum MigrationEvent {
+    /// Result of `ScanFolder`.
+    Scan(workspace::ScanReport),
+    /// The folder is registered in the workspace under `slug`.
+    Imported { slug: String, link: bool },
+    /// A scan or import failed; the workspace is unchanged.
     Failed(String),
 }
 
@@ -578,6 +620,49 @@ fn handle(
             start_create_job(runtime, reg, request, ctx, msg_tx);
             None
         }
+
+        // -- Migration Assistant (hub level, no focused server) -------------
+        EngineCmd::ScanFolder { path } => match workspace::scan_folder(&path) {
+            Ok(report) => Some(WorkerMsg::Migration(MigrationEvent::Scan(report))),
+            Err(e) => Some(WorkerMsg::Migration(MigrationEvent::Failed(e))),
+        },
+        EngineCmd::ImportServer { request } => {
+            match workspace::import_server(
+                &reg.ws,
+                &mut reg.index,
+                &request,
+                &workspace::PlanLimits::free(),
+            ) {
+                Ok(entry) => {
+                    let link = entry.kind == workspace::ServerKind::Linked;
+                    let slug = entry.slug.clone();
+                    reg.refresh_usage();
+                    push_hub(msg_tx, ctx, reg);
+                    Some(WorkerMsg::Migration(MigrationEvent::Imported {
+                        slug,
+                        link,
+                    }))
+                }
+                Err(e) => Some(WorkerMsg::Migration(MigrationEvent::Failed(e))),
+            }
+        }
+        EngineCmd::SetPlayit { slug, on } => match reg.set_playit(&slug, on) {
+            Ok(note) => {
+                let _ = msg_tx.send(WorkerMsg::Info(note));
+                Some(WorkerMsg::Hub(reg.snapshot()))
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        EngineCmd::RelocateWorkspace { path } => match reg.relocate_workspace(&path) {
+            Ok(note) => {
+                let _ = msg_tx.send(WorkerMsg::WorkspaceChanged {
+                    name: reg.ws.name.clone(),
+                });
+                let _ = msg_tx.send(WorkerMsg::Info(note));
+                Some(WorkerMsg::Hub(reg.snapshot()))
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
         // The JDK scan probes the shared runtimes dir — hub level, so the
         // create panel can badge Java without a focused server.
         EngineCmd::Versions(VersionsCmd::ScanJava) => {
@@ -589,6 +674,22 @@ fn handle(
             ctx.request_repaint();
             None
         }
+        // JDK install/remove are workspace-global too: the runtimes pane
+        // must work in a workspace with no server focused at all.
+        EngineCmd::Versions(VersionsCmd::DownloadJdk { major }) => {
+            start_jdk_download(runtime, reg, major, ctx, msg_tx);
+            None
+        }
+        EngineCmd::Versions(VersionsCmd::RemoveJdk { major }) => match remove_jdk(reg, major) {
+            Ok((note, entries)) => {
+                let _ = msg_tx.send(WorkerMsg::Info(note));
+                let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
+                let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::JdkRemoved { major }));
+                ctx.request_repaint();
+                None
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
 
         // -- Commands acting on the focused server ---------------------------
         other => {
@@ -666,7 +767,7 @@ fn handle_focused(
                         }
                     }
                 }
-                other => start_versions_job(runtime, sup, other, &reg.jobs, &reg.java, ctx, msg_tx),
+                other => start_versions_job(runtime, sup, other, &reg.jobs, ctx, msg_tx),
             }
             ctx.request_repaint();
             None
@@ -1218,6 +1319,57 @@ impl Registry {
         let note = self.switch_workspace(&ws.name)?;
         Ok((format!("Switched to workspace {note}"), true))
     }
+
+    /// Flip one server's tunnel-agent flag; the agent starts or stays out
+    /// of the way with the server's next boot.
+    fn set_playit(&mut self, slug: &str, on: bool) -> anyhow::Result<String> {
+        let Some(entry) = self.index.entry_mut(slug) else {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        };
+        entry.playit = on;
+        let name = entry.name.clone();
+        let _ = self.index.save(&self.ws.path);
+        Ok(format!(
+            "Playit tunnel {} for {}",
+            if on { "enabled" } else { "disabled" },
+            name
+        ))
+    }
+
+    /// Re-point the active workspace at `path`. Refused while any server
+    /// runs: every runtime resolves its folders through the workspace root,
+    /// so a swap under live children would detach them (same rule as a
+    /// workspace switch).
+    fn relocate_workspace(&mut self, path: &str) -> anyhow::Result<String> {
+        if self.any_running() {
+            anyhow::bail!("stop every server before moving the workspace root");
+        }
+        let root = PathBuf::from(path.trim());
+        if !root.is_dir() {
+            anyhow::bail!("{} is not a folder", root.display());
+        }
+        let name = self.ws.name.clone();
+        let updated = {
+            let Some(ws) = self.book.workspaces.iter_mut().find(|w| w.name == name) else {
+                anyhow::bail!("unknown workspace '{name}'");
+            };
+            ws.path = root;
+            ws.clone()
+        };
+        self.book.save(&self.config_dir)?;
+        updated.ensure_layout()?;
+        self.ws = updated;
+        self.index = WorkspaceIndex::load(&self.ws.path);
+        self.refresh_usage();
+        self.runtimes.clear();
+        self.focused = None;
+        let _ = self.focus_tx.send(None);
+        self.java.invalidate();
+        Ok(format!(
+            "Workspace root moved to {}",
+            self.ws.path.display()
+        ))
+    }
 }
 
 /// Fold `[playit]` console lines into the runtime's tunnel status.
@@ -1524,6 +1676,113 @@ fn start_create_job(
     });
 }
 
+/// Download + unpack one Temurin JDK into the workspace runtimes dir. The
+/// workspace-global counterpart of a versions download: no focused server
+/// is needed, while the shared [`JobGuard`] still allows one download.
+fn start_jdk_download(
+    runtime: &tokio::runtime::Runtime,
+    reg: &Registry,
+    major: u32,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) {
+    let send = |ev: VersionsEvent| {
+        let _ = msg_tx.send(WorkerMsg::Versions(ev));
+        ctx.request_repaint();
+    };
+    let Some(ticket) = reg.jobs.try_acquire() else {
+        send(VersionsEvent::Failed(
+            "another install/stage job is already running — wait for it to finish".into(),
+        ));
+        return;
+    };
+    send(VersionsEvent::JdkStarted { major });
+
+    let mut cfg = reg.base_cfg.clone();
+    cfg.workspace_root = Some(reg.ws.path.clone());
+    let java_state = Arc::clone(&reg.java);
+    let tx = msg_tx.clone();
+    let ctx = ctx.clone();
+    runtime.spawn(async move {
+        // Held for the whole task; dropping it frees the guard.
+        let _ticket = ticket;
+        run_jdk_job(&cfg, major, &java_state, &tx, &ctx).await;
+    });
+}
+
+/// Body of a JDK download job: verified download, extract into
+/// `runtimes/jdk-<major>/`, then republish the runtime list.
+async fn run_jdk_job(
+    cfg: &Config,
+    major: u32,
+    java_state: &Arc<JavaState>,
+    tx: &mpsc::Sender<WorkerMsg>,
+    ctx: &egui::Context,
+) {
+    let send = |ev: VersionsEvent| {
+        let _ = tx.send(WorkerMsg::Versions(ev));
+        ctx.request_repaint();
+    };
+    // Zip lives beside the runtimes it feeds (updates/ is reserved
+    // for apply_updates' staged files — never drop our temp there).
+    let runtimes_dir = cfg.runtimes_root();
+    let dest_zip = runtimes_dir.join(format!(".tmp-jdk-{major}.zip"));
+    let _ = std::fs::create_dir_all(&runtimes_dir);
+
+    // Throttled progress: `Fn` via Cell (see download_jdk's bound).
+    let last = std::cell::Cell::new(None::<Instant>);
+    let tx_p = tx.clone();
+    let ctx_p = ctx.clone();
+    let progress = move |downloaded: u64, total: Option<u64>| {
+        if should_emit(last.get(), Instant::now(), downloaded, total) {
+            last.set(Some(Instant::now()));
+            let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::JdkProgress {
+                downloaded,
+                total,
+            }));
+            ctx_p.request_repaint();
+        }
+    };
+
+    // download_jdk verifies SHA-256 against the API checksum as it streams,
+    // so a bad zip never reaches extract_jdk.
+    let outcome = async {
+        java::download_jdk(major, &dest_zip, progress).await?;
+        java::extract_jdk(&dest_zip, &runtimes_dir, major, java::probe_major)?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let _ = std::fs::remove_file(&dest_zip);
+
+    match outcome {
+        Ok(()) => {
+            // New JDK on disk → drop the cached scan, publish the
+            // fresh list, then announce readiness (order matters:
+            // JdkReady's consumers read Runtimes first).
+            java_state.invalidate();
+            let entries = java_state.scan(cfg);
+            send(VersionsEvent::Runtimes { entries });
+            send(VersionsEvent::JdkReady { major });
+        }
+        Err(e) => send(VersionsEvent::Failed(e.to_string())),
+    }
+}
+
+/// Remove the workspace-managed `runtimes/jdk-<major>/` and rescan. System
+/// JDKs live outside the runtimes dir and can never be removed from here.
+fn remove_jdk(reg: &mut Registry, major: u32) -> anyhow::Result<(String, Vec<java::Runtime>)> {
+    let mut cfg = reg.base_cfg.clone();
+    cfg.workspace_root = Some(reg.ws.path.clone());
+    let dir = cfg.runtimes_root().join(format!("jdk-{major}"));
+    if !dir.is_dir() {
+        anyhow::bail!("JDK {major} is not installed in this workspace");
+    }
+    std::fs::remove_dir_all(&dir)
+        .map_err(|e| anyhow::anyhow!("cannot remove {}: {e}", dir.display()))?;
+    reg.java.invalidate();
+    Ok((format!("Removed JDK {major}"), reg.java.scan(&cfg)))
+}
+
 /// Validate + spawn a versions job on the runtime. Refusals are reported as
 /// `Failed`; every outcome travels back through `msg_tx`.
 fn start_versions_job(
@@ -1531,7 +1790,6 @@ fn start_versions_job(
     sup: &Arc<Supervisor>,
     cmd: VersionsCmd,
     jobs: &Arc<JobGuard>,
-    java_state: &Arc<JavaState>,
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) {
@@ -1575,27 +1833,16 @@ fn start_versions_job(
                 target: target.clone(),
             });
         }
-        VersionsCmd::DownloadJdk { major } => {
-            let Some(t) = jobs.try_acquire() else {
-                send(VersionsEvent::Failed(
-                    "a download is already running".into(),
-                ));
-                return;
-            };
-            ticket = Some(t);
-            send(VersionsEvent::JdkStarted { major: *major });
-        }
         _ => {}
     }
 
     let sup = Arc::clone(sup);
-    let java_state = Arc::clone(java_state);
     let ctx = ctx.clone();
     let msg_tx = msg_tx.clone();
     runtime.spawn(async move {
         // Held for the whole task; dropping it frees the guard.
         let _ticket = ticket;
-        run_versions_job(&sup, cmd, &msg_tx, &ctx, &java_state).await;
+        run_versions_job(&sup, cmd, &msg_tx, &ctx).await;
     });
 }
 
@@ -1605,7 +1852,6 @@ async fn run_versions_job(
     cmd: VersionsCmd,
     tx: &mpsc::Sender<WorkerMsg>,
     ctx: &egui::Context,
-    java_state: &Arc<JavaState>,
 ) {
     let send = |ev: VersionsEvent| {
         let _ = tx.send(WorkerMsg::Versions(ev));
@@ -1742,56 +1988,9 @@ async fn run_versions_job(
         | VersionsCmd::CancelStaged
         | VersionsCmd::ScanCache
         | VersionsCmd::ScanJava
-        | VersionsCmd::DeleteCached { .. } => {}
-
-        VersionsCmd::DownloadJdk { major } => {
-            // Zip lives beside the runtimes it feeds (updates/ is reserved
-            // for apply_updates' staged files — never drop our temp there).
-            let runtimes_dir = cfg.runtimes_root();
-            let dest_zip = runtimes_dir.join(format!(".tmp-jdk-{major}.zip"));
-            let _ = std::fs::create_dir_all(&runtimes_dir);
-
-            // Throttled progress: `Fn` via Cell (see download_jdk's bound).
-            // `move` is required — a borrowed `&Cell` is !Send and would
-            // poison the spawned future.
-            let last = std::cell::Cell::new(None::<Instant>);
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let progress = move |downloaded: u64, total: Option<u64>| {
-                if should_emit(last.get(), Instant::now(), downloaded, total) {
-                    last.set(Some(Instant::now()));
-                    let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::JdkProgress {
-                        downloaded,
-                        total,
-                    }));
-                    ctx_p.request_repaint();
-                }
-            };
-
-            // download_jdk verifies SHA-256 against the API checksum as it
-            // streams (jar-downloader pattern), so a bad zip never reaches
-            // extract_jdk.
-            let outcome = async {
-                java::download_jdk(major, &dest_zip, progress).await?;
-                java::extract_jdk(&dest_zip, &runtimes_dir, major, java::probe_major)?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            let _ = std::fs::remove_file(&dest_zip);
-
-            match outcome {
-                Ok(()) => {
-                    // New JDK on disk → drop the cached scan, publish the
-                    // fresh list, then announce readiness (order matters:
-                    // JdkReady's consumers read Runtimes first).
-                    java_state.invalidate();
-                    let entries = java_state.scan(&cfg);
-                    send(VersionsEvent::Runtimes { entries });
-                    send(VersionsEvent::JdkReady { major });
-                }
-                Err(e) => send(VersionsEvent::Failed(e.to_string())),
-            }
-        }
+        | VersionsCmd::DeleteCached { .. }
+        | VersionsCmd::DownloadJdk { .. }
+        | VersionsCmd::RemoveJdk { .. } => {}
     }
 }
 

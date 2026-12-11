@@ -18,7 +18,8 @@ use crate::java;
 use crate::process::ServerState;
 use crate::versions::{self, Build, VersionGroup};
 use crate::workspace::{
-    slugify, CreateRequest, PlanLimits, ServerEntry, ServerKind, Workspace, WorkspaceUsage,
+    slugify, BackupRow, CreateRequest, ImportRequest, JdkRow, PlanLimits, ScanReport, ServerEntry,
+    ServerKind, Workspace, WorkspaceUsage,
 };
 
 // ---------------------------------------------------------------------------
@@ -263,6 +264,20 @@ pub enum Action {
     FetchBuilds(String),
     /// Provision a fresh managed server and install its jar.
     Create(CreateRequest),
+    /// Migration Assistant: fingerprint an existing server folder.
+    ScanFolder(String),
+    /// Migration Assistant: bring the scanned folder into the workspace.
+    Migrate(ImportRequest),
+    /// Global Java Runtimes: fetch + unpack one Temurin JDK.
+    DownloadJdk(u32),
+    /// Global Java Runtimes: drop the managed `runtimes/jdk-<major>/`.
+    RemoveJdk(u32),
+    /// Playit Tunnels: toggle one server's agent on its next start.
+    SetPlayit(String, bool),
+    /// App Settings: re-point the active workspace at another folder.
+    RelocateWorkspace(String),
+    /// Re-walk `<workspace>/backups/` (Workspace Backups pane).
+    RescanBackups,
     /// Re-read usage and entries (`EngineCmd::RefreshHub`).
     Refresh,
 }
@@ -436,8 +451,89 @@ impl CreatePanel {
     }
 }
 
-/// Everything the hub renders between two snapshots.
+/// Live state of the Migration Assistant pane: the folder under inspection
+/// plus the chosen strategy and job state.
 #[derive(Debug, Clone, PartialEq)]
+pub struct MigrationPanel {
+    pub path: String,
+    /// Fingerprint of the scanned folder, if any.
+    pub scan: Option<ScanReport>,
+    pub scanning: bool,
+    /// `true` = copy into the workspace (Import); `false` = link in place.
+    pub import: bool,
+    /// An import job is in flight (the form locks).
+    pub busy: bool,
+    pub error: String,
+}
+
+impl Default for MigrationPanel {
+    fn default() -> Self {
+        MigrationPanel {
+            path: String::new(),
+            scan: None,
+            scanning: false,
+            // "Import into Workspace" is the recommended strategy.
+            import: true,
+            busy: false,
+            error: String::new(),
+        }
+    }
+}
+
+impl MigrationPanel {
+    /// The import/link request the submit button stands for.
+    pub fn request(
+        &self,
+        server_count: usize,
+        limits: &PlanLimits,
+    ) -> Result<ImportRequest, String> {
+        if self.busy || self.scanning {
+            return Err("A migration is still running — wait for it to finish.".to_string());
+        }
+        if self.path.trim().is_empty() {
+            return Err("Choose a server folder to migrate.".to_string());
+        }
+        let Some(scan) = &self.scan else {
+            return Err("Scan the folder first.".to_string());
+        };
+        if scan.path != *self.path.trim() {
+            return Err("The folder changed since the scan — scan it again.".to_string());
+        }
+        if !limits.can_add_server(server_count) {
+            return Err(format!(
+                "Free Edition allows {} active server{} in the workspace \
+                 (unlink or remove the current server to add another).",
+                limits.max_servers,
+                if limits.max_servers == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(ImportRequest {
+            path: PathBuf::from(self.path.trim()),
+            name: scan.name.clone(),
+            link: !self.import,
+        })
+    }
+}
+
+/// State of the Global Java Runtimes pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuntimesPane {
+    /// Catalog rows, fed from [`Workspace::jdk_rows`].
+    pub rows: Vec<JdkRow>,
+    /// A JDK download is in flight for this major.
+    pub busy_major: Option<u32>,
+    pub progress: (u64, Option<u64>),
+    pub error: String,
+}
+
+/// State of the App Settings pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettingsPane {
+    /// The "Active Workspace Root" editor (prefilled when the pane opens).
+    pub root_edit: String,
+    pub error: String,
+}
+
 pub struct HubState {
     pub tab: HubTab,
     pub search: String,
@@ -449,8 +545,18 @@ pub struct HubState {
     pub pending: Option<Pending>,
     /// The inline Create Server panel (fields, fetches, job state).
     pub create: CreatePanel,
+    /// The Migration Assistant pane.
+    pub migration: MigrationPanel,
+    /// The Global Java Runtimes pane.
+    pub runtimes: RuntimesPane,
+    /// Workspace snapshot rows (`None` until the pane is first opened).
+    pub backups: Option<Vec<BackupRow>>,
+    /// The App Settings pane.
+    pub settings: SettingsPane,
     /// Edition limits; the free build caps the workspace at one server.
     pub limits: PlanLimits,
+    /// The shared playit agent binary exists in `tools/` (Tunnels pane).
+    pub playit_installed: bool,
     /// Slug the engine is currently focused on (highlighted card).
     pub focused: Option<String>,
     /// The workspace switcher popup is open.
@@ -473,7 +579,12 @@ impl Default for HubState {
             cards: Vec::new(),
             pending: None,
             create: CreatePanel::default(),
+            migration: MigrationPanel::default(),
+            runtimes: RuntimesPane::default(),
+            backups: None,
+            settings: SettingsPane::default(),
             limits: PlanLimits::free(),
+            playit_installed: false,
             focused: None,
             ws_menu_open: false,
             new_workspace: String::new(),
@@ -2039,44 +2150,719 @@ fn menu_item(ui: &mut egui::Ui, label: &str, danger: bool, out: &mut Option<Stri
 
 /// A hub tab with no implementation yet: name, description, and where it
 /// lands in the delivery plan.
-pub fn placeholder(ui: &mut egui::Ui, tab: HubTab) {
+/// Pane title + one-line blurb, matching the prototype's page headers.
+fn pane_title(ui: &mut egui::Ui, tab: HubTab) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(tab.label()).size(26.0).strong().color(TEXT));
+    ui.add_space(4.0);
+    ui.label(RichText::new(tab.blurb()).size(13.5).color(TEXT_MUTED));
+    ui.add_space(20.0);
+}
+
+/// A titled pane section card (the Migration pane's numbered steps, the
+/// Settings pane's blocks).
+fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).size(13.0).strong().color(TEXT));
+            ui.add_space(12.0);
+            body(ui);
+        });
+    ui.add_space(12.0);
+}
+
+/// One labelled fact inside the fingerprint grid.
+fn artifact(ui: &mut egui::Ui, label: &str, value: &str, sub: &str) {
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(230.0);
+            ui.label(
+                RichText::new(label.to_ascii_uppercase())
+                    .size(10.5)
+                    .strong()
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(value).size(13.0).strong().color(TEXT));
+            ui.add_space(2.0);
+            ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Migration Assistant
+// ---------------------------------------------------------------------------
+
+/// The Migration Assistant: folder picker (typed, Browse…, or dropped),
+/// fingerprint summary, strategy cards, submit. Scans and imports leave as
+/// [`Action`]s; results come back into [`MigrationPanel`].
+pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
+    let mut actions = Vec::new();
     egui::ScrollArea::vertical()
-        .id_salt(("hub-pane", tab.label()))
+        .id_salt("hub-pane-migration")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new(tab.label()).size(26.0).strong().color(TEXT));
-            ui.add_space(4.0);
-            ui.label(RichText::new(tab.blurb()).size(13.5).color(TEXT_MUTED));
-            ui.add_space(20.0);
+            pane_title(ui, HubTab::Migration);
+            if state.at_cap() {
+                limit_banner(ui, state);
+                ui.add_space(12.0);
+            }
 
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, CARD_BORDER))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_min_height(200.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(46.0);
-                        ui.label(
-                            RichText::new("Not wired up yet")
-                                .size(16.0)
-                                .strong()
-                                .color(TEXT),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "This pane is a real destination with an honest empty state. \
-                                 Its implementation lands with the matching slice.",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
+            let busy = state.migration.busy || state.migration.scanning;
+
+            // A dropped folder is scanned right away.
+            let dropped = ui.input(|i| i.raw.dropped_files.clone());
+            if let Some(path) = dropped
+                .first()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if !busy {
+                    state.migration.path = path.to_string_lossy().into_owned();
+                    state.migration.scan = None;
+                    state.migration.error.clear();
+                    state.migration.scanning = true;
+                    actions.push(Action::ScanFolder(state.migration.path.trim().to_string()));
+                }
+            }
+
+            section(ui, "1. Select or Test an Existing Server Folder", |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.migration.path)
+                                .hint_text("C:\\Servers\\MyOldServer")
+                                .desired_width(380.0),
                         );
                     });
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Browse…"))
+                        .clicked()
+                    {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            state.migration.path = folder.to_string_lossy().into_owned();
+                            state.migration.scan = None;
+                            state.migration.error.clear();
+                        }
+                    }
+                    let scan_ready = !busy && !state.migration.path.trim().is_empty();
+                    if ui
+                        .add_enabled(scan_ready, egui::Button::new("Scan Folder"))
+                        .clicked()
+                    {
+                        state.migration.scanning = true;
+                        state.migration.error.clear();
+                        actions.push(Action::ScanFolder(state.migration.path.trim().to_string()));
+                    }
                 });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Or drag & drop a server folder anywhere on this pane.")
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                );
+            });
+
+            if let Some(scan) = &state.migration.scan {
+                section(ui, "2. Auto-Detected Server Artifacts", |ui| {
+                    ui.horizontal(|ui| {
+                        pill(
+                            ui,
+                            "✓ Ready to Migrate",
+                            EMERALD,
+                            Color32::from_rgb(6, 46, 34),
+                            Color32::from_rgb(16, 110, 78),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    let build_line = match (scan.mc.as_deref(), scan.build) {
+                        (Some(mc), 0) => format!("Minecraft {mc}"),
+                        (Some(mc), b) => format!("Minecraft {mc} (b{b})"),
+                        (None, _) => "Unknown Minecraft version".to_string(),
+                    };
+                    let java_line = scan
+                        .java_major
+                        .map(|n| format!("Auto-binds Java {n}"))
+                        .unwrap_or_else(|| "Java auto-detected on start".to_string());
+                    let eula_line = if scan.eula {
+                        "eula=true verified"
+                    } else {
+                        "eula not accepted yet"
+                    };
+                    let playit_value = if scan.playit_binary.is_some() {
+                        "Agent binary detected"
+                    } else {
+                        "No local binary"
+                    };
+                    let playit_sub = scan
+                        .playit_binary
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.horizontal_wrapped(|ui| {
+                        artifact(ui, "Engine & Build", &build_line, &java_line);
+                        artifact(
+                            ui,
+                            "World & Plugins",
+                            &format!("{} World", bytes_label(scan.world_bytes)),
+                            &format!("{} JARs in plugins/", scan.plugins.len()),
+                        );
+                        artifact(
+                            ui,
+                            "server.properties",
+                            &format!("Port {}", scan.port),
+                            eula_line,
+                        );
+                        artifact(ui, "Playit.gg Agent", playit_value, &playit_sub);
+                    });
+                });
+
+                section(ui, "3. Choose Migration Strategy", |ui| {
+                    let (import_title, import_badge, import_text) = (
+                        "Import into Workspace",
+                        "Recommended",
+                        "Copies server files into this workspace, seeds the jar into \
+                         cache/jars/, and deduplicates playit.exe into tools/ while \
+                         preserving your tunnel secret.",
+                    );
+                    let (link_title, link_badge, link_text) = (
+                        "Link Folder In-Place",
+                        "Zero Copy",
+                        "Registers the folder in workspace.json as a Linked External \
+                         Folder without duplicating multi-GB worlds, while still \
+                         sharing workspace JDKs and JAR cache.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (selected, title, badge, text, stroke) in [
+                            (
+                                state.migration.import,
+                                import_title,
+                                import_badge,
+                                import_text,
+                                TEAL,
+                            ),
+                            (
+                                !state.migration.import,
+                                link_title,
+                                link_badge,
+                                link_text,
+                                AMBER,
+                            ),
+                        ] {
+                            let width = if selected { 1.5 } else { 1.0 };
+                            let color = if selected { stroke } else { CARD_BORDER };
+                            let frame = Frame::new()
+                                .fill(if selected { CARD_HOVER } else { WELL })
+                                .stroke(Stroke::new(width, color))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(16))
+                                .show(ui, |ui| {
+                                    ui.set_width(360.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(title).size(14.0).strong().color(TEXT),
+                                        );
+                                        ui.add_space(8.0);
+                                        pill(ui, badge, stroke, WELL, CARD_BORDER);
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(text).size(11.5).color(TEXT_MUTED));
+                                });
+                            if frame.response.interact(egui::Sense::click()).clicked() && !busy {
+                                state.migration.import = title == import_title;
+                            }
+                        }
+                    });
+
+                    if !state.migration.error.is_empty() {
+                        ui.add_space(6.0);
+                        ui.colored_label(ui.visuals().error_fg_color, &state.migration.error);
+                    }
+                    if busy {
+                        ui.add_space(6.0);
+                        ui.add(egui::ProgressBar::new(0.0).animate(true).text(
+                            if state.migration.scanning {
+                                "Scanning folder…"
+                            } else {
+                                "Migrating…"
+                            },
+                        ));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if state.migration.import {
+                            "Import Server into Workspace"
+                        } else {
+                            "Link External Folder"
+                        };
+                        let submit = ui.add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new(label).size(13.0).strong())
+                                .fill(TEAL)
+                                .corner_radius(CornerRadius::same(10)),
+                        );
+                        if submit.clicked() {
+                            match state.migration.request(state.cards.len(), &state.limits) {
+                                Ok(request) => {
+                                    state.migration.busy = true;
+                                    state.migration.error.clear();
+                                    actions.push(Action::Migrate(request));
+                                }
+                                Err(e) => state.migration.error = e,
+                            }
+                        }
+                    });
+                });
+            }
         });
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Global Java Runtimes
+// ---------------------------------------------------------------------------
+
+/// The workspace's shared Temurin JDKs: download or remove 8/17/21/25.
+pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
+    let mut actions = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("hub-pane-runtimes")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            pane_title(ui, HubTab::Runtimes);
+
+            for row in &state.runtimes.rows {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            Frame::new()
+                                .fill(WELL)
+                                .stroke(Stroke::new(1.0, CARD_BORDER))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("J{}", row.major))
+                                            .size(15.0)
+                                            .strong()
+                                            .color(TEAL),
+                                    );
+                                });
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Eclipse Temurin {}", row.major))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(TEXT),
+                                );
+                                let hint = row
+                                    .java_exe
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        state
+                                            .workspace
+                                            .runtimes_dir()
+                                            .join(format!("jdk-{}/bin/java", row.major))
+                                    })
+                                    .display()
+                                    .to_string();
+                                ui.label(RichText::new(hint).size(11.0).color(TEXT_DIM));
+                            });
+                            ui.add_space(20.0);
+                            if row.installed {
+                                pill(
+                                    ui,
+                                    &format!("✓ Installed • {}", bytes_label(row.bytes)),
+                                    EMERALD,
+                                    Color32::from_rgb(6, 46, 34),
+                                    Color32::from_rgb(16, 110, 78),
+                                );
+                            } else {
+                                pill(ui, "Not Installed", TEXT_MUTED, WELL, CARD_BORDER);
+                            }
+                            ui.add_space(12.0);
+                            if state.runtimes.busy_major == Some(row.major) {
+                                let (done, total) = state.runtimes.progress;
+                                let (text, fraction) = match total {
+                                    Some(t) if t > 0 => (
+                                        format!(
+                                            "Downloading… {} / {}",
+                                            bytes_label(done),
+                                            bytes_label(t)
+                                        ),
+                                        done as f32 / t as f32,
+                                    ),
+                                    _ => (format!("Downloading… {}", bytes_label(done)), 0.0),
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .animate(true)
+                                        .text(text)
+                                        .desired_width(220.0),
+                                );
+                            } else if row.installed {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Remove").size(12.0))
+                                            .corner_radius(CornerRadius::same(10)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::RemoveJdk(row.major));
+                                }
+                            } else {
+                                let free = state.runtimes.busy_major.is_none();
+                                if ui
+                                    .add_enabled(
+                                        free,
+                                        egui::Button::new(
+                                            RichText::new("Download Temurin").size(12.0).strong(),
+                                        )
+                                        .fill(TEAL)
+                                        .corner_radius(CornerRadius::same(10)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::DownloadJdk(row.major));
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+
+            if !state.runtimes.error.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &state.runtimes.error);
+            }
+        });
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Playit Tunnels
+// ---------------------------------------------------------------------------
+
+/// The shared playit agent and one row per server's tunnel.
+pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
+    let mut actions = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("hub-pane-tunnels")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            pane_title(ui, HubTab::Tunnels);
+
+            ui.horizontal_wrapped(|ui| {
+                if state.playit_installed {
+                    pill(
+                        ui,
+                        "● Agent Ready",
+                        EMERALD,
+                        Color32::from_rgb(6, 46, 34),
+                        Color32::from_rgb(16, 110, 78),
+                    );
+                } else {
+                    pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
+                    ui.label(
+                        RichText::new("Drop playit.exe into the workspace tools/ folder.")
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
+                }
+            });
+            ui.add_space(14.0);
+
+            for card in &state.cards {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            icons::tile(ui, &card.icon, 30.0);
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&card.name).size(14.0).strong().color(TEXT));
+                                let endpoint = if card.tunnel.is_empty() {
+                                    format!("localhost:{}", card.port)
+                                } else {
+                                    format!("{} → localhost:{}", card.tunnel, card.port)
+                                };
+                                ui.label(RichText::new(endpoint).size(11.5).color(TEXT_DIM));
+                            });
+                            ui.add_space(20.0);
+                            let live = card.online() && !card.tunnel.is_empty();
+                            if live {
+                                pill(
+                                    ui,
+                                    "● Tunnel Active",
+                                    EMERALD,
+                                    Color32::from_rgb(6, 46, 34),
+                                    Color32::from_rgb(16, 110, 78),
+                                );
+                            } else {
+                                pill(ui, "○ Standby", TEXT_MUTED, WELL, CARD_BORDER);
+                            }
+                            ui.add_space(10.0);
+                            if ui
+                                .add_enabled(
+                                    !card.tunnel.is_empty(),
+                                    egui::Button::new(RichText::new("Copy Address").size(11.5))
+                                        .corner_radius(CornerRadius::same(10)),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(card.tunnel.clone());
+                            }
+                            ui.add_space(6.0);
+                            let toggle = if card.playit {
+                                "Playit: on"
+                            } else {
+                                "Playit: off"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(toggle).size(11.5))
+                                        .corner_radius(CornerRadius::same(10)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(Action::SetPlayit(card.slug.clone(), !card.playit));
+                            }
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+        });
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Backups
+// ---------------------------------------------------------------------------
+
+/// Aggregate snapshot list across every server (read-only until the Backups
+/// tab lands with restore/delete).
+pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
+    let mut actions = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("hub-pane-backups")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            pane_title(ui, HubTab::Backups);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Refresh").size(12.0))
+                            .corner_radius(CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::RescanBackups);
+                }
+            });
+            ui.add_space(12.0);
+
+            let rows = state.backups.clone().unwrap_or_default();
+            if rows.is_empty() {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_min_height(160.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(36.0);
+                            ui.label(
+                                RichText::new("No snapshots yet")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "World snapshots taken before version switches and \
+                                     restores land here, one folder per server.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                return;
+            }
+
+            for row in &rows {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&row.name).size(14.0).strong().color(TEXT),
+                                    );
+                                    ui.add_space(8.0);
+                                    Frame::new()
+                                        .fill(WELL)
+                                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(&row.id).size(10.5).color(TEAL));
+                                        });
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} • {} • {}",
+                                        row.reason,
+                                        relative_time(row.created_unix),
+                                        bytes_label(row.bytes)
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+        });
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// App Settings
+// ---------------------------------------------------------------------------
+
+/// Workspace root (display + move), edition limits, app preferences.
+pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
+    let mut actions = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("hub-pane-settings")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            pane_title(ui, HubTab::Settings);
+
+            section(ui, "Active Workspace Root", |ui| {
+                ui.label(
+                    RichText::new(state.workspace.path.display().to_string())
+                        .size(12.0)
+                        .color(TEAL),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Subdirectories: servers/, tools/, runtimes/, cache/jars/, backups/",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.settings.root_edit)
+                            .hint_text("D:\\Minecraft\\workspace")
+                            .desired_width(380.0),
+                    );
+                    let changed = state.settings.root_edit.trim()
+                        != state.workspace.path.display().to_string();
+                    if ui
+                        .add_enabled(
+                            changed && !state.settings.root_edit.trim().is_empty(),
+                            egui::Button::new(RichText::new("Move Root").size(12.0).strong())
+                                .fill(TEAL)
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .clicked()
+                    {
+                        state.settings.error.clear();
+                        actions.push(Action::RelocateWorkspace(
+                            state.settings.root_edit.trim().to_string(),
+                        ));
+                    }
+                });
+                if !state.settings.error.is_empty() {
+                    ui.add_space(6.0);
+                    ui.colored_label(ui.visuals().error_fg_color, &state.settings.error);
+                }
+            });
+
+            let limits = state.limits;
+            section(ui, "Free Edition Limits", |ui| {
+                for (label, value) in [
+                    ("Servers per workspace", format!("{}", limits.max_servers)),
+                    (
+                        "RAM per server",
+                        format!("{}–{} MB", limits.min_ram_mb, limits.max_ram_mb),
+                    ),
+                    ("Max players cap", format!("{}", limits.max_players_cap)),
+                    (
+                        "Remote servers",
+                        if limits.allow_remote_servers {
+                            "Allowed".to_string()
+                        } else {
+                            "Local-only".to_string()
+                        },
+                    ),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(label).size(12.5).color(TEXT_MUTED));
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(value).size(12.5).strong().color(TEXT));
+                    });
+                }
+            });
+
+            section(ui, "Behavior", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Keep Servers Running When Returning to Projects Hub")
+                            .size(12.5)
+                            .color(TEXT),
+                    );
+                    ui.add_space(12.0);
+                    pill(
+                        ui,
+                        "Enabled",
+                        EMERALD,
+                        Color32::from_rgb(6, 46, 34),
+                        Color32::from_rgb(16, 110, 78),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Allows switching between dashboards or managing multiple \
+                         servers concurrently.",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+            });
+        });
+    actions
 }
 
 // ---------------------------------------------------------------------------
@@ -2546,10 +3332,25 @@ mod tests {
                         action = sidebar(ui, &mut state, 1);
                     });
                     assert!(action.is_none(), "no click → no action");
-                    if tab == HubTab::Projects {
-                        projects(ui, &mut state);
-                    } else {
-                        placeholder(ui, tab);
+                    match tab {
+                        HubTab::Projects => {
+                            projects(ui, &mut state);
+                        }
+                        HubTab::Migration => {
+                            migration(ui, &mut state);
+                        }
+                        HubTab::Runtimes => {
+                            runtimes(ui, &mut state);
+                        }
+                        HubTab::Tunnels => {
+                            tunnels(ui, &mut state);
+                        }
+                        HubTab::Backups => {
+                            backups(ui, &mut state);
+                        }
+                        HubTab::Settings => {
+                            settings(ui, &mut state);
+                        }
                     }
                 });
             });
@@ -2793,5 +3594,138 @@ mod tests {
         );
         output.drop_without_applying_deltas();
         assert!(actions.is_empty(), "rendering alone submits nothing");
+    }
+
+    fn scan(path: &str) -> ScanReport {
+        ScanReport {
+            path: PathBuf::from(path),
+            name: "Old Factions".to_string(),
+            jar_name: Some("server.jar".to_string()),
+            mc: Some("1.20.4".to_string()),
+            build: 132,
+            java_major: Some(17),
+            port: 25599,
+            motd: None,
+            max_players: 20,
+            world_bytes: 12,
+            plugins: vec![],
+            playit_binary: None,
+            eula: true,
+        }
+    }
+
+    #[test]
+    fn the_migration_panel_validates_before_it_submits() {
+        let mut panel = MigrationPanel::default();
+        let limits = PlanLimits::free();
+
+        assert_eq!(
+            panel.request(0, &limits),
+            Err("Choose a server folder to migrate.".to_string()),
+            "nothing chosen yet"
+        );
+
+        panel.path = "C:\\Old".to_string();
+        assert_eq!(
+            panel.request(0, &limits),
+            Err("Scan the folder first.".to_string()),
+            "a path alone proves nothing"
+        );
+
+        panel.scan = Some(scan("C:\\Old"));
+        panel.path = "C:\\Other".to_string();
+        assert_eq!(
+            panel.request(0, &limits),
+            Err("The folder changed since the scan — scan it again.".to_string()),
+            "a stale fingerprint must be re-verified"
+        );
+
+        panel.path = "C:\\Old".to_string();
+        panel.scanning = true;
+        assert_eq!(
+            panel.request(0, &limits),
+            Err("A migration is still running — wait for it to finish.".to_string())
+        );
+        panel.scanning = false;
+
+        assert_eq!(
+            panel.request(1, &limits),
+            Err("Free Edition allows 1 active server in the workspace \
+                 (unlink or remove the current server to add another)."
+                .to_string()),
+            "the free cap gates migration exactly like Create Server"
+        );
+
+        // Import is the recommended default; the other card links.
+        let request = panel.request(0, &limits).expect("valid request");
+        assert!(!request.link, "Import copies by default");
+        assert_eq!(request.name, "Old Factions");
+        panel.import = false;
+        assert!(panel.request(0, &limits).unwrap().link, "Link is zero copy");
+    }
+
+    #[test]
+    fn every_pane_renders_headless_with_realistic_data() {
+        let ctx = egui::Context::default();
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 1)],
+        ));
+        state.migration.path = "C:\\Old".to_string();
+        state.migration.scan = Some(scan("C:\\Old"));
+        state.migration.error = "disk is full".to_string();
+        state.migration.busy = true;
+        state.runtimes.rows = vec![
+            JdkRow {
+                major: 21,
+                installed: true,
+                java_exe: None,
+                bytes: 1 << 30,
+            },
+            JdkRow {
+                major: 8,
+                installed: false,
+                java_exe: None,
+                bytes: 0,
+            },
+        ];
+        state.runtimes.busy_major = Some(8);
+        state.runtimes.progress = (5, Some(10));
+        state.runtimes.error = "offline".to_string();
+        state.backups = Some(vec![BackupRow {
+            slug: "alpha".to_string(),
+            name: "Alpha".to_string(),
+            id: "worlds-1765000000000".to_string(),
+            reason: "PreSwitch".to_string(),
+            created_unix: 1765000000,
+            bytes: 12,
+        }]);
+        state.settings.root_edit = state.workspace.path.display().to_string();
+        state.playit_installed = true;
+
+        for tab in HubTab::ALL {
+            state.tab = tab;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let actions = match tab {
+                        HubTab::Projects => projects(ui, &mut state),
+                        HubTab::Migration => migration(ui, &mut state),
+                        HubTab::Runtimes => runtimes(ui, &mut state),
+                        HubTab::Tunnels => tunnels(ui, &mut state),
+                        HubTab::Backups => backups(ui, &mut state),
+                        HubTab::Settings => settings(ui, &mut state),
+                    };
+                    assert!(actions.is_empty(), "{tab:?} renders without acting");
+                });
+            });
+            output.drop_without_applying_deltas();
+        }
     }
 }

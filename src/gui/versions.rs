@@ -426,6 +426,9 @@ impl VersionsState {
                     "Installed portable Eclipse Temurin Java {major} into runtimes/jdk-{major}/"
                 ));
             }
+            VersionsEvent::JdkRemoved { major } => {
+                self.notify(format!("Removed runtimes/jdk-{major}/"));
+            }
         }
     }
 

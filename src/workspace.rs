@@ -473,6 +473,368 @@ pub fn provision_server(
     Ok(entry)
 }
 
+// -- Migration (Slice E) ----------------------------------------------------
+
+/// Everything [`scan_folder`] fingerprints about an existing server folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReport {
+    pub path: PathBuf,
+    /// Folder name — the suggested display name for the entry.
+    pub name: String,
+    pub jar_name: Option<String>,
+    pub mc: Option<String>,
+    /// Build number from the engine's sidecar; 0 when unknown.
+    pub build: u64,
+    pub java_major: Option<u32>,
+    pub port: u16,
+    pub motd: Option<String>,
+    pub max_players: u32,
+    pub world_bytes: u64,
+    /// File names inside `plugins/`.
+    pub plugins: Vec<String>,
+    /// A `playit.exe`/`playit` binary shipped inside the folder, if any.
+    pub playit_binary: Option<PathBuf>,
+    pub eula: bool,
+}
+
+/// Fingerprint an existing server folder for the Migration Assistant.
+pub fn scan_folder(path: &Path) -> Result<ScanReport, String> {
+    if !path.is_dir() {
+        return Err(format!("{} is not a folder.", path.display()));
+    }
+    let jar_name = find_server_jar(path);
+    if jar_name.is_none() && !path.join("server.properties").is_file() {
+        return Err(format!(
+            "{} does not look like a Minecraft server \
+             (no server jar or server.properties).",
+            path.display()
+        ));
+    }
+
+    let mut cfg = Config::with_defaults(
+        path.to_path_buf(),
+        jar_name.clone().unwrap_or_else(|| "server.jar".to_string()),
+    );
+    // Foreign folders keep their engine state (if any) in their own updates/.
+    cfg.updates_dir = path.join("updates");
+    let target = versions::read_installed(&cfg);
+    let mc = target.as_ref().map(|t| t.mc.clone());
+    let build = target.as_ref().map(|t| t.build).unwrap_or(0);
+
+    Ok(ScanReport {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Server".to_string()),
+        java_major: mc.as_deref().map(crate::java::required_java),
+        mc,
+        build,
+        jar_name,
+        port: server_files::port(path).unwrap_or(25565),
+        motd: server_files::motd(path),
+        max_players: server_files::max_players(path).unwrap_or(20),
+        world_bytes: crate::worlds::find_worlds(path)
+            .iter()
+            .map(|w| dir_bytes(w))
+            .sum(),
+        plugins: plugin_jars(path),
+        playit_binary: find_playit_binary(path),
+        eula: eula_accepted(path),
+        path: path.to_path_buf(),
+    })
+}
+
+/// What [`import_server`] should do with a scanned folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRequest {
+    pub path: PathBuf,
+    pub name: String,
+    /// `true` registers the folder where it is (Linked); `false` copies it
+    /// into `<workspace>/servers/<slug>` (Managed).
+    pub link: bool,
+}
+
+/// Bring a scanned folder into the workspace: copy it into
+/// `<workspace>/servers/<slug>` (seeding the jar cache and deduplicating the
+/// playit binary on the way) or register it in place as a Linked entry.
+pub fn import_server(
+    ws: &Workspace,
+    index: &mut WorkspaceIndex,
+    req: &ImportRequest,
+    limits: &PlanLimits,
+) -> Result<ServerEntry, String> {
+    if !limits.can_add_server(index.servers.len()) {
+        return Err(format!(
+            "Free Edition allows {} active server{} in the workspace \
+             (unlink or remove the current server to add another).",
+            limits.max_servers,
+            if limits.max_servers == 1 { "" } else { "s" }
+        ));
+    }
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err("Server name is required.".to_string());
+    }
+    let scan = scan_folder(&req.path)?;
+    if scan.jar_name.is_none() {
+        return Err(format!(
+            "Could not identify the server jar in {} \
+             (expected server.jar or a single jar in the folder).",
+            req.path.display()
+        ));
+    }
+
+    let slug = index.unique_slug(&slugify(name));
+    let mut entry = if req.link {
+        ServerEntry::linked(&slug, name, req.path.clone())
+    } else {
+        let dest = ws.server_dir(&slug);
+        if dest.exists() {
+            return Err(format!("{} already exists.", dest.display()));
+        }
+        std::fs::create_dir_all(&dest)
+            .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+        crate::worlds::copy_dir_recursive(&req.path, &dest)
+            .map_err(|e| format!("could not copy the server folder: {e}"))?;
+        // The engine's state sidecars move into the workspace state dir so
+        // the Versions tab reads them like any other managed server.
+        let _ = adopt_state(&req.path.join("updates"), ws, &slug);
+        ServerEntry::managed(&slug, name)
+    };
+    entry.jar_name = scan.jar_name.clone().unwrap_or_else(default_jar_name);
+    entry.mc = scan.mc.clone().unwrap_or_default();
+    entry.build = scan.build;
+    entry.port = scan.port;
+    entry.max_players = scan.max_players;
+    entry.playit = scan.playit_binary.is_some();
+    index.upsert(entry.clone());
+    index.save(&ws.path).map_err(|e| e.to_string())?;
+
+    if !req.link {
+        seed_jar_cache(ws, &entry);
+        dedupe_playit(ws, &scan);
+    }
+    Ok(entry)
+}
+
+/// The folder's server jar: `server.jar`, else the only top-level `*.jar`.
+fn find_server_jar(path: &Path) -> Option<String> {
+    if path.join("server.jar").is_file() {
+        return Some("server.jar".to_string());
+    }
+    let mut jars: Vec<String> = std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jar"))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    jars.sort();
+    if jars.len() == 1 {
+        jars.pop()
+    } else {
+        None
+    }
+}
+
+fn plugin_jars(path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(path.join("plugins"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jar"))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    out.sort();
+    out
+}
+
+fn find_playit_binary(path: &Path) -> Option<PathBuf> {
+    ["playit.exe", "playit"]
+        .iter()
+        .map(|n| path.join(n))
+        .find(|p| p.is_file())
+}
+
+fn eula_accepted(path: &Path) -> bool {
+    std::fs::read_to_string(path.join("eula.txt"))
+        .map(|t| {
+            t.lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("eula=true"))
+        })
+        .unwrap_or(false)
+}
+
+/// Best-effort: copy the live jar into the shared cache so a later install
+/// of this exact build never re-downloads it. Only meaningful with a known
+/// build number, so sidecar-less foreign folders skip the seed.
+fn seed_jar_cache(ws: &Workspace, entry: &ServerEntry) {
+    if entry.mc.is_empty() || entry.build == 0 {
+        return;
+    }
+    let cfg = ws.server_config(entry);
+    let jar = ws.server_path(entry).join(&entry.jar_name);
+    let Ok(sha) = versions::sha256_file(&jar) else {
+        return;
+    };
+    let target = versions::Target {
+        project: cfg.paper_project.clone(),
+        mc: entry.mc.clone(),
+        build: entry.build,
+        channel: versions::Channel::Stable,
+        sha256: sha,
+    };
+    let _ = crate::cache::store(&cfg, &target, &jar);
+}
+
+/// Keep exactly one agent binary per workspace: the first imported copy
+/// lands in `<workspace>/tools/`, later folders never overwrite it.
+fn dedupe_playit(ws: &Workspace, scan: &ScanReport) {
+    let Some(src) = &scan.playit_binary else {
+        return;
+    };
+    let Some(name) = src.file_name() else {
+        return;
+    };
+    let tools = ws.tools_dir();
+    let dest = tools.join(name);
+    if dest.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&tools).is_err() {
+        return;
+    }
+    let _ = std::fs::copy(src, &dest);
+}
+
+// -- Pane data (Slice E) ----------------------------------------------------
+
+/// Temurin majors the Global Java Runtimes pane offers for download.
+pub const JDK_CATALOG: [u32; 4] = [8, 17, 21, 25];
+
+/// One catalog JDK as the runtimes pane shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JdkRow {
+    pub major: u32,
+    /// `runtimes/jdk-<major>/bin/java(.exe)` is present.
+    pub installed: bool,
+    pub java_exe: Option<PathBuf>,
+    /// On-disk size of `runtimes/jdk-<major>/`.
+    pub bytes: u64,
+}
+
+impl Workspace {
+    /// The runtimes pane's rows: one per [`JDK_CATALOG`] major.
+    pub fn jdk_rows(&self) -> Vec<JdkRow> {
+        let exe = if cfg!(windows) { "java.exe" } else { "java" };
+        JDK_CATALOG
+            .iter()
+            .map(|&major| {
+                let dir = self.runtimes_dir().join(format!("jdk-{major}"));
+                let java_exe = dir.join("bin").join(exe);
+                let installed = java_exe.is_file();
+                JdkRow {
+                    major,
+                    installed,
+                    java_exe: installed.then_some(java_exe),
+                    bytes: if dir.is_dir() { dir_bytes(&dir) } else { 0 },
+                }
+            })
+            .collect()
+    }
+}
+
+/// One world snapshot found under `<workspace>/backups/<slug>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRow {
+    pub slug: String,
+    /// Display name of the owning server.
+    pub name: String,
+    /// `worlds-<millis>` directory or legacy `.jar` snapshot file name.
+    pub id: String,
+    /// The sidecar's reason (`PreSwitch`, `PreRestore`, `Manual`) when one
+    /// is recorded; legacy snapshots get a generic label.
+    pub reason: String,
+    /// Unix seconds of creation (0 = unknown).
+    pub created_unix: u64,
+    pub bytes: u64,
+}
+
+/// Aggregate every server's snapshots (newest first) for the Workspace
+/// Backups pane. `servers` pairs each slug with its display name.
+pub fn backup_rows(ws: &Workspace, servers: &[(String, String)]) -> Vec<BackupRow> {
+    let mut out = Vec::new();
+    for (slug, name) in servers {
+        let Ok(read) = std::fs::read_dir(ws.backups_dir(slug)) else {
+            continue;
+        };
+        for e in read.flatten() {
+            let path = e.path();
+            let Ok(id) = e.file_name().into_string() else {
+                continue;
+            };
+            let row = if path.is_dir() {
+                if !id.starts_with("worlds-") {
+                    continue;
+                }
+                BackupRow {
+                    reason: snapshot_field(&path, "reason")
+                        .unwrap_or_else(|| "World snapshot".to_string()),
+                    created_unix: snapshot_field(&path, "created_unix")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| stamp_from_id(&id)),
+                    bytes: dir_bytes(&path),
+                    slug: slug.clone(),
+                    name: name.clone(),
+                    id,
+                }
+            } else if path.extension().and_then(|x| x.to_str()) == Some("jar") {
+                BackupRow {
+                    reason: "Jar snapshot".to_string(),
+                    created_unix: file_unix(&path),
+                    bytes: e.metadata().map(|m| m.len()).unwrap_or(0),
+                    slug: slug.clone(),
+                    name: name.clone(),
+                    id,
+                }
+            } else {
+                continue;
+            };
+            out.push(row);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// One string field from a snapshot's `snapshot.json` sidecar.
+fn snapshot_field(dir: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("snapshot.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get(key)?.as_str().map(str::to_string)
+}
+
+/// `worlds-<millis>` carries its creation time in the name.
+fn stamp_from_id(id: &str) -> u64 {
+    id.trim_start_matches("worlds-")
+        .parse::<u64>()
+        .map(|ms| ms / 1000)
+        .unwrap_or(0)
+}
+
+fn file_unix(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 // -- Layout -----------------------------------------------------------------
 
 impl Workspace {
@@ -496,6 +858,10 @@ impl Workspace {
     }
     pub fn backups_dir(&self, slug: &str) -> PathBuf {
         self.path.join("backups").join(slug)
+    }
+    /// The shared playit agent in `tools/`, if one is present.
+    pub fn shared_playit(&self) -> Option<PathBuf> {
+        find_playit_binary(&self.tools_dir())
     }
 
     /// Create the shared layout (idempotent).
@@ -1228,5 +1594,281 @@ mod tests {
             ready.validate(0, &limits).is_empty(),
             "a full request passes"
         );
+    }
+
+    // -- Migration (Slice E) ------------------------------------------------
+
+    use std::path::Path;
+
+    /// A minimal Paper-shaped jar: a zip carrying only `version.json`.
+    fn fake_jar(dir: &Path, mc: &str) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join("server.jar");
+        let file = fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("version.json", opts).unwrap();
+        write!(zip, r#"{{"id":"{mc}","world_version":4180,"stable":true}}"#).unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    fn write_installed(dir: &Path, mc: &str, build: u64) {
+        versions::write_sidecar(
+            &dir.join("updates").join("installed.json"),
+            &versions::Sidecar {
+                project: "paper".into(),
+                mc: mc.into(),
+                build,
+                channel: versions::Channel::Stable,
+                sha256: String::new(),
+                world_version: Some(4180),
+                stamped_at_unix: 0,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A complete legacy server folder: jar + sidecar + properties + eula +
+    /// one world + two plugin jars. `playit` writes the agent binary when set.
+    fn server_fixture(
+        root: &Path,
+        name: &str,
+        mc: &str,
+        build: u64,
+        playit: Option<&str>,
+    ) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("world")).unwrap();
+        fs::create_dir_all(dir.join("plugins")).unwrap();
+        fake_jar(&dir, mc);
+        write_installed(&dir, mc, build);
+        fs::write(
+            dir.join("server.properties"),
+            "server-port=25599\nmotd=Hello World\nmax-players=12\n",
+        )
+        .unwrap();
+        fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        fs::write(dir.join("world/level.dat"), b"level").unwrap();
+        fs::write(dir.join("world/chunk.dat"), b"chunks!").unwrap();
+        fs::write(dir.join("plugins/a.jar"), b"a").unwrap();
+        fs::write(dir.join("plugins/b.jar"), b"b").unwrap();
+        if let Some(bytes) = playit {
+            fs::write(dir.join("playit.exe"), bytes).unwrap();
+        }
+        dir
+    }
+
+    fn roomy_limits() -> PlanLimits {
+        PlanLimits {
+            max_servers: 4,
+            ..PlanLimits::free()
+        }
+    }
+
+    #[test]
+    fn scan_folder_fingerprints_an_existing_server() {
+        let tmp = TempDir::new().unwrap();
+        let dir = server_fixture(tmp.path(), "Old Factions", "1.20.4", 132, Some("agent"));
+
+        let scan = scan_folder(&dir).expect("scan");
+        assert_eq!(scan.name, "Old Factions");
+        assert_eq!(scan.jar_name.as_deref(), Some("server.jar"));
+        assert_eq!(scan.mc.as_deref(), Some("1.20.4"));
+        assert_eq!(scan.build, 132);
+        assert_eq!(scan.java_major, Some(17));
+        assert_eq!(scan.port, 25599);
+        assert_eq!(scan.motd.as_deref(), Some("Hello World"));
+        assert_eq!(scan.max_players, 12);
+        assert_eq!(scan.world_bytes, 12, "level.dat + chunk.dat");
+        assert_eq!(scan.plugins, vec!["a.jar", "b.jar"]);
+        assert_eq!(scan.playit_binary, Some(dir.join("playit.exe")));
+        assert!(scan.eula);
+    }
+
+    #[test]
+    fn scan_folder_reads_the_jar_itself_when_no_sidecar_exists() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("foreign");
+        fs::create_dir_all(&dir).unwrap();
+        fake_jar(&dir, "1.21.11");
+
+        let scan = scan_folder(&dir).expect("scan");
+        assert_eq!(scan.mc.as_deref(), Some("1.21.11"), "from version.json");
+        assert_eq!(scan.build, 0, "no sidecar → build unknown");
+        assert_eq!(scan.java_major, Some(21));
+        assert!(!scan.eula);
+    }
+
+    #[test]
+    fn scan_folder_rejects_non_server_folders() {
+        let tmp = TempDir::new().unwrap();
+        assert!(scan_folder(&tmp.path().join("missing"))
+            .unwrap_err()
+            .contains("is not a folder"));
+
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(scan_folder(&empty)
+            .unwrap_err()
+            .contains("does not look like a Minecraft server"));
+    }
+
+    #[test]
+    fn import_copies_the_folder_seeds_the_cache_and_dedupes_playit() {
+        let tmp = TempDir::new().unwrap();
+        let dir = server_fixture(tmp.path(), "Old Factions", "1.20.4", 132, Some("agent"));
+        let ws = workspace(&tmp);
+        let mut index = WorkspaceIndex::default();
+
+        let entry = import_server(
+            &ws,
+            &mut index,
+            &ImportRequest {
+                path: dir.clone(),
+                name: "Old Factions".into(),
+                link: false,
+            },
+            &roomy_limits(),
+        )
+        .expect("import");
+        assert_eq!(entry.slug, "old-factions");
+        assert_eq!(entry.kind, ServerKind::Managed);
+        assert_eq!(entry.jar_name, "server.jar");
+        assert_eq!(entry.mc, "1.20.4");
+        assert_eq!(entry.build, 132);
+        assert_eq!(entry.port, 25599);
+        assert_eq!(entry.max_players, 12);
+        assert!(entry.playit, "the folder ships the agent");
+
+        // The whole folder landed under servers/<slug>.
+        let dest = ws.server_dir("old-factions");
+        assert_eq!(fs::read(dest.join("world/level.dat")).unwrap(), b"level");
+        assert_eq!(
+            fs::read(dest.join("plugins/a.jar")).unwrap(),
+            b"a",
+            "plugins come along"
+        );
+        assert!(dest.join("server.jar").is_file());
+
+        // The live jar seeded the shared cache under its build key.
+        let cfg = ws.server_config(&entry);
+        let cache = crate::cache::index(&cfg);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].mc, "1.20.4");
+        assert_eq!(cache.entries[0].build, 132);
+        let sha = versions::sha256_file(&dest.join("server.jar")).unwrap();
+        assert_eq!(cache.entries[0].sha256, &sha[..16]);
+
+        // The engine sidecar moved into the workspace state dir.
+        assert_eq!(
+            versions::read_installed(&cfg).map(|t| (t.mc, t.build)),
+            Some(("1.20.4".into(), 132)),
+            "adopt_state made the sidecar visible to the engine"
+        );
+
+        // The agent binary deduped into the shared tools dir.
+        assert_eq!(
+            fs::read(ws.tools_dir().join("playit.exe")).unwrap(),
+            b"agent"
+        );
+    }
+
+    #[test]
+    fn a_second_import_keeps_the_first_playit_binary() {
+        let tmp = TempDir::new().unwrap();
+        let first = server_fixture(tmp.path(), "First", "1.20.4", 132, Some("first"));
+        let second = server_fixture(tmp.path(), "Second", "1.20.4", 133, Some("second"));
+        let ws = workspace(&tmp);
+        let mut index = WorkspaceIndex::default();
+        let req = |path: PathBuf, name: &str| ImportRequest {
+            path,
+            name: name.into(),
+            link: false,
+        };
+
+        import_server(&ws, &mut index, &req(first, "First"), &roomy_limits()).expect("first");
+        import_server(&ws, &mut index, &req(second, "Second"), &roomy_limits()).expect("second");
+
+        assert_eq!(
+            fs::read(ws.tools_dir().join("playit.exe")).unwrap(),
+            b"first",
+            "the tools dir holds exactly one binary, the first one"
+        );
+        let cache = crate::cache::index(&ws.server_config(index.entry("first").unwrap()));
+        assert_eq!(cache.entries.len(), 2, "both builds seeded");
+    }
+
+    #[test]
+    fn link_registers_the_folder_in_place_without_copying() {
+        let tmp = TempDir::new().unwrap();
+        let dir = server_fixture(tmp.path(), "Old Factions", "1.20.4", 132, Some("agent"));
+        let ws = workspace(&tmp);
+        let mut index = WorkspaceIndex::default();
+
+        let entry = import_server(
+            &ws,
+            &mut index,
+            &ImportRequest {
+                path: dir.clone(),
+                name: "Old Factions".into(),
+                link: true,
+            },
+            &roomy_limits(),
+        )
+        .expect("link");
+        assert_eq!(entry.kind, ServerKind::Linked);
+        assert_eq!(entry.path, dir, "the entry points at the original folder");
+
+        assert!(
+            !ws.server_dir(&entry.slug).exists(),
+            "nothing was copied into the workspace"
+        );
+        assert!(!ws.cache_dir().exists(), "link seeds no cache");
+        assert!(!ws.tools_dir().exists(), "link touches no shared tools");
+        assert!(dir.join("world/level.dat").is_file(), "source untouched");
+    }
+
+    #[test]
+    fn import_refuses_at_the_free_cap_and_without_a_name() {
+        let tmp = TempDir::new().unwrap();
+        let dir = server_fixture(tmp.path(), "Old Factions", "1.20.4", 132, None);
+        let ws = workspace(&tmp);
+        let req = ImportRequest {
+            path: dir.clone(),
+            name: "Old Factions".into(),
+            link: true,
+        };
+
+        let mut full = WorkspaceIndex::default();
+        full.upsert(ServerEntry::managed("taken", "Taken"));
+        let err = import_server(&ws, &mut full, &req, &PlanLimits::free()).unwrap_err();
+        assert!(err.contains("Free Edition"), "{err}");
+
+        let mut index = WorkspaceIndex::default();
+        let err = import_server(
+            &ws,
+            &mut index,
+            &ImportRequest {
+                name: "  ".into(),
+                ..req.clone()
+            },
+            &roomy_limits(),
+        )
+        .unwrap_err();
+        assert!(err.contains("Server name"), "{err}");
+
+        let err = import_server(
+            &ws,
+            &mut index,
+            &ImportRequest {
+                path: tmp.path().join("missing"),
+                ..req
+            },
+            &roomy_limits(),
+        )
+        .unwrap_err();
+        assert!(err.contains("is not a folder"), "{err}");
     }
 }

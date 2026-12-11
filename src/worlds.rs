@@ -62,7 +62,7 @@ pub fn backup_all(cfg: &Config) -> Result<Vec<PathBuf>> {
 
 /// `src` → `dst`, directory structure preserved; anything that is not a
 /// plain file or directory (symlinks) is skipped.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst).with_context(|| format!("cannot create {}", dst.display()))?;
     for entry in std::fs::read_dir(src).with_context(|| format!("cannot read {}", src.display()))? {
         let entry = entry?;

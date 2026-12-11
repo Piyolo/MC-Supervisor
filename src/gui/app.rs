@@ -17,7 +17,8 @@ use super::logo;
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
 use super::worker::{
-    self, CreateEvent, EngineCmd, Lifecycle, VersionsCmd, VersionsEvent, WorkerHandles, WorkerMsg,
+    self, CreateEvent, EngineCmd, Lifecycle, MigrationEvent, VersionsCmd, VersionsEvent,
+    WorkerHandles, WorkerMsg,
 };
 
 /// Which screen the shell is drawing.
@@ -222,6 +223,12 @@ impl App {
                     self.hub.tab = hub::HubTab::Projects;
                     // The form's directory prefill belonged to the old root.
                     self.hub.create = hub::CreatePanel::default();
+                    // Every pane's disk-derived state did too.
+                    self.hub.migration = hub::MigrationPanel::default();
+                    self.hub.runtimes = hub::RuntimesPane::default();
+                    self.hub.backups = None;
+                    self.hub.settings = hub::SettingsPane::default();
+                    self.hub.playit_installed = false;
                 }
                 // Create Server panel: version browsing + the install job.
                 WorkerMsg::HubVersions { project, groups } => {
@@ -233,13 +240,9 @@ impl App {
                 }
                 WorkerMsg::HubBuilds { mc, builds } => self.hub.create.on_builds(&mc, builds),
                 WorkerMsg::Create(ev) => self.on_create_event(ev),
+                WorkerMsg::Migration(ev) => self.on_migration_event(ev),
                 WorkerMsg::Versions(ev) => {
-                    // The create panel badges Java from the same scan the
-                    // Versions tab shows.
-                    if let VersionsEvent::Runtimes { entries } = &ev {
-                        self.hub.create.runtimes = entries.clone();
-                        self.hub.create.runtimes_scanned = true;
-                    }
+                    self.sync_hub_runtimes(&ev);
                     let refresh_targets = matches!(
                         ev,
                         VersionsEvent::Staged { .. } | VersionsEvent::Installed { .. }
@@ -341,6 +344,63 @@ impl App {
         self.onboarding.busy = true;
         self.awaiting_create = Some(slug);
         self.send_validate();
+    }
+
+    /// Fold one Versions event into the hub's Java state: the create panel's
+    /// `Java N` badge and the Runtimes pane's catalog + job progress.
+    fn sync_hub_runtimes(&mut self, ev: &VersionsEvent) {
+        match ev {
+            // The create panel badges Java from the same scan the
+            // Versions tab shows.
+            VersionsEvent::Runtimes { entries } => {
+                self.hub.create.runtimes = entries.clone();
+                self.hub.create.runtimes_scanned = true;
+                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+            }
+            VersionsEvent::JdkStarted { major } => {
+                self.hub.runtimes.busy_major = Some(*major);
+                self.hub.runtimes.progress = (0, None);
+                self.hub.runtimes.error.clear();
+            }
+            VersionsEvent::JdkProgress { downloaded, total } => {
+                self.hub.runtimes.progress = (*downloaded, *total);
+            }
+            VersionsEvent::JdkReady { .. } | VersionsEvent::JdkRemoved { .. } => {
+                self.hub.runtimes.busy_major = None;
+                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+            }
+            VersionsEvent::Failed(err) => {
+                // Only a JDK job's failure belongs here; jar install
+                // failures are the create panel's.
+                if self.hub.runtimes.busy_major.take().is_some() {
+                    self.hub.runtimes.error = err.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Migration Assistant events: feed the pane's scan results, then drop
+    /// back to the Projects grid once a folder lands in the workspace.
+    fn on_migration_event(&mut self, ev: MigrationEvent) {
+        match ev {
+            MigrationEvent::Scan(report) => {
+                self.hub.migration.scanning = false;
+                self.hub.migration.scan = Some(report);
+            }
+            MigrationEvent::Imported { slug, link } => {
+                self.hub.migration.busy = false;
+                self.hub.migration.scan = None;
+                self.hub.tab = hub::HubTab::Projects;
+                let verb = if link { "Linked" } else { "Imported" };
+                self.last_info = Some(format!("{verb} {slug} into the workspace"));
+            }
+            MigrationEvent::Failed(error) => {
+                self.hub.migration.busy = false;
+                self.hub.migration.scanning = false;
+                self.hub.migration.error = error;
+            }
+        }
     }
 
     /// Ruling 4: persist the wizard's choices, overlay them onto the config,
@@ -635,7 +695,23 @@ impl App {
             hub::Action::Open(slug) => self.open_dashboard(slug),
             // A card click focuses the server but keeps the hub on screen.
             hub::Action::Reveal(slug) => self.reveal_folder(&slug),
-            hub::Action::SetTab(tab) => self.hub.tab = tab,
+            hub::Action::SetTab(tab) => self.open_tab(tab),
+            hub::Action::RescanBackups => self.refresh_backups(),
+            // Cheap local fast-fails first; the worker re-checks everything
+            // and its error comes back through `WorkerMsg::Error`.
+            hub::Action::RelocateWorkspace(path) => {
+                self.hub.settings.error.clear();
+                if self.hub.cards.iter().any(|c| c.online()) {
+                    self.hub.settings.error =
+                        "Stop every server before moving the workspace root.".to_string();
+                } else if !PathBuf::from(path.trim()).is_dir() {
+                    self.hub.settings.error = format!("{} is not a folder.", path.trim());
+                } else if let Some(cmd) = hub_command(&hub::Action::RelocateWorkspace(path)) {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+            }
             hub::Action::OpenCreate => {
                 let create = &mut self.hub.create;
                 create.open = true;
@@ -680,6 +756,36 @@ impl App {
         }
     }
 
+    /// Switch hub panes, refreshing whichever disk-derived state the pane
+    /// shows first (the panes themselves stay free of filesystem access).
+    fn open_tab(&mut self, tab: hub::HubTab) {
+        self.hub.tab = tab;
+        match tab {
+            hub::HubTab::Runtimes => {
+                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+            }
+            hub::HubTab::Tunnels => {
+                self.hub.playit_installed = self.hub.workspace.shared_playit().is_some();
+            }
+            hub::HubTab::Backups => self.refresh_backups(),
+            hub::HubTab::Settings => {
+                self.hub.settings.root_edit = self.hub.workspace.path.display().to_string();
+            }
+            hub::HubTab::Projects | hub::HubTab::Migration => {}
+        }
+    }
+
+    /// Re-walk `<workspace>/backups/` for every card's snapshot folders.
+    fn refresh_backups(&mut self) {
+        let servers: Vec<(String, String)> = self
+            .hub
+            .cards
+            .iter()
+            .map(|card| (card.slug.clone(), card.name.clone()))
+            .collect();
+        self.hub.backups = Some(crate::workspace::backup_rows(&self.hub.workspace, &servers));
+    }
+
     /// Show a server's folder in the OS file manager (card `•••` menu).
     fn reveal_folder(&mut self, slug: &str) {
         let dir = self
@@ -712,10 +818,11 @@ impl App {
     fn ui_hub(&mut self, ui: &mut egui::Ui) {
         let actions = match self.hub.tab {
             hub::HubTab::Projects => hub::projects(ui, &mut self.hub),
-            other => {
-                hub::placeholder(ui, other);
-                Vec::new()
-            }
+            hub::HubTab::Migration => hub::migration(ui, &mut self.hub),
+            hub::HubTab::Runtimes => hub::runtimes(ui, &mut self.hub),
+            hub::HubTab::Tunnels => hub::tunnels(ui, &mut self.hub),
+            hub::HubTab::Backups => hub::backups(ui, &mut self.hub),
+            hub::HubTab::Settings => hub::settings(ui, &mut self.hub),
         };
         for action in actions {
             self.dispatch_hub(action);
@@ -835,11 +942,33 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         hub::Action::Create(request) => Some(EngineCmd::CreateServer {
             request: request.clone(),
         }),
+        // The Migration Assistant + the hub's global panes.
+        hub::Action::ScanFolder(path) => Some(EngineCmd::ScanFolder {
+            path: PathBuf::from(path),
+        }),
+        hub::Action::Migrate(request) => Some(EngineCmd::ImportServer {
+            request: request.clone(),
+        }),
+        hub::Action::DownloadJdk(major) => {
+            Some(EngineCmd::Versions(VersionsCmd::DownloadJdk { major: *major }))
+        }
+        hub::Action::RemoveJdk(major) => {
+            Some(EngineCmd::Versions(VersionsCmd::RemoveJdk { major: *major }))
+        }
+        hub::Action::SetPlayit(slug, on) => Some(EngineCmd::SetPlayit {
+            slug: slug.clone(),
+            on: *on,
+        }),
+        hub::Action::RelocateWorkspace(path) => Some(EngineCmd::RelocateWorkspace {
+            path: path.clone(),
+        }),
         hub::Action::Open(_)
         | hub::Action::Reveal(_)
         | hub::Action::SetTab(_)
         | hub::Action::OpenCreate
-        | hub::Action::OpenImport => None,
+        | hub::Action::OpenImport
+        // Handled locally in `dispatch_hub` (a plain disk rescan).
+        | hub::Action::RescanBackups => None,
     }
 }
 
@@ -1528,6 +1657,45 @@ mod tests {
         );
         // …while Import moves the shell into the onboarding wizard.
         assert_eq!(hub_command(&hub::Action::OpenImport), None);
+        // The Migration Assistant and the hub's global panes.
+        assert_eq!(
+            hub_command(&hub::Action::ScanFolder("C:\\Old".to_string())),
+            Some(EngineCmd::ScanFolder {
+                path: PathBuf::from("C:\\Old")
+            })
+        );
+        let migrate = crate::workspace::ImportRequest {
+            path: PathBuf::from("C:\\Old"),
+            name: "Old Factions".to_string(),
+            link: false,
+        };
+        assert_eq!(
+            hub_command(&hub::Action::Migrate(migrate.clone())),
+            Some(EngineCmd::ImportServer { request: migrate })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::DownloadJdk(21)),
+            Some(EngineCmd::Versions(VersionsCmd::DownloadJdk { major: 21 }))
+        );
+        assert_eq!(
+            hub_command(&hub::Action::RemoveJdk(21)),
+            Some(EngineCmd::Versions(VersionsCmd::RemoveJdk { major: 21 }))
+        );
+        assert_eq!(
+            hub_command(&hub::Action::SetPlayit("alpha".to_string(), true)),
+            Some(EngineCmd::SetPlayit {
+                slug: "alpha".to_string(),
+                on: true
+            })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::RelocateWorkspace("D:\\ws".to_string())),
+            Some(EngineCmd::RelocateWorkspace {
+                path: "D:\\ws".to_string()
+            })
+        );
+        // A plain disk rescan stays on the shell side.
+        assert_eq!(hub_command(&hub::Action::RescanBackups), None);
     }
 
     fn sample_create_request() -> crate::workspace::CreateRequest {
@@ -1568,6 +1736,141 @@ mod tests {
         assert!(!app.hub.create.busy, "the form unlocks");
         assert_eq!(app.hub.create.error, "disk full");
         assert!(!app.hub.create.versions_loading, "spinners stop too");
+    }
+
+    #[test]
+    fn migration_events_drive_the_assistant_pane() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+
+        let report = crate::workspace::ScanReport {
+            path: PathBuf::from("C:\\Old"),
+            name: "Old Factions".to_string(),
+            jar_name: Some("server.jar".to_string()),
+            mc: Some("1.20.4".to_string()),
+            build: 132,
+            java_major: Some(17),
+            port: 25599,
+            motd: None,
+            max_players: 20,
+            world_bytes: 12,
+            plugins: vec![],
+            playit_binary: None,
+            eula: true,
+        };
+        app.hub.migration.scanning = true;
+        app.on_migration_event(MigrationEvent::Scan(report.clone()));
+        assert!(!app.hub.migration.scanning);
+        assert_eq!(app.hub.migration.scan.as_ref(), Some(&report));
+
+        // A finished migration unlocks the pane and returns to the grid.
+        app.hub.migration.busy = true;
+        app.on_migration_event(MigrationEvent::Imported {
+            slug: "old-factions".to_string(),
+            link: true,
+        });
+        assert!(!app.hub.migration.busy);
+        assert!(app.hub.migration.scan.is_none());
+        assert_eq!(app.hub.tab, hub::HubTab::Projects);
+        assert_eq!(
+            app.last_info.as_deref(),
+            Some("Linked old-factions into the workspace")
+        );
+
+        // A failure lands inline on the pane, not in the alert line.
+        app.hub.migration.scanning = true;
+        app.on_migration_event(MigrationEvent::Failed("not a folder".to_string()));
+        assert!(!app.hub.migration.scanning);
+        assert_eq!(app.hub.migration.error, "not a folder");
+    }
+
+    #[test]
+    fn the_runtimes_pane_follows_shared_jdk_jobs() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+
+        app.sync_hub_runtimes(&VersionsEvent::JdkStarted { major: 21 });
+        assert_eq!(app.hub.runtimes.busy_major, Some(21));
+        app.sync_hub_runtimes(&VersionsEvent::JdkProgress {
+            downloaded: 5,
+            total: Some(10),
+        });
+        assert_eq!(app.hub.runtimes.progress, (5, Some(10)));
+
+        // A finished job stops spinning and rescans the catalog, which
+        // follows the workspace's real runtimes/ folder.
+        let java_dir = app
+            .hub
+            .workspace
+            .path
+            .join("runtimes")
+            .join("jdk-21")
+            .join("bin");
+        fs::create_dir_all(&java_dir).expect("fake jdk folder");
+        fs::write(java_dir.join("java.exe"), b"").expect("fake java");
+        fs::write(java_dir.join("java"), b"").expect("fake java");
+        app.sync_hub_runtimes(&VersionsEvent::JdkReady { major: 21 });
+        assert_eq!(app.hub.runtimes.busy_major, None);
+        assert!(
+            app.hub
+                .runtimes
+                .rows
+                .iter()
+                .any(|r| r.major == 21 && r.installed),
+            "the catalog sees the installed jdk-21"
+        );
+        // A removal mirrors the worker: the folder goes first, then the
+        // event, and the catalog follows the disk.
+        fs::remove_dir_all(app.hub.workspace.path.join("runtimes").join("jdk-21"))
+            .expect("drop the fake jdk");
+        app.sync_hub_runtimes(&VersionsEvent::JdkRemoved { major: 21 });
+        assert!(
+            !app.hub
+                .runtimes
+                .rows
+                .iter()
+                .any(|r| r.major == 21 && r.installed),
+            "the catalog drops a removed jdk"
+        );
+
+        // Only a busy JDK job's failure lands here.
+        app.sync_hub_runtimes(&VersionsEvent::JdkStarted { major: 8 });
+        app.sync_hub_runtimes(&VersionsEvent::Failed("offline".to_string()));
+        assert_eq!(app.hub.runtimes.error, "offline");
+        assert_eq!(app.hub.runtimes.busy_major, None);
+        app.sync_hub_runtimes(&VersionsEvent::Failed("disk".to_string()));
+        assert_eq!(
+            app.hub.runtimes.error, "offline",
+            "idle failures stay out of the pane"
+        );
+    }
+
+    #[test]
+    fn relocate_is_validated_before_it_reaches_the_engine() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+
+        app.dispatch_hub(hub::Action::RelocateWorkspace(
+            "Z:\\not\\a\\folder".to_string(),
+        ));
+        assert_eq!(
+            app.hub.settings.error, "Z:\\not\\a\\folder is not a folder.",
+            "missing folders are rejected inline"
+        );
+
+        let target = tempfile::tempdir().expect("target root");
+        app.dispatch_hub(hub::Action::RelocateWorkspace(
+            target.path().to_string_lossy().into_owned(),
+        ));
+        assert_eq!(app.hub.settings.error, "", "valid targets go to the worker");
+        pump(&mut app, |a| a.hub.workspace.path == target.path());
+        assert!(
+            app.hub.backups.is_none() && app.hub.migration.scan.is_none(),
+            "a root move resets every pane's disk-derived state"
+        );
     }
 
     #[test]
