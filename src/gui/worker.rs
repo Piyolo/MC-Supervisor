@@ -18,6 +18,7 @@
 use crate::backups;
 use crate::config::Config;
 use crate::java;
+use crate::plugins;
 use crate::process::{LogLine, ServerState, Supervisor, Telemetry};
 use crate::server_files;
 use crate::tunnel::PlayitInfo;
@@ -75,6 +76,8 @@ pub enum EngineCmd {
     Versions(VersionsCmd),
     /// Backups-tab operations (list, snapshot, restore, delete).
     Backups(BackupsCmd),
+    /// Content-tab plugin operations (list, toggle, add, delete).
+    Content(ContentCmd),
 
     // -- Hub-level commands (explicit slug, never the focus) ----------------
     /// Attach the dashboard to `slug`; answered with [`WorkerMsg::Attached`].
@@ -259,6 +262,8 @@ pub enum WorkerMsg {
     Migration(MigrationEvent),
     /// Backups-tab snapshot index and job outcomes.
     Backups(BackupsEvent),
+    /// Content-tab plugin index and operation outcomes.
+    Content(ContentEvent),
 }
 
 /// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
@@ -417,6 +422,33 @@ pub enum BackupsEvent {
     /// A snapshot/restore/delete finished; the toast names it.
     Done(String),
     /// An operation failed; the snapshot index is unchanged.
+    Failed(String),
+}
+
+/// Content-tab plugin jobs. Everything is fast local file work run inline;
+/// toggle and delete are gated on the server being OFFLINE (a loaded jar is
+/// locked on Windows, and plugins hot-swap badly anyway).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentCmd {
+    /// Re-scan `plugins/`; answered with [`ContentEvent::Rows`].
+    List,
+    /// Rename `<file_name>` ↔ `<file_name>.disabled` (offline only).
+    Toggle { file_name: String, enable: bool },
+    /// Copy a picked `.jar` file into `plugins/` (allowed any time).
+    Add(PathBuf),
+    /// Remove a plugin jar (enabled or disabled variant; offline only).
+    Delete(String),
+}
+
+/// Content-tab outcomes. Every mutation re-emits a fresh `Rows` first so the
+/// list and the toast agree on the next frame.
+#[derive(Debug)]
+pub enum ContentEvent {
+    /// The current plugin index, sorted by name.
+    Rows(Vec<plugins::Plugin>),
+    /// A toggle/add/delete finished; the toast names it.
+    Done(String),
+    /// An operation failed; the plugin index is unchanged.
     Failed(String),
 }
 
@@ -832,6 +864,65 @@ fn handle_focused(
                     }
                     Err(e) => send(BackupsEvent::Failed(e.to_string())),
                 },
+            }
+            ctx.request_repaint();
+            None
+        }
+
+        // Content: every operation is fast local file work, run inline.
+        // Toggle/delete are offline-gated (a loaded jar is locked on
+        // Windows); Add copies a fresh jar in and is safe any time.
+        EngineCmd::Content(cmd) => {
+            let send = |ev: ContentEvent| {
+                let _ = msg_tx.send(WorkerMsg::Content(ev));
+            };
+            let cfg = sup.config();
+            let outcome = match cmd {
+                ContentCmd::List => {
+                    send(ContentEvent::Rows(plugins::list(cfg)));
+                    None
+                }
+                ContentCmd::Add(path) => Some(
+                    plugins::add(cfg, &path).map(|p| format!("Added {} to plugins/", p.file_name)),
+                ),
+                ContentCmd::Toggle { file_name, enable } => {
+                    if sup.state() != ServerState::Offline {
+                        send(ContentEvent::Failed(
+                            "stop the server before changing plugins".into(),
+                        ));
+                        None
+                    } else {
+                        Some(plugins::set_enabled(cfg, &file_name, enable).map(|()| {
+                            if enable {
+                                format!("Enabled {file_name}")
+                            } else {
+                                format!("Disabled {file_name}")
+                            }
+                        }))
+                    }
+                }
+                ContentCmd::Delete(file_name) => {
+                    if sup.state() != ServerState::Offline {
+                        send(ContentEvent::Failed(
+                            "stop the server before changing plugins".into(),
+                        ));
+                        None
+                    } else {
+                        Some(
+                            plugins::delete(cfg, &file_name)
+                                .map(|()| format!("Deleted {file_name}")),
+                        )
+                    }
+                }
+            };
+            if let Some(outcome) = outcome {
+                match outcome {
+                    Ok(note) => {
+                        send(ContentEvent::Rows(plugins::list(cfg)));
+                        send(ContentEvent::Done(note));
+                    }
+                    Err(e) => send(ContentEvent::Failed(e.to_string())),
+                }
             }
             ctx.request_repaint();
             None

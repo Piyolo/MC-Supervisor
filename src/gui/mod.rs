@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod backups;
+pub mod content;
 pub mod dashboard;
 pub mod hub;
 pub mod icons;

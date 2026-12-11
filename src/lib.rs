@@ -8,6 +8,7 @@ pub mod commands;
 pub mod config;
 pub mod gui;
 pub mod java;
+pub mod plugins;
 pub mod png;
 pub mod process;
 pub mod server_files;

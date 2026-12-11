@@ -15,6 +15,8 @@
 
 pub use super::backups::backups_tab;
 use super::backups::BackupsState;
+pub use super::content::content_tab;
+use super::content::ContentState;
 use super::theme;
 use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
@@ -193,6 +195,8 @@ pub struct DashboardState {
     pub versions: VersionsState,
     /// Backups tab state (snapshot index, two-step delete, toasts).
     pub backups: BackupsState,
+    /// Content tab state (plugin index, two-step delete, toasts).
+    pub content: ContentState,
     /// App logo texture for the nav rail (loaded once by the shell).
     pub logo: Option<egui::TextureHandle>,
 }
@@ -219,6 +223,7 @@ impl Default for DashboardState {
             minecraft_version: String::new(),
             versions: VersionsState::default(),
             backups: BackupsState::default(),
+            content: ContentState::default(),
             logo: None,
         }
     }

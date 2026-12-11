@@ -210,8 +210,10 @@ impl App {
                     self.handles.telemetry = telemetry;
                     self.handles.logs = logs;
                     self.dashboard.console.clear();
-                    // Snapshots belong to the previously focused server.
+                    // Snapshots and plugins belong to the previously
+                    // focused server.
                     self.dashboard.backups = Default::default();
+                    self.dashboard.content = Default::default();
                     self.last_info = None;
                     self.last_state = None;
                 }
@@ -246,6 +248,7 @@ impl App {
                 WorkerMsg::Create(ev) => self.on_create_event(ev),
                 WorkerMsg::Migration(ev) => self.on_migration_event(ev),
                 WorkerMsg::Backups(ev) => self.dashboard.backups.on_event(ev),
+                WorkerMsg::Content(ev) => self.dashboard.content.on_event(ev),
                 WorkerMsg::Versions(ev) => {
                     self.sync_hub_runtimes(&ev);
                     let refresh_targets = matches!(
@@ -598,6 +601,43 @@ impl App {
                     }
                 }
             }
+            dashboard::Tab::Content => {
+                // One-time startup scan, then whatever the buttons asked for.
+                for cmd in self.dashboard.content.initial_commands() {
+                    if self.handles.cmds.send(EngineCmd::Content(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                let mut commands = Vec::new();
+                let action = dashboard::content_tab(
+                    ui,
+                    &mut self.dashboard.content,
+                    engine_state,
+                    std::path::Path::new(&self.dashboard.server_dir),
+                    &mut commands,
+                );
+                for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                match action {
+                    Some(super::content::ContentAction::PickJar) => {
+                        let picks = rfd::FileDialog::new()
+                            .add_filter("Plugin jar", &["jar"])
+                            .pick_files()
+                            .unwrap_or_default();
+                        for path in picks {
+                            let cmd = EngineCmd::Content(super::worker::ContentCmd::Add(path));
+                            if self.handles.cmds.send(cmd).is_err() {
+                                self.alert = Some("Engine worker is not running".to_string());
+                            }
+                        }
+                    }
+                    Some(super::content::ContentAction::Reveal(dir)) => self.reveal_path(&dir),
+                    None => {}
+                }
+            }
             dashboard::Tab::Backups => {
                 // One-time startup scan, then whatever the buttons asked for.
                 for cmd in self.dashboard.backups.initial_commands() {
@@ -823,14 +863,19 @@ impl App {
             self.alert = Some(format!("Unknown server '{slug}'"));
             return;
         };
+        self.reveal_path(&dir);
+    }
+
+    /// Show `dir` in the OS file manager.
+    fn reveal_path(&mut self, dir: &std::path::Path) {
         let spawned = if cfg!(windows) {
             std::process::Command::new("explorer")
-                .arg(&dir)
+                .arg(dir)
                 .spawn()
                 .is_ok()
         } else {
             std::process::Command::new("xdg-open")
-                .arg(&dir)
+                .arg(dir)
                 .spawn()
                 .is_ok()
         };
