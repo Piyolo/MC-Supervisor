@@ -99,7 +99,9 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::Create(_)
             | WorkerMsg::Migration(_)
             | WorkerMsg::Backups(_)
-            | WorkerMsg::Content(_) => continue,
+            | WorkerMsg::Content(_)
+            | WorkerMsg::Worlds(_)
+            | WorkerMsg::Files(_) => continue,
         }
     };
     assert!(
@@ -138,7 +140,9 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::Create(_)
             | WorkerMsg::Migration(_)
             | WorkerMsg::Backups(_)
-            | WorkerMsg::Content(_) => continue,
+            | WorkerMsg::Content(_)
+            | WorkerMsg::Worlds(_)
+            | WorkerMsg::Files(_) => continue,
         }
     };
     println!(
@@ -185,7 +189,9 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::Create(_)
             | WorkerMsg::Migration(_)
             | WorkerMsg::Backups(_)
-            | WorkerMsg::Content(_) => continue,
+            | WorkerMsg::Content(_)
+            | WorkerMsg::Worlds(_)
+            | WorkerMsg::Files(_) => continue,
         }
     };
     assert!(

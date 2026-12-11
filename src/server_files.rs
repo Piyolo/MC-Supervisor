@@ -1,11 +1,13 @@
-//! Read-only helpers over the server folder's player files.
+//! Read-only helpers over the server folder's player files, plus the
+//! Files tab's `server.properties` form model and raw config text access.
 //!
 //! The GUI's whitelist/bans rail calls these on every refresh. Each helper
 //! reads the file on every call — no caching — so the rail always shows
 //! what is on disk right now.
 
+use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Is the whitelist switched on in `server.properties` (`white-list=`)?
 /// `None` when the file or the key is missing, or the value is not
@@ -78,6 +80,151 @@ fn json_names(path: &Path) -> Vec<String> {
     arr.iter()
         .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Files tab
+// ---------------------------------------------------------------------------
+
+/// The managed slice of `server.properties` — everything the Files tab's
+/// form edits. Other keys and comments are preserved verbatim on save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProperties {
+    pub motd: String,
+    pub server_port: u16,
+    pub gamemode: String,
+    pub difficulty: String,
+    /// Clamped to `1..=20` on save (the free-edition player cap).
+    pub max_players: u32,
+    pub online_mode: bool,
+    pub pvp: bool,
+    pub view_distance: u32,
+}
+
+impl Default for ServerProperties {
+    fn default() -> Self {
+        ServerProperties {
+            motd: "A Minecraft Server".to_string(),
+            server_port: 25565,
+            gamemode: "survival".to_string(),
+            difficulty: "easy".to_string(),
+            max_players: 20,
+            online_mode: true,
+            pvp: true,
+            view_distance: 10,
+        }
+    }
+}
+
+/// The raw-editable config files the Files tab offers.
+pub const TEXT_FILES: [&str; 3] = ["bukkit.yml", "spigot.yml", "config/paper-global.yml"];
+
+/// Resolve one of [`TEXT_FILES`] inside `server_dir`; anything else is
+/// refused so a crafted name can never escape the server folder.
+pub fn text_file(server_dir: &Path, name: &str) -> Result<PathBuf> {
+    if !TEXT_FILES.contains(&name) {
+        bail!("{name:?} is not an editable config");
+    }
+    Ok(server_dir.join(name))
+}
+
+/// Read the managed slice of `server.properties`; missing file or keys
+/// fall back to [`ServerProperties::default`].
+pub fn load_properties(server_dir: &Path) -> ServerProperties {
+    let text = fs::read_to_string(server_dir.join("server.properties")).unwrap_or_default();
+    let mut props = ServerProperties::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let Some((k, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match k.trim() {
+            "motd" => props.motd = value.to_string(),
+            "server-port" => props.server_port = value.parse().unwrap_or(props.server_port),
+            "gamemode" => props.gamemode = value.to_string(),
+            "difficulty" => props.difficulty = value.to_string(),
+            "max-players" => props.max_players = value.parse().unwrap_or(props.max_players),
+            "online-mode" => props.online_mode = parse_bool(value).unwrap_or(props.online_mode),
+            "pvp" => props.pvp = parse_bool(value).unwrap_or(props.pvp),
+            "view-distance" => props.view_distance = value.parse().unwrap_or(props.view_distance),
+            _ => {}
+        }
+    }
+    props
+}
+
+/// Write the managed slice back: managed keys are replaced in place,
+/// everything else (comments, other keys) survives untouched. The
+/// free-edition cap clamps `max-players` to `1..=20` here, at the boundary.
+pub fn save_properties(server_dir: &Path, props: &ServerProperties) -> Result<()> {
+    let path = server_dir.join("server.properties");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let managed = [
+        ("motd", props.motd.clone()),
+        ("server-port", props.server_port.to_string()),
+        ("gamemode", props.gamemode.clone()),
+        ("difficulty", props.difficulty.clone()),
+        ("max-players", props.max_players.clamp(1, 20).to_string()),
+        ("online-mode", props.online_mode.to_string()),
+        ("pvp", props.pvp.to_string()),
+        ("view-distance", props.view_distance.to_string()),
+    ];
+    let mut seen = [false; 8];
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let key = (!trimmed.starts_with('#') && !trimmed.starts_with('!'))
+            .then(|| line.split_once('='))
+            .flatten()
+            .map(|(k, _)| k.trim().to_string());
+        match key.and_then(|k| managed.iter().position(|(mk, _)| *mk == k)) {
+            Some(i) => {
+                seen[i] = true;
+                out.push(format!("{}={}", managed[i].0, managed[i].1));
+            }
+            None => out.push(line.to_string()),
+        }
+    }
+    for (i, (key, value)) in managed.iter().enumerate() {
+        if !seen[i] {
+            out.push(format!("{key}={value}"));
+        }
+    }
+    fs::write(&path, out.join("\n") + "\n")
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// UTF-8 text of one [`TEXT_FILES`] entry; a missing file reads as empty so
+/// the editor can create it on save.
+pub fn load_text(server_dir: &Path, name: &str) -> Result<String> {
+    let path = text_file(server_dir, name)?;
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// Overwrite one [`TEXT_FILES`] entry with `text` (created when missing).
+pub fn save_text(server_dir: &Path, name: &str, text: &str) -> Result<()> {
+    let path = text_file(server_dir, name)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        v if v.eq_ignore_ascii_case("true") => Some(true),
+        v if v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -183,5 +330,82 @@ mod tests {
         fs::write(tmp.path().join("server.properties"), "server-port=oops\n").unwrap();
         assert_eq!(port(tmp.path()), None, "malformed value");
         assert_eq!(motd(tmp.path()), None, "missing key");
+    }
+
+    #[test]
+    fn properties_round_trip_and_clamp_max_players() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("server.properties"),
+            "# keep this comment\nmotd=Old motd\nview-distance=8\nunknown-key=stay\n",
+        )
+        .unwrap();
+
+        let mut props = load_properties(tmp.path());
+        assert_eq!(props.motd, "Old motd");
+        assert_eq!(props.view_distance, 8);
+        assert_eq!(props.max_players, 20, "missing keys fall back to defaults");
+
+        props.motd = "New motd".into();
+        props.max_players = 999;
+        props.online_mode = false;
+        save_properties(tmp.path(), &props).unwrap();
+
+        let text = fs::read_to_string(tmp.path().join("server.properties")).unwrap();
+        assert!(text.contains("# keep this comment"), "comments survive");
+        assert!(text.contains("unknown-key=stay"), "other keys survive");
+        assert!(text.contains("motd=New motd"));
+        assert!(
+            text.contains("max-players=20"),
+            "the free cap clamps 999 → 20"
+        );
+
+        let reread = load_properties(tmp.path());
+        assert_eq!(reread.max_players, 20);
+        assert!(!reread.online_mode);
+        assert_eq!(reread.motd, "New motd");
+    }
+
+    #[test]
+    fn save_appends_missing_managed_keys() {
+        let tmp = TempDir::new().unwrap();
+        save_properties(
+            tmp.path(),
+            &ServerProperties {
+                server_port: 25570,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(tmp.path().join("server.properties")).unwrap();
+        assert!(text.contains("server-port=25570"));
+        assert!(text.contains("motd=A Minecraft Server"));
+    }
+
+    #[test]
+    fn text_files_are_whitelisted() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(
+            text_file(tmp.path(), "bukkit.yml").unwrap(),
+            tmp.path().join("bukkit.yml")
+        );
+        for evil in ["../../evil.yml", "secrets.yml", "config\\evil.yml"] {
+            assert!(text_file(tmp.path(), evil).is_err(), "{evil:?} refused");
+        }
+    }
+
+    #[test]
+    fn text_round_trip_creates_missing_files() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(
+            load_text(tmp.path(), "config/paper-global.yml").unwrap(),
+            ""
+        );
+        save_text(tmp.path(), "config/paper-global.yml", "proxies: {}").unwrap();
+        assert_eq!(
+            load_text(tmp.path(), "config/paper-global.yml").unwrap(),
+            "proxies: {}"
+        );
+        assert!(load_text(tmp.path(), "evil.yml").is_err());
     }
 }

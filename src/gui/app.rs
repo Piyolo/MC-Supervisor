@@ -214,6 +214,8 @@ impl App {
                     // focused server.
                     self.dashboard.backups = Default::default();
                     self.dashboard.content = Default::default();
+                    self.dashboard.worlds = Default::default();
+                    self.dashboard.files = Default::default();
                     self.last_info = None;
                     self.last_state = None;
                 }
@@ -233,8 +235,11 @@ impl App {
                     self.hub.backups = None;
                     self.hub.settings = hub::SettingsPane::default();
                     self.hub.playit_installed = false;
-                    // So did the dashboard's snapshot index.
+                    // So did the dashboard's disk-derived state.
                     self.dashboard.backups = Default::default();
+                    self.dashboard.content = Default::default();
+                    self.dashboard.worlds = Default::default();
+                    self.dashboard.files = Default::default();
                 }
                 // Create Server panel: version browsing + the install job.
                 WorkerMsg::HubVersions { project, groups } => {
@@ -249,6 +254,8 @@ impl App {
                 WorkerMsg::Migration(ev) => self.on_migration_event(ev),
                 WorkerMsg::Backups(ev) => self.dashboard.backups.on_event(ev),
                 WorkerMsg::Content(ev) => self.dashboard.content.on_event(ev),
+                WorkerMsg::Worlds(ev) => self.dashboard.worlds.on_event(ev),
+                WorkerMsg::Files(ev) => self.dashboard.files.on_event(ev),
                 WorkerMsg::Versions(ev) => {
                     self.sync_hub_runtimes(&ev);
                     let refresh_targets = matches!(
@@ -638,6 +645,67 @@ impl App {
                     None => {}
                 }
             }
+            dashboard::Tab::Worlds => {
+                // One-time startup scan, then whatever the buttons asked for.
+                for cmd in self.dashboard.worlds.initial_commands() {
+                    if self.handles.cmds.send(EngineCmd::Worlds(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                let mut commands = Vec::new();
+                let action = dashboard::worlds_tab(
+                    ui,
+                    &mut self.dashboard.worlds,
+                    engine_state,
+                    &mut commands,
+                );
+                for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                match action {
+                    Some(super::worlds::WorldsAction::Export(name)) => {
+                        let dest = rfd::FileDialog::new()
+                            .set_file_name(format!("{name}.zip"))
+                            .add_filter("World zip", &["zip"])
+                            .save_file();
+                        if let Some(dest) = dest {
+                            let cmd =
+                                EngineCmd::Worlds(super::worker::WorldsCmd::Export { name, dest });
+                            if self.handles.cmds.send(cmd).is_err() {
+                                self.alert = Some("Engine worker is not running".to_string());
+                            }
+                        }
+                    }
+                    Some(super::worlds::WorldsAction::Import) => {
+                        let pick = rfd::FileDialog::new()
+                            .add_filter("World zip", &["zip"])
+                            .pick_file();
+                        if let Some(path) = pick {
+                            let cmd = EngineCmd::Worlds(super::worker::WorldsCmd::Import(path));
+                            if self.handles.cmds.send(cmd).is_err() {
+                                self.alert = Some("Engine worker is not running".to_string());
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            dashboard::Tab::Files => {
+                for cmd in self.dashboard.files.initial_commands() {
+                    if self.handles.cmds.send(EngineCmd::Files(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                let mut commands = Vec::new();
+                dashboard::files_tab(ui, &mut self.dashboard.files, engine_state, &mut commands);
+                for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+            }
             dashboard::Tab::Backups => {
                 // One-time startup scan, then whatever the buttons asked for.
                 for cmd in self.dashboard.backups.initial_commands() {
@@ -659,7 +727,6 @@ impl App {
                 }
             }
             dashboard::Tab::Settings => self.ui_settings(ui),
-            tab => dashboard::placeholder(ui, tab, &self.dashboard),
         }
 
         match action {

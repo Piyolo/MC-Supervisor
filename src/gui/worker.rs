@@ -27,6 +27,7 @@ use crate::versions::{self, Build, BuildSource, PaperSource, Target, VersionGrou
 use crate::workspace::{
     self, ServerEntry, ServerKind, Workspace, WorkspaceBook, WorkspaceIndex, WorkspaceUsage,
 };
+use crate::worlds;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,10 @@ pub enum EngineCmd {
     Backups(BackupsCmd),
     /// Content-tab plugin operations (list, toggle, add, delete).
     Content(ContentCmd),
+    /// Worlds-tab operations (list, export, import, reset).
+    Worlds(WorldsCmd),
+    /// Files-tab operations (properties form, raw config text).
+    Files(FilesCmd),
 
     // -- Hub-level commands (explicit slug, never the focus) ----------------
     /// Attach the dashboard to `slug`; answered with [`WorkerMsg::Attached`].
@@ -264,6 +269,10 @@ pub enum WorkerMsg {
     Backups(BackupsEvent),
     /// Content-tab plugin index and operation outcomes.
     Content(ContentEvent),
+    /// Worlds-tab world index and operation outcomes.
+    Worlds(WorldsEvent),
+    /// Files-tab properties/config outcomes.
+    Files(FilesEvent),
 }
 
 /// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
@@ -449,6 +458,60 @@ pub enum ContentEvent {
     /// A toggle/add/delete finished; the toast names it.
     Done(String),
     /// An operation failed; the plugin index is unchanged.
+    Failed(String),
+}
+
+/// Worlds-tab jobs. Export/import and the snapshot copy behind Reset can be
+/// slow, so they run as guarded jobs; the list is inline. Reset is gated on
+/// the server being OFFLINE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldsCmd {
+    /// Re-scan the server folder; answered with [`WorldsEvent::Rows`].
+    List,
+    /// Zip live world `name` to `dest` (any time).
+    Export { name: String, dest: PathBuf },
+    /// Extract a world `.zip` (path-traversal safe) as a new live world.
+    Import(PathBuf),
+    /// Snapshot the live worlds, then remove world `name` (offline only) so
+    /// the server regenerates it on the next start.
+    Reset(String),
+}
+
+/// Worlds-tab outcomes. Every mutation re-emits a fresh `Rows` first.
+#[derive(Debug)]
+pub enum WorldsEvent {
+    /// The current world index, sorted by name.
+    Rows(Vec<worlds::WorldInfo>),
+    /// An export/import/reset finished; the toast names it.
+    Done(String),
+    /// An operation failed; the world index is unchanged.
+    Failed(String),
+}
+
+/// Files-tab jobs: the `server.properties` form and the raw config editors.
+/// Everything is fast local file work run inline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesCmd {
+    /// Re-read the form slice; answered with [`FilesEvent::Props`].
+    LoadProps,
+    /// Write the form slice (unmanaged keys preserved).
+    SaveProps(server_files::ServerProperties),
+    /// Read one whitelisted config file; answered with [`FilesEvent::Text`].
+    LoadText(String),
+    /// Overwrite one whitelisted config file.
+    SaveText { name: String, text: String },
+}
+
+/// Files-tab outcomes.
+#[derive(Debug)]
+pub enum FilesEvent {
+    /// The form slice as it now is on disk.
+    Props(server_files::ServerProperties),
+    /// One config file's text (empty when it does not exist yet).
+    Text { name: String, text: String },
+    /// A save finished; the toast names it.
+    Done(String),
+    /// An operation failed; the editor keeps its draft.
     Failed(String),
 }
 
@@ -922,6 +985,59 @@ fn handle_focused(
                         send(ContentEvent::Done(note));
                     }
                     Err(e) => send(ContentEvent::Failed(e.to_string())),
+                }
+            }
+            ctx.request_repaint();
+            None
+        }
+
+        // Worlds: list inline; export/import and the reset's snapshot copy
+        // run as guarded jobs so the loop keeps serving lifecycle commands.
+        EngineCmd::Worlds(cmd) => {
+            let send = |ev: WorldsEvent| {
+                let _ = msg_tx.send(WorkerMsg::Worlds(ev));
+            };
+            match cmd {
+                WorldsCmd::List => send(WorldsEvent::Rows(worlds::world_info(
+                    &sup.config().server_dir,
+                ))),
+                WorldsCmd::Reset(_) if sup.state() != ServerState::Offline => {
+                    send(WorldsEvent::Failed(
+                        "stop the server before resetting a world".into(),
+                    ));
+                }
+                WorldsCmd::Export { .. } | WorldsCmd::Import(_) | WorldsCmd::Reset(_) => {
+                    start_worlds_job(runtime, sup, cmd, &reg.jobs, ctx, msg_tx);
+                }
+            }
+            ctx.request_repaint();
+            None
+        }
+
+        // Files: everything is fast local file work, run inline.
+        EngineCmd::Files(cmd) => {
+            let send = |ev: FilesEvent| {
+                let _ = msg_tx.send(WorkerMsg::Files(ev));
+            };
+            let dir = &sup.config().server_dir;
+            match cmd {
+                FilesCmd::LoadProps => send(FilesEvent::Props(server_files::load_properties(dir))),
+                FilesCmd::SaveProps(props) => match server_files::save_properties(dir, &props) {
+                    Ok(()) => {
+                        send(FilesEvent::Props(server_files::load_properties(dir)));
+                        send(FilesEvent::Done("Saved server.properties".into()));
+                    }
+                    Err(e) => send(FilesEvent::Failed(e.to_string())),
+                },
+                FilesCmd::LoadText(name) => match server_files::load_text(dir, &name) {
+                    Ok(text) => send(FilesEvent::Text { name, text }),
+                    Err(e) => send(FilesEvent::Failed(e.to_string())),
+                },
+                FilesCmd::SaveText { name, text } => {
+                    match server_files::save_text(dir, &name, &text) {
+                        Ok(()) => send(FilesEvent::Done(format!("Saved {name}"))),
+                        Err(e) => send(FilesEvent::Failed(e.to_string())),
+                    }
                 }
             }
             ctx.request_repaint();
@@ -2011,6 +2127,87 @@ fn run_backups_job(
             send(BackupsEvent::Done(note));
         }
         Err(e) => send(BackupsEvent::Failed(e.to_string())),
+    }
+}
+
+/// Validate + spawn a worlds job on the runtime (export, import, or the
+/// snapshot + remove behind Reset). Refusals are reported as `Failed`.
+fn start_worlds_job(
+    runtime: &tokio::runtime::Runtime,
+    sup: &Arc<Supervisor>,
+    cmd: WorldsCmd,
+    jobs: &Arc<JobGuard>,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) {
+    let send = |ev: WorldsEvent| {
+        let _ = msg_tx.send(WorkerMsg::Worlds(ev));
+        ctx.request_repaint();
+    };
+
+    // Copies are mutually exclusive with each other and with the versions
+    // jobs — one mutating job at a time.
+    let Some(ticket) = jobs.try_acquire() else {
+        send(WorldsEvent::Failed(
+            "another install/stage job is already running — wait for it to finish".into(),
+        ));
+        return;
+    };
+
+    let sup = Arc::clone(sup);
+    let ctx = ctx.clone();
+    let msg_tx = msg_tx.clone();
+    runtime.spawn(async move {
+        // Held for the whole task; dropping it frees the guard.
+        let _ticket = ticket;
+        run_worlds_job(&sup, cmd, &msg_tx, &ctx);
+    });
+}
+
+/// Body of a worlds job. Reset re-verifies OFFLINE, snapshots the live
+/// worlds first, and only then removes the folder. A fresh `Rows` follows
+/// every success.
+fn run_worlds_job(
+    sup: &Arc<Supervisor>,
+    cmd: WorldsCmd,
+    tx: &mpsc::Sender<WorkerMsg>,
+    ctx: &egui::Context,
+) {
+    let send = |ev: WorldsEvent| {
+        let _ = tx.send(WorkerMsg::Worlds(ev));
+        ctx.request_repaint();
+    };
+    let cfg = sup.config();
+    let outcome = match cmd {
+        WorldsCmd::Export { name, dest } => worlds::export_zip(&cfg.server_dir, &name, &dest)
+            .map(|()| format!("Exported {name} to {}", dest.display())),
+        WorldsCmd::Import(path) => {
+            worlds::import_zip(&cfg.server_dir, &path).map(|name| format!("Imported {name}"))
+        }
+        WorldsCmd::Reset(name) => {
+            // Re-verify: the state may have changed since the click.
+            if sup.state() != ServerState::Offline {
+                send(WorldsEvent::Failed(
+                    "stop the server before resetting a world".into(),
+                ));
+                return;
+            }
+            // Safety net first: a reset only ever runs from a snapshot.
+            match backups::snapshot_now(cfg) {
+                Ok(s) => worlds::reset_world(&cfg.server_dir, &name)
+                    .map(|()| format!("Reset {name} — snapshot {} kept", s.id)),
+                Err(e) => Err(e),
+            }
+        }
+        // Fast local work handled inline in `handle_focused`.
+        WorldsCmd::List => return,
+    };
+    match outcome {
+        Ok(note) => {
+            send(WorldsEvent::Rows(worlds::world_info(&cfg.server_dir)));
+            send(WorldsEvent::Done(note));
+        }
+        Err(e) => send(WorldsEvent::Failed(e.to_string())),
     }
 }
 

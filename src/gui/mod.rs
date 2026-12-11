@@ -10,6 +10,7 @@ pub mod app;
 pub mod backups;
 pub mod content;
 pub mod dashboard;
+pub mod files;
 pub mod hub;
 pub mod icons;
 pub mod logo;
@@ -19,6 +20,7 @@ pub mod theme;
 pub mod ui_state;
 pub mod versions;
 pub mod worker;
+pub mod worlds;
 
 use crate::Config;
 

@@ -17,6 +17,8 @@ pub use super::backups::backups_tab;
 use super::backups::BackupsState;
 pub use super::content::content_tab;
 use super::content::ContentState;
+pub use super::files::files_tab;
+use super::files::FilesState;
 use super::theme;
 use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
@@ -25,6 +27,8 @@ use super::ui_state::{
 pub use super::versions::versions_tab;
 use super::versions::VersionsState;
 use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
+pub use super::worlds::worlds_tab;
+use super::worlds::WorldsState;
 use crate::process::{LogLine, ServerState, Telemetry};
 
 use std::time::{Duration, Instant};
@@ -96,8 +100,7 @@ pub struct ListsState {
     pub banned: Vec<String>,
 }
 
-/// Sidebar tabs. Versions/Content/Worlds/Files/Backups/Settings are ready-made
-/// homes for the next passes; they render explanatory placeholders today.
+/// Sidebar tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
@@ -133,32 +136,6 @@ impl Tab {
             Tab::Files => "Files",
             Tab::Backups => "Backups",
             Tab::Settings => "Settings",
-        }
-    }
-
-    /// One-line description used by the placeholder cards.
-    pub fn blurb(self) -> &'static str {
-        match self {
-            Tab::Overview => "Live console, telemetry and quick controls.",
-            Tab::Players => "Online players, whitelist and bans.",
-            Tab::Versions => {
-                "Browse Paper builds, verify the download, and install or stage it safely."
-            }
-            Tab::Content => {
-                "Plugins, datapacks and resource packs. Content management arrives after the version picker."
-            }
-            Tab::Worlds => {
-                "Upload, download or regenerate the three world folders. Arrives after Content."
-            }
-            Tab::Files => {
-                "Browse and edit plugin and server configs without leaving the app. Arrives after Worlds."
-            }
-            Tab::Backups => {
-                "World snapshots with restore support."
-            }
-            Tab::Settings => {
-                "Server properties, JVM memory/arguments and the playit agent. Editing arrives in a later pass."
-            }
         }
     }
 }
@@ -197,6 +174,10 @@ pub struct DashboardState {
     pub backups: BackupsState,
     /// Content tab state (plugin index, two-step delete, toasts).
     pub content: ContentState,
+    /// Worlds tab state (world index, two-step reset, toasts).
+    pub worlds: WorldsState,
+    /// Files tab state (properties form draft, raw editor drafts).
+    pub files: FilesState,
     /// App logo texture for the nav rail (loaded once by the shell).
     pub logo: Option<egui::TextureHandle>,
 }
@@ -224,6 +205,8 @@ impl Default for DashboardState {
             versions: VersionsState::default(),
             backups: BackupsState::default(),
             content: ContentState::default(),
+            worlds: WorldsState::default(),
+            files: FilesState::default(),
             logo: None,
         }
     }
@@ -714,88 +697,6 @@ pub fn players_tab(
             ui.columns(2, |cols| {
                 super::rail::whitelist_card(&mut cols[0], state, enabled, commands);
                 super::rail::bans_card(&mut cols[1], state, enabled, commands);
-            });
-        });
-}
-
-/// Versions / Content / Settings placeholder cards, shaped like the features
-/// that will replace them.
-pub fn placeholder(ui: &mut egui::Ui, tab: Tab, _state: &DashboardState) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            theme::card().show(ui, |ui| {
-                ui.label(RichText::new(tab.label()).size(18.0).strong());
-                ui.add_space(4.0);
-                ui.label(RichText::new(tab.blurb()).color(theme::MUTED));
-                ui.add_space(12.0);
-
-                match tab {
-                    // The real Versions tab is routed in `App::ui_dashboard`
-                    // (Task 6); nothing to show if the placeholder is hit.
-                    Tab::Versions => {}
-                    Tab::Content => {
-                        for (title, desc) in [
-                            ("Plugins", "Drop .jar files into /plugins"),
-                            ("Datapacks", "Install into the world's datapacks folder"),
-                            ("Resource Packs", "Upload a .zip or paste a URL + SHA-1"),
-                        ] {
-                            egui::Frame::new()
-                                .fill(theme::SURFACE.gamma_multiply(0.45))
-                                .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(title).strong());
-                                    ui.label(RichText::new(desc).size(11.0).color(theme::MUTED));
-                                });
-                            ui.add_space(6.0);
-                        }
-                    }
-                    Tab::Worlds => {
-                        ui.horizontal_wrapped(|ui| {
-                            for folder in ["world", "world_nether", "world_the_end"] {
-                                theme::chip(ui, "FOLDER", folder);
-                            }
-                        });
-                        ui.add_space(8.0);
-                        for line in [
-                            "Upload a custom map .zip (great for PvP arenas)",
-                            "Download a world as a .zip archive",
-                            "Regenerate a world with a chosen seed and generator",
-                        ] {
-                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
-                        }
-                    }
-                    Tab::Files => {
-                        for line in [
-                            "Browse the server folder with sizes and modified times",
-                            "Edit text, YAML and JSON in-app (plugin and Paper configs)",
-                            "Open, save and re-read configs without leaving the app",
-                        ] {
-                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
-                        }
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(
-                                "Examples: plugins/AuthMe/config.yml, config/paper-global.yml",
-                            )
-                            .size(11.0)
-                            .color(theme::MUTED),
-                        );
-                    }
-                    Tab::Backups => {
-                        for line in [
-                            "One-click zip of the world or the whole server folder",
-                            "Restore from a snapshot, keeping a safety copy first",
-                            "Automatic .jar backup before a version change",
-                        ] {
-                            ui.label(RichText::new(format!("•  {line}")).color(theme::MUTED));
-                        }
-                    }
-                    // Tab::Settings routes to App::ui_settings, never here.
-                    _ => {}
-                }
             });
         });
 }
