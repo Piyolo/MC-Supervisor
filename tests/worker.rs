@@ -6,6 +6,7 @@
 
 use mc_supervisor::gui::worker::{spawn, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
 use mc_supervisor::validation::{CheckId, Report, Verdict};
+use mc_supervisor::workspace::WorkspaceBook;
 use mc_supervisor::{Config, ServerState};
 
 use std::fs;
@@ -27,10 +28,22 @@ fn config_for(dir: &Path) -> Config {
     Config::with_defaults(dir.to_path_buf(), "server.jar".to_string())
 }
 
+/// Next reply, skipping the asynchronous notifications the worker emits on
+/// its own (`Attached` when focus moves, hub snapshots, workspace switches).
+/// They can land between a command and its answer at any time.
 fn recv(h: &WorkerHandles) -> WorkerMsg {
-    h.msgs
-        .recv_timeout(TIMEOUT)
-        .unwrap_or_else(|e| panic!("no worker message within 5s: {e}"))
+    loop {
+        let msg = h
+            .msgs
+            .recv_timeout(TIMEOUT)
+            .unwrap_or_else(|e| panic!("no worker message within 5s: {e}"));
+        match msg {
+            WorkerMsg::Attached { .. } | WorkerMsg::Hub(_) | WorkerMsg::WorkspaceChanged { .. } => {
+                continue
+            }
+            other => return other,
+        }
+    }
 }
 
 fn verdict(report: &Report, id: CheckId) -> Verdict {
@@ -110,6 +123,9 @@ fn lifecycle_error_surfaces_within_five_seconds() {
                 break;
             }
             WorkerMsg::Versions(_) => continue,
+            WorkerMsg::Attached { .. } | WorkerMsg::Hub(_) | WorkerMsg::WorkspaceChanged { .. } => {
+                continue
+            }
             other => panic!("expected Error, got {other:?}"),
         }
     }
@@ -195,6 +211,11 @@ fn seeded_config(tmp: &tempfile::TempDir) -> Config {
     let mut cfg = config_for(tmp.path());
     cfg.config_dir = tmp.path().to_path_buf();
     cfg.updates_dir = tmp.path().join("updates");
+    // The worker now runs the pre-workspace server inside the default
+    // workspace, whose `cache/jars` is the shared store. Point this config at
+    // the same place so a build stored here is the one the scan sees.
+    let book = WorkspaceBook::fresh(&cfg.config_dir);
+    cfg.workspace_root = Some(book.workspaces[0].path.clone());
     fs::create_dir_all(&cfg.updates_dir).unwrap();
     let sidecar = Sidecar {
         project: "paper".into(),

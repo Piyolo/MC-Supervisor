@@ -480,6 +480,39 @@ pub fn slugify(name: &str) -> String {
 
 // -- Auto-link --------------------------------------------------------------
 
+/// Copy the pre-workspace update sidecars (`installed.json`, `staged.json`,
+/// `last_boot.json`) into `<workspace>/state/<slug>/` so the Versions tab
+/// still knows what is installed after the move. Never overwrites: once the
+/// workspace wrote its own sidecars, they win. Missing sources are fine.
+pub fn adopt_state(legacy_updates: &Path, ws: &Workspace, slug: &str) -> Result<()> {
+    let dest = ws.state_dir(slug);
+    if same_path(legacy_updates, &dest) {
+        return Ok(());
+    }
+    for name in ["installed.json", "staged.json", "last_boot.json"] {
+        let src = legacy_updates.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let target = dest.join(name);
+        if target.is_file() {
+            continue;
+        }
+        std::fs::create_dir_all(&dest)
+            .with_context(|| format!("cannot create {}", dest.display()))?;
+        std::fs::copy(&src, &target)
+            .with_context(|| format!("cannot copy {} to {}", src.display(), target.display()))?;
+    }
+    Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Link the pre-workspace server (from `app_settings.toml` / `supervisor.toml`)
 /// into the workspace exactly once. Returns `true` when an entry was added.
 ///
@@ -766,6 +799,30 @@ mod tests {
         // Idempotent: a second run adds nothing.
         assert!(!auto_link_once(&config_dir, &mut book, &mut index));
         assert_eq!(index.servers.len(), 1);
+    }
+
+    #[test]
+    fn adopt_state_copies_the_legacy_sidecars_once() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        let legacy = tmp.path().join("updates");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("installed.json"), br#"{"mc":"1.21.11"}"#).unwrap();
+        fs::write(legacy.join("last_boot.json"), br#"{"mc":"1.21.11"}"#).unwrap();
+        // No staged.json: a missing source must not fail the copy.
+
+        adopt_state(&legacy, &ws, "pvp").unwrap();
+        assert!(ws.state_dir("pvp").join("installed.json").is_file());
+        assert!(ws.state_dir("pvp").join("last_boot.json").is_file());
+        assert!(!ws.state_dir("pvp").join("staged.json").exists());
+
+        // Workspace sidecars win: a second run never overwrites.
+        fs::write(legacy.join("installed.json"), b"legacy").unwrap();
+        adopt_state(&legacy, &ws, "pvp").unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.state_dir("pvp").join("installed.json")).unwrap(),
+            r#"{"mc":"1.21.11"}"#
+        );
     }
 
     #[test]

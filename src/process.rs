@@ -219,6 +219,21 @@ impl Supervisor {
         self.inner.lock().await.pid.is_some()
     }
 
+    /// Test hook: publish a state transition with no child process behind it,
+    /// so registry/snapshot tests can exercise every state.
+    #[cfg(test)]
+    pub fn force_state_for_test(&self, next: ServerState) {
+        let _ = self.state_tx.send(next);
+    }
+
+    /// Test hook: publish a telemetry sample with no child process behind it.
+    #[cfg(test)]
+    pub fn force_players_for_test(&self, players: &[&str]) {
+        let mut telemetry = self.telemetry();
+        telemetry.players = players.iter().map(|p| (*p).to_string()).collect();
+        let _ = self.telemetry_tx.send(telemetry);
+    }
+
     fn set_state(&self, next: ServerState) {
         // Reaching ONLINE means a jar actually ran: record which MC version
         // the world booted on (the base for the downgrade warning). Unknown

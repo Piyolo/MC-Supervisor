@@ -9,6 +9,7 @@ pub mod gui;
 pub mod java;
 pub mod process;
 pub mod server_files;
+pub mod tunnel;
 pub mod updater;
 pub mod validation;
 pub mod versions;

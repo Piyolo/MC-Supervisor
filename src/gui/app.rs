@@ -180,6 +180,24 @@ impl App {
                 // Transient status line under the control bar (ruling 6).
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
                 WorkerMsg::Error(err) => self.alert = Some(err),
+                // Focus moved: the dashboard's live channels now belong to
+                // the newly focused server. Its console starts clean.
+                WorkerMsg::Attached {
+                    state,
+                    telemetry,
+                    logs,
+                    ..
+                } => {
+                    self.handles.state = state;
+                    self.handles.telemetry = telemetry;
+                    self.handles.logs = logs;
+                    self.dashboard.console.clear();
+                    self.last_info = None;
+                    self.last_state = None;
+                }
+                // Hub snapshots and workspace switches are consumed by the
+                // hub screen; the dashboard shell ignores them.
+                WorkerMsg::Hub(_) | WorkerMsg::WorkspaceChanged { .. } => {}
                 WorkerMsg::Versions(ev) => {
                     let refresh_targets = matches!(
                         ev,
@@ -848,6 +866,13 @@ mod tests {
 
         // The reply must come from folder B. Without the respawn the
         // spawn-time worker would answer "OldWorld" from folder A.
+        //
+        // The fresh worker announces its focus first (`Attached` carries the
+        // live receivers), then answers the FetchLists Continue dispatched.
+        match app.handles.msgs.recv_timeout(WAIT) {
+            Ok(WorkerMsg::Attached { .. }) => {}
+            other => panic!("expected the respawn's Attached, got {other:?}"),
+        }
         let msg = app
             .handles
             .msgs
@@ -973,6 +998,9 @@ mod tests {
     fn change_server_prefills_the_wizard_and_does_not_respawn_the_worker() {
         let cfg_dir = tempfile::tempdir().expect("cfg dir");
         let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        // Consume the startup `Attached` so the next message is the reply to
+        // the probe below.
+        app.poll_messages();
         app.screen = Screen::Dashboard;
         app.onboarding.path = "stale/path".to_string();
         app.onboarding.busy = true;

@@ -4,20 +4,30 @@
 //! blocking `std::sync::mpsc` channel, reads [`WorkerMsg`]s back the same
 //! way, and samples the pushed `watch`/`broadcast` receivers — no `.await`
 //! is ever reachable from the UI side. A dedicated worker thread owns the
-//! tokio [`Runtime`], the [`Supervisor`], and one blocking receive loop:
-//! drop the command sender and the loop ends, the runtime is dropped, and
-//! the thread exits — no orphan, no shutdown handshake.
+//! tokio [`Runtime`], one [`Supervisor`] per registered server, and one
+//! blocking receive loop: drop the command sender and the loop ends, the
+//! runtime is dropped, and the thread exits — no orphan, no shutdown
+//! handshake.
+//!
+//! Servers live in a [`Registry`] keyed by workspace slug. Navigating back to
+//! the hub only changes the *focus*: the child process, its log stream and
+//! its tunnel keep running. Hub-level commands (`HubStart`, `HubStop`,
+//! `StopAll`) address a slug explicitly; everything else acts on the focused
+//! server, which is the one the dashboard is showing.
 
 use crate::config::Config;
 use crate::java;
 use crate::process::{LogLine, ServerState, Supervisor, Telemetry};
 use crate::server_files;
+use crate::tunnel::PlayitInfo;
 use crate::validation::{self, Report};
 use crate::versions::{self, Build, BuildSource, PaperSource, Target, VersionGroup, WorldChange};
+use crate::workspace::{self, ServerEntry, ServerKind, Workspace, WorkspaceBook, WorkspaceIndex};
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,6 +70,76 @@ pub enum EngineCmd {
     },
     /// Versions operations (browse, install, stage, cancel).
     Versions(VersionsCmd),
+
+    // -- Hub-level commands (explicit slug, never the focus) ----------------
+    /// Attach the dashboard to `slug`; answered with [`WorkerMsg::Attached`].
+    /// Servers that are not focused keep running.
+    Focus {
+        slug: String,
+    },
+    /// Start one server from a hub card without leaving the hub.
+    HubStart {
+        slug: String,
+    },
+    /// Stop one server from a hub card.
+    HubStop {
+        slug: String,
+    },
+    /// Stop every running server (close dialog "Stop all & exit").
+    StopAll,
+    /// Ask for a [`WorkerMsg::Hub`] snapshot right now.
+    RefreshHub,
+    /// Enable/disable the 500 ms hub snapshot ticker.
+    HubMode {
+        on: bool,
+    },
+    /// Make another workspace active. Refused while servers are running.
+    SwitchWorkspace {
+        name: String,
+    },
+}
+
+/// One server's live summary, as the hub's cards render it. Metadata the hub
+/// reads from `workspace.json` (path, icon, version) is deliberately absent —
+/// the worker owns only what the engine knows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerStatus {
+    pub slug: String,
+    pub name: String,
+    pub kind: ServerKind,
+    pub state: ServerState,
+    /// Online players (0 while offline).
+    pub players: usize,
+    /// Tunnel-agent state, folded from the `[playit]` console lines.
+    pub playit: PlayitInfo,
+}
+
+/// The hub's header pill: `N Servers • X Online • Y Managed • Z Linked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HubCounts {
+    pub servers: usize,
+    pub online: usize,
+    pub managed: usize,
+    pub linked: usize,
+}
+
+impl HubCounts {
+    pub fn of(statuses: &[ServerStatus]) -> HubCounts {
+        let mut counts = HubCounts {
+            servers: statuses.len(),
+            ..HubCounts::default()
+        };
+        for s in statuses {
+            if s.state != ServerState::Offline {
+                counts.online += 1;
+            }
+            match s.kind {
+                ServerKind::Managed => counts.managed += 1,
+                ServerKind::Linked => counts.linked += 1,
+            }
+        }
+        counts
+    }
 }
 
 /// Results flowing worker → GUI. Not every command produces one: successful
@@ -79,6 +159,19 @@ pub enum WorkerMsg {
     Error(String),
     /// Versions-tab job outcomes.
     Versions(VersionsEvent),
+    /// Focus changed: the GUI swaps its live receivers to this server.
+    Attached {
+        slug: String,
+        state: watch::Receiver<ServerState>,
+        telemetry: watch::Receiver<Telemetry>,
+        logs: broadcast::Receiver<LogLine>,
+    },
+    /// Every registered server's live summary (hub cards).
+    Hub(Vec<ServerStatus>),
+    /// The active workspace changed; `name` is the new one.
+    WorkspaceChanged {
+        name: String,
+    },
 }
 
 /// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
@@ -189,7 +282,18 @@ pub struct WorkerHandles {
     pub state: watch::Receiver<ServerState>,
     pub telemetry: watch::Receiver<Telemetry>,
     pub logs: broadcast::Receiver<LogLine>,
+    /// Slug the dashboard is attached to (`None` before the first focus).
+    pub focus: watch::Receiver<Option<String>>,
 }
+
+/// Startup rendezvous payload: the receivers bound to the initially focused
+/// server, plus the focus channel the GUI samples to label the dashboard.
+type Ready = (
+    watch::Receiver<ServerState>,
+    watch::Receiver<Telemetry>,
+    broadcast::Receiver<LogLine>,
+    watch::Receiver<Option<String>>,
+);
 
 // ---------------------------------------------------------------------------
 // Spawn
@@ -198,17 +302,11 @@ pub struct WorkerHandles {
 /// Start the engine worker thread and hand back the GUI's handles.
 ///
 /// Blocks only for the (tiny) startup rendezvous — building the runtime and
-/// the `Supervisor` — never during the event loop.
+/// the initial server's `Supervisor` — never during the event loop.
 pub fn spawn(cfg: Config, ctx: egui::Context) -> WorkerHandles {
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
     let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
-    // Startup rendezvous: the worker thread reports the three receivers it
-    // created on the `Supervisor` back to us.
-    let (ready_tx, ready_rx) = mpsc::channel::<(
-        watch::Receiver<ServerState>,
-        watch::Receiver<Telemetry>,
-        broadcast::Receiver<LogLine>,
-    )>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Ready>();
 
     let thread_ctx = ctx.clone();
     thread::Builder::new()
@@ -216,13 +314,15 @@ pub fn spawn(cfg: Config, ctx: egui::Context) -> WorkerHandles {
         .spawn(move || run(cfg, thread_ctx, cmd_rx, msg_tx, ready_tx))
         .expect("failed to spawn the engine worker thread");
 
-    let (state, telemetry, logs) = ready_rx.recv().expect("engine worker died during startup");
+    let (state, telemetry, logs, focus) =
+        ready_rx.recv().expect("engine worker died during startup");
     WorkerHandles {
         cmds: cmd_tx,
         msgs: msg_rx,
         state,
         telemetry,
         logs,
+        focus,
     }
 }
 
@@ -230,63 +330,54 @@ pub fn spawn(cfg: Config, ctx: egui::Context) -> WorkerHandles {
 // Worker thread
 // ---------------------------------------------------------------------------
 
-/// Body of the worker thread: build the runtime + supervisor, publish the
-/// receivers, then serve commands until the GUI drops the sender.
+/// How often the hub-mode ticker refreshes every card's state.
+const HUB_TICK: Duration = Duration::from_millis(500);
+
+/// Body of the worker thread: open the workspace registry, publish the
+/// focused server's receivers, then serve commands until the GUI drops the
+/// sender. The 500 ms receive timeout doubles as the hub ticker — snapshots
+/// are only emitted while the hub screen asked for them.
 fn run(
     cfg: Config,
     ctx: egui::Context,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     msg_tx: mpsc::Sender<WorkerMsg>,
-    ready_tx: mpsc::Sender<(
-        watch::Receiver<ServerState>,
-        watch::Receiver<Telemetry>,
-        broadcast::Receiver<LogLine>,
-    )>,
+    ready_tx: mpsc::Sender<Ready>,
 ) {
     let runtime = tokio::runtime::Runtime::new().expect("failed to build the tokio runtime");
-    let sup = Supervisor::new(cfg);
-
-    // Forwarder: wake the GUI the moment console output lands, instead of
-    // waiting for the next frame tick. Two receivers (this one and the one
-    // handed to the GUI) both see every line — broadcast semantics.
-    runtime.spawn(forward_logs(sup.subscribe_logs(), ctx.clone()));
-
-    // State watcher: every transition re-sends Targets from disk, so the
-    // header/chips never go stale (e.g. a restart applies a staged jar).
-    let state_rx = sup.state_watch();
-    let cfg_w = sup.config().clone();
-    let msg_w = msg_tx.clone();
-    runtime.spawn(async move {
-        let mut state_rx = state_rx;
-        while state_rx.changed().await.is_ok() {
-            let _ = msg_w.send(WorkerMsg::Versions(VersionsEvent::Targets {
-                installed: versions::read_installed(&cfg_w),
-                staged: versions::read_staged(&cfg_w),
-                last_booted: versions::read_last_boot(&cfg_w).map(|b| b.mc),
-            }));
-        }
-    });
-
-    let _ = ready_tx.send((
-        sup.state_watch(),
-        sup.telemetry_watch(),
-        sup.subscribe_logs(),
-    ));
+    let (focus_tx, focus_rx) = watch::channel::<Option<String>>(None);
+    let mut reg = Registry::open(&cfg, &runtime, &ctx, &msg_tx, focus_tx);
+    let (state, telemetry, logs) = reg.focused_receivers();
+    let _ = ready_tx.send((state, telemetry, logs, focus_rx));
     drop(ready_tx);
 
     // Blocking command loop: the channel close (GUI dropped `cmds`) ends it,
-    // then `runtime` and `sup` drop and the thread exits.
-    let jobs = Arc::new(JobGuard::default());
-    let java_state = Arc::new(JavaState::default());
-    while let Ok(cmd) = cmd_rx.recv() {
-        let msg = handle(&runtime, &sup, cmd, &jobs, &java_state, &ctx, &msg_tx);
-        // The GUI may have dropped its receiver — a missing listener is not
-        // a reason to die mid-command.
-        if let Some(msg) = msg {
-            let _ = msg_tx.send(msg);
+    // then `runtime` and the registry drop and the thread exits. Dropping the
+    // runtime aborts every watcher and, with the supervisors, their children.
+    loop {
+        match cmd_rx.recv_timeout(HUB_TICK) {
+            Ok(cmd) => {
+                if let Some(msg) = handle(&runtime, &mut reg, cmd, &ctx, &msg_tx) {
+                    // The GUI may have dropped its receiver — a missing
+                    // listener is not a reason to die mid-command.
+                    let _ = msg_tx.send(msg);
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if reg.hub_mode {
+                    push_hub(&msg_tx, &ctx, &reg);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        ctx.request_repaint();
     }
+}
+
+/// Send every registered server's live summary and wake the GUI.
+fn push_hub(tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context, reg: &Registry) {
+    let _ = tx.send(WorkerMsg::Hub(reg.snapshot()));
+    ctx.request_repaint();
 }
 
 /// Handle one command. `None` means "nothing to tell the GUI" (successful
@@ -294,10 +385,8 @@ fn run(
 /// spawned version jobs — they report through `msg_tx` as they progress).
 fn handle(
     runtime: &tokio::runtime::Runtime,
-    sup: &Arc<Supervisor>,
+    reg: &mut Registry,
     cmd: EngineCmd,
-    jobs: &Arc<JobGuard>,
-    java_state: &Arc<JavaState>,
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) -> Option<WorkerMsg> {
@@ -313,6 +402,65 @@ fn handle(
             &java_bin,
             &java_args,
         ))),
+        EngineCmd::ConfigureJava { override_major } => {
+            reg.java.set_override(override_major);
+            reg.java.invalidate();
+            None
+        }
+
+        // -- Hub-level commands ---------------------------------------------
+        EngineCmd::Focus { slug } => match reg.focus(&slug, runtime, ctx, msg_tx) {
+            Ok(()) => None,
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        EngineCmd::RefreshHub => {
+            push_hub(msg_tx, ctx, reg);
+            None
+        }
+        EngineCmd::HubMode { on } => {
+            reg.hub_mode = on;
+            if on {
+                push_hub(msg_tx, ctx, reg);
+            }
+            None
+        }
+        EngineCmd::HubStart { slug } => hub_start(runtime, reg, &slug, ctx, msg_tx)
+            .err()
+            .map(|e| WorkerMsg::Error(e.to_string())),
+        EngineCmd::HubStop { slug } => hub_stop(runtime, reg, &slug)
+            .err()
+            .map(|e| WorkerMsg::Error(e.to_string())),
+        EngineCmd::StopAll => stop_all(runtime, reg),
+        EngineCmd::SwitchWorkspace { name } => match reg.switch_workspace(&name) {
+            Ok(name) => {
+                let _ = msg_tx.send(WorkerMsg::WorkspaceChanged { name });
+                Some(WorkerMsg::Hub(reg.snapshot()))
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+
+        // -- Commands acting on the focused server ---------------------------
+        other => {
+            let Some(sup) = reg.focused_sup() else {
+                return Some(WorkerMsg::Error(
+                    "no server is focused — open a project from Home & Projects".to_string(),
+                ));
+            };
+            handle_focused(runtime, reg, other, &sup, ctx, msg_tx)
+        }
+    }
+}
+
+/// Serve one command against the dashboard's server.
+fn handle_focused(
+    runtime: &tokio::runtime::Runtime,
+    reg: &Registry,
+    cmd: EngineCmd,
+    sup: &Arc<Supervisor>,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) -> Option<WorkerMsg> {
+    match cmd {
         EngineCmd::FetchLists => Some(WorkerMsg::Lists {
             whitelist_on: server_files::whitelist_enabled(&sup.config().server_dir),
             whitelist: server_files::whitelist_entries(&sup.config().server_dir),
@@ -349,8 +497,8 @@ fn handle(
                 VersionsCmd::ScanJava => {
                     // Fresh probe, and refresh the launch-resolution cache so
                     // the worker and the GUI always see the same JDK list.
-                    java_state.invalidate();
-                    let entries = java_state.scan(sup.config());
+                    reg.java.invalidate();
+                    let entries = reg.java.scan(sup.config());
                     let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
                 }
                 VersionsCmd::DeleteCached { mc, build } => {
@@ -367,7 +515,7 @@ fn handle(
                         }
                     }
                 }
-                other => start_versions_job(runtime, sup, other, jobs, java_state, ctx, msg_tx),
+                other => start_versions_job(runtime, sup, other, &reg.jobs, &reg.java, ctx, msg_tx),
             }
             ctx.request_repaint();
             None
@@ -382,25 +530,89 @@ fn handle(
                 l,
                 Lifecycle::Start | Lifecycle::Restart | Lifecycle::DrainRestart
             ) {
-                let runtimes = java_state.scan(sup.config());
-                let launch =
-                    java::resolve_launch(sup.config(), java_state.override_major(), &runtimes);
-                sup.set_java_launch(launch);
+                resolve_java(reg, sup);
             }
             runtime
                 .block_on(lifecycle(sup, l))
                 .err()
                 .map(|e| WorkerMsg::Error(e.to_string()))
         }
-        EngineCmd::ConfigureJava { override_major } => {
-            java_state.set_override(override_major);
-            java_state.invalidate();
-            None
-        }
         EngineCmd::Raw(line) => runtime
             .block_on(sup.send_command(&line))
             .err()
             .map(|e| WorkerMsg::Error(e.to_string())),
+
+        // Hub-only commands never reach here.
+        _ => None,
+    }
+}
+
+/// Pick the JDK for the next start: the per-server override first, then the
+/// app-wide setting, then automatic resolution for the installed version.
+fn resolve_java(reg: &Registry, sup: &Arc<Supervisor>) {
+    let override_major = reg
+        .focused_runtime()
+        .and_then(|r| r.java_override)
+        .or_else(|| reg.java.override_major());
+    let runtimes = reg.java.scan(sup.config());
+    let launch = java::resolve_launch(sup.config(), override_major, &runtimes);
+    sup.set_java_launch(launch);
+}
+
+/// Start one server from a hub card; the focus does not move.
+fn hub_start(
+    runtime: &tokio::runtime::Runtime,
+    reg: &mut Registry,
+    slug: &str,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) -> anyhow::Result<()> {
+    reg.ensure_runtime(slug, runtime, ctx, msg_tx)?;
+    let (sup, override_major) = {
+        let r = reg
+            .runtimes
+            .get(slug)
+            .expect("ensure_runtime just created it");
+        (
+            Arc::clone(&r.sup),
+            r.java_override.or_else(|| reg.java.override_major()),
+        )
+    };
+    let runtimes = reg.java.scan(sup.config());
+    let launch = java::resolve_launch(sup.config(), override_major, &runtimes);
+    sup.set_java_launch(launch);
+    runtime.block_on(Arc::clone(&sup).start())
+}
+
+/// Stop one server from a hub card. An offline server is a no-op.
+fn hub_stop(runtime: &tokio::runtime::Runtime, reg: &Registry, slug: &str) -> anyhow::Result<()> {
+    let Some(r) = reg.runtimes.get(slug) else {
+        return Ok(());
+    };
+    if r.sup.state() == ServerState::Offline {
+        return Ok(());
+    }
+    runtime.block_on(r.sup.stop())
+}
+
+/// Stop every running server, reporting the first failures together.
+fn stop_all(runtime: &tokio::runtime::Runtime, reg: &Registry) -> Option<WorkerMsg> {
+    let mut errors = Vec::new();
+    for (slug, r) in &reg.runtimes {
+        if r.sup.state() == ServerState::Offline {
+            continue;
+        }
+        if let Err(e) = runtime.block_on(r.sup.stop()) {
+            errors.push(format!("{slug}: {e}"));
+        }
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(WorkerMsg::Error(format!(
+            "could not stop every server: {}",
+            errors.join("; ")
+        )))
     }
 }
 
@@ -438,6 +650,422 @@ async fn forward_logs(mut logs: broadcast::Receiver<LogLine>, ctx: egui::Context
         }
         ctx.request_repaint();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime registry
+// ---------------------------------------------------------------------------
+
+/// One live server: its supervisor, the config it was built with, and the
+/// tunnel status folded from its console.
+struct Runtime {
+    sup: Arc<Supervisor>,
+    playit: Arc<Mutex<PlayitInfo>>,
+    /// Per-server Java override (`workspace.json`), ahead of the app-wide one.
+    java_override: Option<u32>,
+}
+
+/// Every server in the active workspace plus the dashboard's focus.
+///
+/// The map is the single source of truth for "is this server running": a
+/// runtime is only dropped when its entry leaves the workspace, so returning
+/// to the hub (which only moves `focused`) never stops a child process.
+struct Registry {
+    config_dir: PathBuf,
+    book: WorkspaceBook,
+    ws: Workspace,
+    index: WorkspaceIndex,
+    runtimes: HashMap<String, Runtime>,
+    focused: Option<String>,
+    focus_tx: watch::Sender<Option<String>>,
+    hub_mode: bool,
+    /// The GUI's own config, used as the base for its server so hand-written
+    /// JVM flags and messages survive the move into a workspace.
+    base_cfg: Config,
+    base_slug: String,
+    jobs: Arc<JobGuard>,
+    java: Arc<JavaState>,
+}
+
+impl Registry {
+    /// Load `workspaces.toml` + `workspace.json`, link the pre-workspace
+    /// server once, and focus the server the GUI started with.
+    fn open(
+        cfg: &Config,
+        runtime: &tokio::runtime::Runtime,
+        ctx: &egui::Context,
+        tx: &mpsc::Sender<WorkerMsg>,
+        focus_tx: watch::Sender<Option<String>>,
+    ) -> Registry {
+        let config_dir = cfg.config_dir.clone();
+        let mut book = WorkspaceBook::load(&config_dir);
+        let ws = book
+            .active_workspace()
+            .cloned()
+            .unwrap_or_else(|| WorkspaceBook::fresh(&config_dir).workspaces[0].clone());
+        let _ = ws.ensure_layout();
+        let mut index = WorkspaceIndex::load(&ws.path);
+
+        let mut dirty = workspace::auto_link_once(&config_dir, &mut book, &mut index);
+
+        // The GUI's own config always has an entry, so a respawn or a first
+        // run without `workspaces.toml` still has something to focus.
+        let base_slug = match find_by_dir(&index, &ws, &cfg.server_dir) {
+            Some(entry) => entry.slug.clone(),
+            None => {
+                let entry = legacy_entry(&index, cfg);
+                let slug = entry.slug.clone();
+                index.upsert(entry);
+                dirty = true;
+                slug
+            }
+        };
+        // Sidecars from the pre-workspace layout (`<config_dir>/updates`)
+        // move into the workspace state dir so Versions stays truthful.
+        let _ = workspace::adopt_state(&cfg.updates_dir, &ws, &base_slug);
+        if dirty {
+            let _ = index.save(&ws.path);
+        }
+        let _ = book.save(&config_dir);
+
+        let mut reg = Registry {
+            config_dir,
+            book,
+            ws,
+            index,
+            runtimes: HashMap::new(),
+            focused: None,
+            focus_tx,
+            hub_mode: false,
+            base_cfg: cfg.clone(),
+            base_slug,
+            jobs: Arc::new(JobGuard::default()),
+            java: Arc::new(JavaState::default()),
+        };
+        // Unreachable in practice (the entry above always exists); surface a
+        // failure instead of starting with no server attached.
+        if let Err(e) = reg.focus(&reg.base_slug.clone(), runtime, ctx, tx) {
+            let _ = tx.send(WorkerMsg::Error(e.to_string()));
+        }
+        reg
+    }
+
+    fn focused_runtime(&self) -> Option<&Runtime> {
+        self.focused.as_ref().and_then(|s| self.runtimes.get(s))
+    }
+
+    fn focused_sup(&self) -> Option<Arc<Supervisor>> {
+        self.focused_runtime().map(|r| Arc::clone(&r.sup))
+    }
+
+    /// Live receivers for the startup rendezvous. `watch` keeps its last
+    /// value after the sender drops and the GUI handles a closed broadcast,
+    /// so the inert fallback is safe rather than a panic.
+    fn focused_receivers(
+        &self,
+    ) -> (
+        watch::Receiver<ServerState>,
+        watch::Receiver<Telemetry>,
+        broadcast::Receiver<LogLine>,
+    ) {
+        match self.focused_runtime() {
+            Some(r) => (
+                r.sup.state_watch(),
+                r.sup.telemetry_watch(),
+                r.sup.subscribe_logs(),
+            ),
+            None => {
+                let (_state_tx, state) = watch::channel(ServerState::Offline);
+                let (_telemetry_tx, telemetry) = watch::channel(Telemetry::default());
+                let (_logs_tx, logs) = broadcast::channel(1);
+                (state, telemetry, logs)
+            }
+        }
+    }
+
+    /// Attach the dashboard to `slug`, creating its runtime on first visit.
+    /// The previously focused server is untouched and keeps running.
+    fn focus(
+        &mut self,
+        slug: &str,
+        runtime: &tokio::runtime::Runtime,
+        ctx: &egui::Context,
+        tx: &mpsc::Sender<WorkerMsg>,
+    ) -> anyhow::Result<()> {
+        if self.index.entry(slug).is_none() {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        }
+        self.ensure_runtime(slug, runtime, ctx, tx)?;
+        let previous = self.focused.replace(slug.to_string());
+        let _ = self.focus_tx.send(Some(slug.to_string()));
+        self.touch_last_active(slug);
+        let (sup, state, telemetry, logs) = {
+            let r = self.runtimes.get(slug).expect("runtime just ensured");
+            (
+                Arc::clone(&r.sup),
+                r.sup.state_watch(),
+                r.sup.telemetry_watch(),
+                r.sup.subscribe_logs(),
+            )
+        };
+        let _ = tx.send(WorkerMsg::Attached {
+            slug: slug.to_string(),
+            state,
+            telemetry,
+            logs,
+        });
+        // A *switch* means the Versions tab was already open for another
+        // server; it needs the new server's targets. The startup focus (no
+        // previous server) stays silent — the tab asks when it first opens.
+        if previous.as_deref().is_some_and(|p| p != slug) {
+            push_targets(tx, ctx, sup.config());
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    /// Build the runtime for `slug` if it does not exist yet: supervisor,
+    /// log forwarder, tunnel fold, and the focused-only targets watcher.
+    fn ensure_runtime(
+        &mut self,
+        slug: &str,
+        runtime: &tokio::runtime::Runtime,
+        ctx: &egui::Context,
+        tx: &mpsc::Sender<WorkerMsg>,
+    ) -> anyhow::Result<()> {
+        if self.runtimes.contains_key(slug) {
+            return Ok(());
+        }
+        let entry = self.index.entry(slug).cloned().ok_or_else(|| {
+            anyhow::anyhow!("unknown server '{slug}' in workspace '{}'", self.ws.name)
+        })?;
+        let cfg = self.runtime_config(&entry);
+        let sup = Supervisor::new(cfg.clone());
+        let playit = Arc::new(Mutex::new(PlayitInfo {
+            configured: cfg.resolved_playit_command().is_some(),
+            ..PlayitInfo::default()
+        }));
+
+        // Wake the GUI the moment console output lands, instead of waiting
+        // for the next frame tick (broadcast semantics: each receiver sees
+        // every line, so the GUI's own receiver is unaffected).
+        runtime.spawn(forward_logs(sup.subscribe_logs(), ctx.clone()));
+        runtime.spawn(watch_playit(
+            sup.subscribe_logs(),
+            Arc::clone(&playit),
+            ctx.clone(),
+        ));
+        // Targets are re-read on every transition of the *focused* server, so
+        // the header/chips never go stale (e.g. a restart applies a staged jar)
+        // without spamming the GUI with every background server's state.
+        runtime.spawn(watch_state(
+            Arc::clone(&sup),
+            cfg.clone(),
+            slug.to_string(),
+            self.focus_tx.subscribe(),
+            tx.clone(),
+            ctx.clone(),
+        ));
+        self.runtimes.insert(
+            slug.to_string(),
+            Runtime {
+                sup,
+                playit,
+                java_override: entry.java_override,
+            },
+        );
+        Ok(())
+    }
+
+    /// Engine config for one entry. The GUI's own server keeps its loaded
+    /// `supervisor.toml` (JVM flags, messages, playit command); every other
+    /// entry is built from `workspace.json` defaults.
+    fn runtime_config(&self, entry: &ServerEntry) -> Config {
+        if entry.slug != self.base_slug {
+            return self.ws.server_config(entry);
+        }
+        let mut cfg = self.base_cfg.clone();
+        cfg.server_dir = self.ws.server_path(entry);
+        cfg.server_name = entry.name.clone();
+        cfg.jar_name = entry.jar_name.clone();
+        cfg.config_dir = self.ws.path.clone();
+        cfg.workspace_root = Some(self.ws.path.clone());
+        cfg.workspace_slug = Some(entry.slug.clone());
+        cfg.playit_enabled = entry.playit;
+        cfg.updates_dir = self.ws.state_dir(&entry.slug);
+        if !entry.mc.is_empty() {
+            cfg.minecraft_version = entry.mc.clone();
+        }
+        cfg
+    }
+
+    /// Every registered server, in index order, with live state where a
+    /// runtime exists and OFFLINE otherwise.
+    fn snapshot(&self) -> Vec<ServerStatus> {
+        self.index
+            .servers
+            .iter()
+            .map(|e| {
+                let rt = self.runtimes.get(&e.slug);
+                ServerStatus {
+                    slug: e.slug.clone(),
+                    name: e.name.clone(),
+                    kind: e.kind,
+                    state: rt.map(|r| r.sup.state()).unwrap_or(ServerState::Offline),
+                    players: rt.map(|r| r.sup.telemetry().players.len()).unwrap_or(0),
+                    playit: match rt {
+                        Some(r) => r.playit.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                        None => PlayitInfo {
+                            configured: e.playit,
+                            ..PlayitInfo::default()
+                        },
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Record a dashboard visit (unix seconds) and persist the index.
+    fn touch_last_active(&mut self, slug: &str) {
+        let now = now_unix();
+        if let Some(entry) = self.index.entry_mut(slug) {
+            entry.last_active = now;
+        }
+        let _ = self.index.save(&self.ws.path);
+    }
+
+    fn any_running(&self) -> bool {
+        self.runtimes
+            .values()
+            .any(|r| r.sup.state() != ServerState::Offline)
+    }
+
+    /// Make another workspace active. Refused while any server is running:
+    /// runtime keys are workspace-local slugs, so swapping workspaces under
+    /// live children would detach them.
+    fn switch_workspace(&mut self, name: &str) -> anyhow::Result<String> {
+        if self.any_running() {
+            anyhow::bail!("stop every server before switching workspaces");
+        }
+        let Some(ws) = self.book.find(name).cloned() else {
+            anyhow::bail!("unknown workspace '{name}'");
+        };
+        self.book.active = ws.name.clone();
+        self.book.save(&self.config_dir)?;
+        let _ = ws.ensure_layout();
+        self.ws = ws;
+        self.index = WorkspaceIndex::load(&self.ws.path);
+        self.runtimes.clear();
+        self.focused = None;
+        let _ = self.focus_tx.send(None);
+        self.java.invalidate();
+        Ok(self.ws.name.clone())
+    }
+}
+
+/// Fold `[playit]` console lines into the runtime's tunnel status.
+async fn watch_playit(
+    mut logs: broadcast::Receiver<LogLine>,
+    info: Arc<Mutex<PlayitInfo>>,
+    ctx: egui::Context,
+) {
+    loop {
+        match logs.recv().await {
+            Ok(line) => {
+                info.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(&line.text);
+                ctx.request_repaint();
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// Re-send Targets from disk whenever the focused server changes state, so
+/// the header and version chips follow a staged jar applied by a restart.
+async fn watch_state(
+    sup: Arc<Supervisor>,
+    cfg: Config,
+    slug: String,
+    focus: watch::Receiver<Option<String>>,
+    tx: mpsc::Sender<WorkerMsg>,
+    ctx: egui::Context,
+) {
+    let mut state = sup.state_watch();
+    loop {
+        if state.changed().await.is_err() {
+            break;
+        }
+        if focus.borrow().as_deref() == Some(slug.as_str()) {
+            push_targets(&tx, &ctx, &cfg);
+        }
+    }
+}
+
+fn push_targets(tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context, cfg: &Config) {
+    let _ = tx.send(WorkerMsg::Versions(VersionsEvent::Targets {
+        installed: versions::read_installed(cfg),
+        staged: versions::read_staged(cfg),
+        last_booted: versions::read_last_boot(cfg).map(|b| b.mc),
+    }));
+    ctx.request_repaint();
+}
+
+/// True when two folders are the same, tolerating spelling differences.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn find_by_dir<'a>(
+    index: &'a WorkspaceIndex,
+    ws: &Workspace,
+    dir: &Path,
+) -> Option<&'a ServerEntry> {
+    index
+        .servers
+        .iter()
+        .find(|e| same_dir(&ws.server_path(e), dir))
+}
+
+/// Entry for the GUI's own server when the workspace does not list it yet.
+fn legacy_entry(index: &WorkspaceIndex, cfg: &Config) -> ServerEntry {
+    let name = {
+        let n = cfg.server_name.trim();
+        if n.is_empty() || n == "My Minecraft Server" {
+            cfg.server_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Server".to_string())
+        } else {
+            n.to_string()
+        }
+    };
+    let slug = index.unique_slug(&name);
+    let mut entry = ServerEntry::linked(&slug, &name, cfg.server_dir.clone());
+    entry.jar_name = cfg.jar_name.clone();
+    entry.port = server_files::port(&cfg.server_dir).unwrap_or(25565);
+    entry.max_players = server_files::max_players(&cfg.server_dir).unwrap_or(20);
+    entry.playit = cfg.resolved_playit_command().is_some();
+    entry.mc = versions::read_installed(cfg)
+        .map(|t| t.mc)
+        .or_else(|| versions::read_last_boot(cfg).map(|b| b.mc))
+        .unwrap_or_else(|| cfg.minecraft_version.clone());
+    if let Some(t) = versions::read_installed(cfg) {
+        entry.build = t.build;
+    }
+    entry
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -884,5 +1512,236 @@ mod tests {
         ] {
             assert!(install_refusal(state).is_some(), "{state:?}");
         }
+    }
+
+    // -- Multi-server registry ---------------------------------------------
+
+    use tempfile::TempDir;
+
+    /// Registry with two managed entries and no live runtimes yet. Every path
+    /// lives under the temp dir, so nothing touches real app data.
+    fn registry(tmp: &TempDir) -> Registry {
+        let config_dir = tmp.path().join("config");
+        let ws = Workspace {
+            name: "Default".to_string(),
+            path: tmp.path().join("ws"),
+        };
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("alpha", "Alpha"));
+        index.upsert(ServerEntry::managed("beta", "Beta"));
+
+        let (focus_tx, focus_rx) = watch::channel(None);
+        // A watch sender only stores values while a receiver is alive; the
+        // real GUI holds one in `WorkerHandles`, so keep this one around.
+        std::mem::forget(focus_rx);
+
+        let mut base_cfg =
+            Config::with_defaults(tmp.path().join("legacy"), "server.jar".to_string());
+        // A hand-written flag only `supervisor.toml` could carry, so the test
+        // can prove the legacy config (and not the defaults) is reused.
+        base_cfg.java_args = vec![
+            "-Xms1G".to_string(),
+            "-Xmx3G".to_string(),
+            "-Dlegacy.marker=1".to_string(),
+        ];
+
+        Registry {
+            config_dir: config_dir.clone(),
+            book: WorkspaceBook::fresh(&config_dir),
+            ws,
+            index,
+            runtimes: HashMap::new(),
+            focused: None,
+            focus_tx,
+            hub_mode: false,
+            base_cfg,
+            base_slug: "alpha".to_string(),
+            jobs: Arc::new(JobGuard::default()),
+            java: Arc::new(JavaState::default()),
+        }
+    }
+
+    fn engine() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().expect("tokio runtime")
+    }
+
+    #[test]
+    fn focusing_another_server_keeps_the_previous_runtime_alive() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let alpha = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        reg.focus("beta", &rt, &ctx, &tx).expect("focus beta");
+
+        assert_eq!(reg.focused.as_deref(), Some("beta"));
+        assert_eq!(
+            reg.runtimes.len(),
+            2,
+            "returning to the hub must not drop a runtime"
+        );
+        let still = reg.runtimes.get("alpha").expect("alpha stays registered");
+        assert!(
+            Arc::ptr_eq(&alpha, &still.sup),
+            "alpha kept its own supervisor"
+        );
+        assert!(
+            reg.index.entry("beta").unwrap().last_active > 0,
+            "visiting a dashboard records the visit"
+        );
+    }
+
+    #[test]
+    fn snapshot_lists_unvisited_servers_as_offline() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+
+        let snap = reg.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].slug, "alpha");
+        assert_eq!(snap[0].kind, ServerKind::Managed);
+        assert_eq!(snap[1].slug, "beta");
+        assert_eq!(snap[1].state, ServerState::Offline);
+        assert_eq!(snap[1].players, 0);
+        assert!(!snap[1].playit.configured);
+    }
+
+    #[test]
+    fn snapshot_reports_live_state_and_players() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        sup.force_state_for_test(ServerState::Online);
+        sup.force_players_for_test(&["Alex", "Steve"]);
+
+        let snap = reg.snapshot();
+        assert_eq!(snap[0].state, ServerState::Online);
+        assert_eq!(snap[0].players, 2);
+    }
+
+    #[test]
+    fn hub_counts_tally_states_and_kinds() {
+        let status = |slug: &str, kind: ServerKind, state: ServerState| ServerStatus {
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            kind,
+            state,
+            players: 0,
+            playit: PlayitInfo::default(),
+        };
+        let statuses = vec![
+            status("a", ServerKind::Managed, ServerState::Online),
+            status("b", ServerKind::Linked, ServerState::Offline),
+            status("c", ServerKind::Linked, ServerState::Starting),
+        ];
+
+        assert_eq!(
+            HubCounts::of(&statuses),
+            HubCounts {
+                servers: 3,
+                online: 2,
+                managed: 1,
+                linked: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn focus_refuses_an_unknown_slug() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+
+        let err = reg
+            .focus("ghost", &rt, &ctx, &tx)
+            .expect_err("unknown slug must be refused");
+        assert!(err.to_string().contains("ghost"), "{err}");
+        assert!(reg.runtimes.is_empty(), "no runtime for an unknown slug");
+        assert!(reg.focused.is_none());
+    }
+
+    #[test]
+    fn runtime_config_keeps_the_legacy_server_flags() {
+        let tmp = TempDir::new().unwrap();
+        let reg = registry(&tmp);
+
+        let alpha = reg.index.entry("alpha").expect("alpha").clone();
+        let cfg = reg.runtime_config(&alpha);
+        assert_eq!(cfg.java_args, vec!["-Xms1G", "-Xmx3G", "-Dlegacy.marker=1"]);
+        assert_eq!(cfg.server_dir, reg.ws.server_path(&alpha));
+        assert_eq!(
+            cfg.workspace_root.as_deref(),
+            Some(reg.ws.path.as_path()),
+            "workspace paths replace the legacy cache/updates dirs"
+        );
+        assert_eq!(cfg.updates_dir, reg.ws.state_dir("alpha"));
+
+        let beta = reg.index.entry("beta").expect("beta").clone();
+        let cfg = reg.runtime_config(&beta);
+        assert_eq!(cfg.workspace_slug.as_deref(), Some("beta"));
+        assert_eq!(cfg.server_dir, reg.ws.server_dir("beta"));
+        assert!(
+            !cfg.java_args.iter().any(|a| a == "-Dlegacy.marker=1"),
+            "only the GUI's own server inherits supervisor.toml"
+        );
+    }
+
+    #[test]
+    fn switch_workspace_clears_runtimes() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        reg.book.workspaces.push(Workspace {
+            name: "Second".to_string(),
+            path: tmp.path().join("ws2"),
+        });
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        assert_eq!(reg.runtimes.len(), 1);
+
+        let name = reg.switch_workspace("Second").expect("switch");
+        assert_eq!(name, "Second");
+        assert_eq!(reg.book.active, "Second");
+        assert!(reg.runtimes.is_empty());
+        assert!(reg.focused.is_none());
+        assert_eq!(reg.index.servers.len(), 0, "the new workspace starts empty");
+    }
+
+    #[test]
+    fn switch_workspace_is_refused_while_a_server_runs() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        reg.book.workspaces.push(Workspace {
+            name: "Second".to_string(),
+            path: tmp.path().join("ws2"),
+        });
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        sup.force_state_for_test(ServerState::Online);
+
+        let err = reg
+            .switch_workspace("Second")
+            .expect_err("a live server pins the workspace");
+        assert!(err.to_string().contains("stop"), "{err}");
+        assert_eq!(reg.book.active, "Default");
+        assert_eq!(reg.runtimes.len(), 1);
     }
 }

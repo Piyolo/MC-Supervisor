@@ -91,6 +91,9 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Error(e) => panic!("validation error: {e}"),
             WorkerMsg::Lists { .. } => continue,
             WorkerMsg::Versions(_) => continue,
+            WorkerMsg::Attached { .. } | WorkerMsg::Hub(_) | WorkerMsg::WorkspaceChanged { .. } => {
+                continue
+            }
         }
     };
     assert!(
@@ -121,6 +124,9 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Error(e) => panic!("lists error: {e}"),
             WorkerMsg::Validation(_) => continue,
             WorkerMsg::Versions(_) => continue,
+            WorkerMsg::Attached { .. } | WorkerMsg::Hub(_) | WorkerMsg::WorkspaceChanged { .. } => {
+                continue
+            }
         }
     };
     println!(
@@ -158,7 +164,10 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Info(_)
             | WorkerMsg::Lists { .. }
             | WorkerMsg::Validation(_)
-            | WorkerMsg::Versions(_) => continue,
+            | WorkerMsg::Versions(_)
+            | WorkerMsg::Attached { .. }
+            | WorkerMsg::Hub(_)
+            | WorkerMsg::WorkspaceChanged { .. } => continue,
         }
     };
     assert!(
