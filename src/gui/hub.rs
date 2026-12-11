@@ -3410,6 +3410,106 @@ mod tests {
     }
 
     #[test]
+    fn the_cap_disables_the_create_and_import_buttons() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut state = HubState::default();
+        let mut actions = Vec::new();
+
+        let frame = |ctx: &egui::Context,
+                     state: &mut HubState,
+                     actions: &mut Vec<Action>,
+                     events: Vec<egui::Event>| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        *actions = projects(ui, state);
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+        };
+        let click = |ctx: &egui::Context,
+                     state: &mut HubState,
+                     actions: &mut Vec<Action>,
+                     pos: egui::Pos2|
+         -> Vec<Action> {
+            actions.clear();
+            frame(
+                ctx,
+                state,
+                actions,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(
+                ctx,
+                state,
+                actions,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let out = actions.clone();
+            actions.clear();
+            out
+        };
+
+        // Empty workspace: find where the header's add-server affordances
+        // actually live by clicking across the header band.
+        let mut create_at = None;
+        let mut import_at = None;
+        'scan: for y in [16.0f32, 24.0, 32.0, 40.0, 48.0] {
+            for x in (850..=1390).step_by(10) {
+                let pos = egui::pos2(x as f32, y);
+                match click(&ctx, &mut state, &mut actions, pos).as_slice() {
+                    [Action::OpenCreate] => create_at = Some(pos),
+                    [Action::OpenImport] => import_at = Some(pos),
+                    _ => {}
+                }
+                // A stray hit on the workspace switcher must not shift the
+                // popup into later scan frames.
+                state.ws_menu_open = false;
+                if create_at.is_some() && import_at.is_some() {
+                    break 'scan;
+                }
+            }
+        }
+        let create_at = create_at.expect("+ Create Server is clickable below the cap");
+        let import_at = import_at.expect("Import Existing Folder… is clickable below the cap");
+
+        // One server fills the free edition: both affordances stand down.
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![],
+        ));
+        assert!(
+            click(&ctx, &mut state, &mut actions, create_at).is_empty(),
+            "the cap disables + Create Server"
+        );
+        assert!(
+            click(&ctx, &mut state, &mut actions, import_at).is_empty(),
+            "the cap disables Import Existing Folder…"
+        );
+    }
+
+    #[test]
     fn both_empty_states_render_headless() {
         let ctx = egui::Context::default();
 
