@@ -13,6 +13,8 @@
 //! panel only, so a `SidePanel::right` can be reserved later without
 //! fighting this column for width.
 
+pub use super::backups::backups_tab;
+use super::backups::BackupsState;
 use super::theme;
 use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
@@ -150,7 +152,7 @@ impl Tab {
                 "Browse and edit plugin and server configs without leaving the app. Arrives after Worlds."
             }
             Tab::Backups => {
-                "One-click zipped snapshots with restore support. Arrives after Files."
+                "World snapshots with restore support."
             }
             Tab::Settings => {
                 "Server properties, JVM memory/arguments and the playit agent. Editing arrives in a later pass."
@@ -189,6 +191,8 @@ pub struct DashboardState {
     pub minecraft_version: String,
     /// Versions tab state (selection, targets, gating).
     pub versions: VersionsState,
+    /// Backups tab state (snapshot index, two-step delete, toasts).
+    pub backups: BackupsState,
     /// App logo texture for the nav rail (loaded once by the shell).
     pub logo: Option<egui::TextureHandle>,
 }
@@ -214,6 +218,7 @@ impl Default for DashboardState {
             max_players: 20,
             minecraft_version: String::new(),
             versions: VersionsState::default(),
+            backups: BackupsState::default(),
             logo: None,
         }
     }

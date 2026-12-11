@@ -7,6 +7,7 @@
 //! in [`rail`].
 
 pub mod app;
+pub mod backups;
 pub mod dashboard;
 pub mod hub;
 pub mod icons;

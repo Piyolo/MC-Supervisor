@@ -49,6 +49,7 @@ pub fn backup_all(cfg: &Config) -> Result<Vec<PathBuf>> {
         .unwrap_or(0);
     let root = cfg.backups_dir().join(format!("worlds-{stamp}"));
     std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
+    crate::backups::write_sidecar(&root, crate::backups::Reason::PreSwitch)?;
     let mut made = Vec::with_capacity(worlds.len());
     for world in &worlds {
         let name = world.file_name().context("world path without a name")?;

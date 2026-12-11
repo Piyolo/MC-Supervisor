@@ -210,6 +210,8 @@ impl App {
                     self.handles.telemetry = telemetry;
                     self.handles.logs = logs;
                     self.dashboard.console.clear();
+                    // Snapshots belong to the previously focused server.
+                    self.dashboard.backups = Default::default();
                     self.last_info = None;
                     self.last_state = None;
                 }
@@ -229,6 +231,8 @@ impl App {
                     self.hub.backups = None;
                     self.hub.settings = hub::SettingsPane::default();
                     self.hub.playit_installed = false;
+                    // So did the dashboard's snapshot index.
+                    self.dashboard.backups = Default::default();
                 }
                 // Create Server panel: version browsing + the install job.
                 WorkerMsg::HubVersions { project, groups } => {
@@ -241,6 +245,7 @@ impl App {
                 WorkerMsg::HubBuilds { mc, builds } => self.hub.create.on_builds(&mc, builds),
                 WorkerMsg::Create(ev) => self.on_create_event(ev),
                 WorkerMsg::Migration(ev) => self.on_migration_event(ev),
+                WorkerMsg::Backups(ev) => self.dashboard.backups.on_event(ev),
                 WorkerMsg::Versions(ev) => {
                     self.sync_hub_runtimes(&ev);
                     let refresh_targets = matches!(
@@ -584,6 +589,26 @@ impl App {
                 dashboard::versions_tab(
                     ui,
                     &mut self.dashboard.versions,
+                    engine_state,
+                    &mut commands,
+                );
+                for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+            }
+            dashboard::Tab::Backups => {
+                // One-time startup scan, then whatever the buttons asked for.
+                for cmd in self.dashboard.backups.initial_commands() {
+                    if self.handles.cmds.send(EngineCmd::Backups(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                let mut commands = Vec::new();
+                dashboard::backups_tab(
+                    ui,
+                    &mut self.dashboard.backups,
                     engine_state,
                     &mut commands,
                 );

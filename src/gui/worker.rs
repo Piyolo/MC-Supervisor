@@ -15,6 +15,7 @@
 //! `StopAll`) address a slug explicitly; everything else acts on the focused
 //! server, which is the one the dashboard is showing.
 
+use crate::backups;
 use crate::config::Config;
 use crate::java;
 use crate::process::{LogLine, ServerState, Supervisor, Telemetry};
@@ -72,6 +73,8 @@ pub enum EngineCmd {
     },
     /// Versions operations (browse, install, stage, cancel).
     Versions(VersionsCmd),
+    /// Backups-tab operations (list, snapshot, restore, delete).
+    Backups(BackupsCmd),
 
     // -- Hub-level commands (explicit slug, never the focus) ----------------
     /// Attach the dashboard to `slug`; answered with [`WorkerMsg::Attached`].
@@ -254,6 +257,8 @@ pub enum WorkerMsg {
     Create(CreateEvent),
     /// Migration Assistant: scan results and import outcomes.
     Migration(MigrationEvent),
+    /// Backups-tab snapshot index and job outcomes.
+    Backups(BackupsEvent),
 }
 
 /// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
@@ -384,6 +389,34 @@ pub enum MigrationEvent {
     /// The folder is registered in the workspace under `slug`.
     Imported { slug: String, link: bool },
     /// A scan or import failed; the workspace is unchanged.
+    Failed(String),
+}
+
+/// Backups-tab jobs. Snapshot/restore copy whole world folders and are
+/// guarded by `JobGuard` (at most one mutating job at a time) and gated on
+/// the server being OFFLINE; list and delete are fast local work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupsCmd {
+    /// Re-scan the backups root; answered with [`BackupsEvent::Rows`].
+    List,
+    /// Copy every live world folder into a fresh `worlds-<millis>/` snapshot.
+    Snapshot,
+    /// Replace the live worlds with snapshot `id` (a `PreRestore` safety
+    /// snapshot is taken first when live worlds exist).
+    Restore(String),
+    /// Remove snapshot `id` (worlds dir or legacy jar) — always allowed.
+    Delete(String),
+}
+
+/// Backups-tab outcomes. Every mutation re-emits a fresh `Rows` first so the
+/// list and the toast agree on the next frame.
+#[derive(Debug)]
+pub enum BackupsEvent {
+    /// The current snapshot index, newest first.
+    Rows(Vec<backups::Snapshot>),
+    /// A snapshot/restore/delete finished; the toast names it.
+    Done(String),
+    /// An operation failed; the snapshot index is unchanged.
     Failed(String),
 }
 
@@ -768,6 +801,37 @@ fn handle_focused(
                     }
                 }
                 other => start_versions_job(runtime, sup, other, &reg.jobs, ctx, msg_tx),
+            }
+            ctx.request_repaint();
+            None
+        }
+
+        // Backups: list/delete are fast local work run inline; snapshot and
+        // restore copy whole world folders, so they are offline-gated and
+        // spawned like the versions jobs. Every outcome is a
+        // `WorkerMsg::Backups`, so these arms report nothing directly.
+        EngineCmd::Backups(cmd) => {
+            let send = |ev: BackupsEvent| {
+                let _ = msg_tx.send(WorkerMsg::Backups(ev));
+            };
+            match cmd {
+                BackupsCmd::List => send(BackupsEvent::Rows(backups::list(sup.config()))),
+                BackupsCmd::Snapshot | BackupsCmd::Restore(_) => {
+                    if sup.state() != ServerState::Offline {
+                        send(BackupsEvent::Failed(
+                            "stop the server before snapshotting or restoring worlds".into(),
+                        ));
+                    } else {
+                        start_backups_job(runtime, sup, cmd, &reg.jobs, ctx, msg_tx);
+                    }
+                }
+                BackupsCmd::Delete(id) => match backups::delete(sup.config(), &id) {
+                    Ok(()) => {
+                        send(BackupsEvent::Rows(backups::list(sup.config())));
+                        send(BackupsEvent::Done(format!("Deleted snapshot {id}")));
+                    }
+                    Err(e) => send(BackupsEvent::Failed(e.to_string())),
+                },
             }
             ctx.request_repaint();
             None
@@ -1781,6 +1845,82 @@ fn remove_jdk(reg: &mut Registry, major: u32) -> anyhow::Result<(String, Vec<jav
         .map_err(|e| anyhow::anyhow!("cannot remove {}: {e}", dir.display()))?;
     reg.java.invalidate();
     Ok((format!("Removed JDK {major}"), reg.java.scan(&cfg)))
+}
+
+/// Validate + spawn a backups job on the runtime. Refusals are reported as
+/// `Failed`; every outcome travels back through `msg_tx`. The caller already
+/// checked the server is OFFLINE; the job body re-verifies before mutating.
+fn start_backups_job(
+    runtime: &tokio::runtime::Runtime,
+    sup: &Arc<Supervisor>,
+    cmd: BackupsCmd,
+    jobs: &Arc<JobGuard>,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) {
+    let send = |ev: BackupsEvent| {
+        let _ = msg_tx.send(WorkerMsg::Backups(ev));
+        ctx.request_repaint();
+    };
+
+    // World copies are mutually exclusive with each other and with the
+    // versions jobs — one mutating job at a time.
+    let Some(ticket) = jobs.try_acquire() else {
+        send(BackupsEvent::Failed(
+            "another install/stage job is already running — wait for it to finish".into(),
+        ));
+        return;
+    };
+
+    let sup = Arc::clone(sup);
+    let ctx = ctx.clone();
+    let msg_tx = msg_tx.clone();
+    runtime.spawn(async move {
+        // Held for the whole task; dropping it frees the guard.
+        let _ticket = ticket;
+        run_backups_job(&sup, cmd, &msg_tx, &ctx);
+    });
+}
+
+/// Body of a backups job: copy the live worlds into a fresh snapshot, or
+/// copy a snapshot back over the live worlds after the `PreRestore` safety
+/// snapshot. A fresh `Rows` follows every success so the list and the toast
+/// agree on the next frame.
+fn run_backups_job(
+    sup: &Arc<Supervisor>,
+    cmd: BackupsCmd,
+    tx: &mpsc::Sender<WorkerMsg>,
+    ctx: &egui::Context,
+) {
+    let send = |ev: BackupsEvent| {
+        let _ = tx.send(WorkerMsg::Backups(ev));
+        ctx.request_repaint();
+    };
+    // Re-verify: the state may have changed since the click.
+    if sup.state() != ServerState::Offline {
+        send(BackupsEvent::Failed(
+            "stop the server before snapshotting or restoring worlds".into(),
+        ));
+        return;
+    }
+    let cfg = sup.config();
+    let outcome = match &cmd {
+        BackupsCmd::Snapshot => {
+            backups::snapshot_now(cfg).map(|s| format!("Snapshot {} created", s.id))
+        }
+        BackupsCmd::Restore(id) => {
+            backups::restore(cfg, id).map(|()| format!("Restored worlds from {id}"))
+        }
+        // Fast local work handled inline in `handle_focused`.
+        BackupsCmd::List | BackupsCmd::Delete(_) => return,
+    };
+    match outcome {
+        Ok(note) => {
+            send(BackupsEvent::Rows(backups::list(cfg)));
+            send(BackupsEvent::Done(note));
+        }
+        Err(e) => send(BackupsEvent::Failed(e.to_string())),
+    }
 }
 
 /// Validate + spawn a versions job on the runtime. Refusals are reported as
