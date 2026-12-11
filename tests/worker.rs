@@ -336,3 +336,204 @@ fn delete_cached_answers_with_a_fresh_index_only() {
 
     drop(h);
 }
+
+// -- Create Server (Slice D) -------------------------------------------------
+
+use mc_supervisor::gui::worker::{CreateEvent, HubSnapshot};
+use mc_supervisor::versions::sha256_file;
+use mc_supervisor::workspace::CreateRequest;
+
+/// A config rooted entirely inside the fixture: the workspace book and its
+/// cache must never touch the shared system temp.
+fn fixture_config(dir: &Path) -> Config {
+    let mut cfg = config_for(dir);
+    cfg.config_dir = dir.to_path_buf();
+    cfg
+}
+
+/// Next `Hub` snapshot, discarding every other message. Commands answer
+/// with several messages and the snapshot is the one the caller wants.
+fn recv_hub(h: &WorkerHandles) -> HubSnapshot {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let msg = h
+            .msgs
+            .recv_timeout(remaining)
+            .unwrap_or_else(|e| panic!("no Hub snapshot within 5s: {e}"));
+        if let WorkerMsg::Hub(snapshot) = msg {
+            return snapshot;
+        }
+    }
+}
+
+/// Next `Create` event, discarding the hub noise a create job emits on the
+/// way (provisioning pushes a snapshot before the install starts).
+fn recv_create(h: &WorkerHandles) -> CreateEvent {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let msg = h
+            .msgs
+            .recv_timeout(remaining)
+            .unwrap_or_else(|e| panic!("no Create event within 5s: {e}"));
+        if let WorkerMsg::Create(ev) = msg {
+            return ev;
+        }
+    }
+}
+
+/// A minimal Paper-shaped jar: a zip carrying only `version.json` (the world
+/// gate reads it; nothing else is needed for an offline install).
+fn fake_jar(dir: &Path, mc: &str, world_version: u32) -> std::path::PathBuf {
+    use std::io::Write;
+    let path = dir.join(format!("fixture-{mc}-{world_version}.jar"));
+    let file = fs::File::create(&path).expect("create fake jar");
+    let mut zip = zip::ZipWriter::new(file);
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("version.json", opts).expect("zip entry");
+    write!(
+        zip,
+        r#"{{"id":"{mc}","world_version":{world_version},"stable":true}}"#
+    )
+    .expect("write version.json");
+    zip.finish().expect("finish zip");
+    path
+}
+
+fn create_request(name: &str, target: Target) -> CreateRequest {
+    CreateRequest {
+        name: name.to_string(),
+        icon: "diamond".to_string(),
+        target,
+        port: 25570,
+        gamemode: "creative".to_string(),
+        difficulty: "easy".to_string(),
+        max_players: 8,
+        online_mode: true,
+        playit: false,
+        eula: true,
+    }
+}
+
+/// An invalid request is refused with every problem named at once, and the
+/// workspace keeps exactly the entries it already had.
+#[test]
+fn create_refuses_an_invalid_request_without_registering_anything() {
+    let tmp = fixture();
+    let h = spawn(fixture_config(tmp.path()), egui::Context::default());
+    let request = CreateRequest {
+        name: "  ".to_string(),
+        port: 0,
+        max_players: 99,
+        eula: false,
+        ..create_request(
+            "",
+            Target {
+                project: "paper".into(),
+                mc: "1.21.11".into(),
+                build: 0,
+                channel: Channel::Stable,
+                sha256: "deadbeef".into(),
+            },
+        )
+    };
+    h.cmds
+        .send(EngineCmd::CreateServer { request })
+        .expect("worker alive");
+
+    let err = match recv_create(&h) {
+        CreateEvent::Failed(err) => err,
+        other => panic!("expected Failed, got {other:?}"),
+    };
+    assert!(err.contains("Server name"), "{err}");
+    assert!(err.contains("EULA"), "{err}");
+    assert!(
+        err.contains("Free Edition"),
+        "the auto-linked fixture server fills the free slot: {err}"
+    );
+
+    h.cmds.send(EngineCmd::RefreshHub).expect("worker alive");
+    let snapshot = recv_hub(&h);
+    assert_eq!(
+        snapshot.entries.len(),
+        1,
+        "a refused create registers nothing new"
+    );
+
+    drop(h);
+}
+
+/// The full create job: provision, then install from the jar cache (offline
+/// and deterministic) — the entry lands in the workspace with the jar in
+/// place, ready for the wizard flow.
+#[test]
+fn create_provisions_the_server_and_installs_the_jar_from_the_cache() {
+    let tmp = fixture();
+    let h = spawn(fixture_config(tmp.path()), egui::Context::default());
+
+    // A brand-new workspace keeps the free-edition server slot open.
+    h.cmds
+        .send(EngineCmd::CreateWorkspace {
+            name: "Fresh".to_string(),
+        })
+        .expect("worker alive");
+    let ws_path = recv_hub(&h).workspace.path;
+
+    // Seed the shared jar cache so the install is a local copy + hash check
+    // — no network in tests.
+    let jar = fake_jar(tmp.path(), "9.9.9-test", 4321);
+    let sha = sha256_file(&jar).expect("hash the fake jar");
+    let target = Target {
+        project: "paper".into(),
+        mc: "9.9.9-test".into(),
+        build: 7,
+        channel: Channel::Stable,
+        sha256: sha.clone(),
+    };
+    let mut cache_cfg = config_for(tmp.path());
+    cache_cfg.workspace_root = Some(ws_path.clone());
+    cache::store(&cache_cfg, &target, &jar).expect("cache the build");
+
+    h.cmds
+        .send(EngineCmd::CreateServer {
+            request: create_request("A Fresh Start", target),
+        })
+        .expect("worker alive");
+
+    let slug = match recv_create(&h) {
+        CreateEvent::Created { slug } => slug,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(slug, "a-fresh-start");
+
+    // Provision wrote the starter files; the install swapped the jar in.
+    let server_dir = ws_path.join("servers").join(&slug);
+    assert_eq!(
+        fs::read_to_string(server_dir.join("eula.txt")).unwrap(),
+        "eula=true\n"
+    );
+    assert!(server_dir.join("server.properties").is_file());
+    assert!(server_dir.join("server-icon.png").is_file());
+    let live = server_dir.join("server.jar");
+    assert_eq!(
+        sha256_file(&live).unwrap(),
+        sha,
+        "the jar came from the cache"
+    );
+
+    h.cmds.send(EngineCmd::RefreshHub).expect("worker alive");
+    let snapshot = recv_hub(&h);
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|e| e.slug == slug)
+        .expect("the created server is registered");
+    assert_eq!(entry.name, "A Fresh Start");
+    assert_eq!(entry.mc, "9.9.9-test");
+    assert_eq!(entry.build, 7);
+    assert_eq!(entry.port, 25570);
+
+    drop(h);
+}

@@ -16,7 +16,10 @@ use super::icons;
 use crate::gui::worker::{HubCounts, HubSnapshot, ServerStatus};
 use crate::java;
 use crate::process::ServerState;
-use crate::workspace::{PlanLimits, ServerEntry, ServerKind, Workspace, WorkspaceUsage};
+use crate::versions::{self, Build, VersionGroup};
+use crate::workspace::{
+    slugify, CreateRequest, PlanLimits, ServerEntry, ServerKind, Workspace, WorkspaceUsage,
+};
 
 // ---------------------------------------------------------------------------
 // Palette (the hub's, alongside the dashboard's older tones in `theme`)
@@ -254,8 +257,183 @@ pub enum Action {
     SetTab(HubTab),
     /// Open the inline Create Server panel (Slice D).
     OpenCreate,
+    /// Open the onboarding wizard to import an existing folder.
+    OpenImport,
+    /// Fetch the build list for one Minecraft version (create panel).
+    FetchBuilds(String),
+    /// Provision a fresh managed server and install its jar.
+    Create(CreateRequest),
     /// Re-read usage and entries (`EngineCmd::RefreshHub`).
     Refresh,
+}
+
+/// Live state of the inline Create Server panel: the fields of the original
+/// "Create New Server" modal, plus the fetch/job state behind them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatePanel {
+    pub open: bool,
+    pub name: String,
+    /// Preset key written as the 64×64 `server-icon.png`.
+    pub icon: String,
+    /// Engine project the version list came from (normally `paper`).
+    pub project: String,
+    /// Selected Minecraft version ("" before the list arrives).
+    pub mc: String,
+    pub port: u16,
+    pub gamemode: String,
+    pub difficulty: String,
+    pub max_players: u32,
+    pub online_mode: bool,
+    pub playit: bool,
+    pub eula: bool,
+    /// A provision + install job is in flight (the form locks).
+    pub busy: bool,
+    /// Download progress of the install job.
+    pub progress: Option<(u64, Option<u64>)>,
+    /// Last validation or job error, shown under the form.
+    pub error: String,
+    pub versions: Vec<VersionGroup>,
+    pub versions_loading: bool,
+    /// Build list for `builds_mc` (a version change refetches).
+    pub builds: Vec<Build>,
+    pub builds_mc: String,
+    pub builds_loading: bool,
+    /// JDKs known to the workspace (the `Java N ✓` badge), scanned on open.
+    pub runtimes: Vec<java::Runtime>,
+    pub runtimes_scanned: bool,
+}
+
+impl Default for CreatePanel {
+    fn default() -> Self {
+        CreatePanel {
+            open: false,
+            name: String::new(),
+            icon: icons::DEFAULT_PRESET.to_string(),
+            project: "paper".to_string(),
+            mc: String::new(),
+            port: 25565,
+            gamemode: "survival".to_string(),
+            difficulty: "normal".to_string(),
+            max_players: 20,
+            online_mode: true,
+            playit: false,
+            eula: false,
+            busy: false,
+            progress: None,
+            error: String::new(),
+            versions: Vec::new(),
+            versions_loading: false,
+            builds: Vec::new(),
+            builds_mc: String::new(),
+            builds_loading: false,
+            runtimes: Vec::new(),
+            runtimes_scanned: false,
+        }
+    }
+}
+
+impl CreatePanel {
+    /// Managed directory the form prefills: `<workspace>/servers/<slug>`.
+    pub fn target_dir(&self, ws: &Workspace) -> PathBuf {
+        ws.path.join("servers").join(slugify(&self.name))
+    }
+
+    /// Version list arrived: select the newest by default, then return the
+    /// MC version whose build list the caller must fetch (if any).
+    pub fn on_versions(&mut self, project: String, groups: Vec<VersionGroup>) -> Option<String> {
+        self.project = project;
+        self.versions = groups;
+        self.versions_loading = false;
+        if self.mc.is_empty() {
+            self.mc = self
+                .versions
+                .first()
+                .and_then(|g| g.versions.first())
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.request_builds()
+    }
+
+    /// Build list arrived; a stale answer for a superseded selection is
+    /// dropped so it can never label the wrong version.
+    pub fn on_builds(&mut self, mc: &str, builds: Vec<Build>) {
+        if mc != self.builds_mc {
+            return;
+        }
+        self.builds = builds;
+        self.builds_loading = false;
+    }
+
+    /// The MC selection needs its build list: reset and flag the fetch.
+    /// `None` when nothing is selected or the list is already current.
+    pub fn request_builds(&mut self) -> Option<String> {
+        if self.mc.is_empty() || self.builds_mc == self.mc {
+            return None;
+        }
+        self.builds_mc = self.mc.clone();
+        self.builds.clear();
+        self.builds_loading = true;
+        Some(self.mc.clone())
+    }
+
+    /// The concrete build the form installs: the latest stable for the
+    /// selected version, falling back to its newest published build.
+    pub fn resolved_build(&self) -> Option<&Build> {
+        versions::latest_stable(&self.builds).or_else(|| self.builds.first())
+    }
+
+    /// Validate the form into a create request. Every problem surfaces at
+    /// once (the [`CreateRequest::validate`] contract).
+    pub fn request(
+        &self,
+        server_count: usize,
+        limits: &PlanLimits,
+    ) -> Result<CreateRequest, String> {
+        if self.versions_loading {
+            return Err("the Minecraft version list is still loading".to_string());
+        }
+        if self.builds_loading {
+            return Err(format!(
+                "the build list for Minecraft {} is still loading",
+                self.mc
+            ));
+        }
+        let Some(build) = self.resolved_build() else {
+            let mc = if self.mc.is_empty() {
+                "(none selected)".to_string()
+            } else {
+                self.mc.clone()
+            };
+            return Err(format!(
+                "no published build for Minecraft {mc} — pick another version"
+            ));
+        };
+        let request = CreateRequest {
+            name: self.name.trim().to_string(),
+            icon: self.icon.clone(),
+            target: versions::Target {
+                project: self.project.clone(),
+                mc: self.mc.clone(),
+                build: build.id,
+                channel: build.channel,
+                sha256: build.sha256.clone(),
+            },
+            port: self.port,
+            gamemode: self.gamemode.clone(),
+            difficulty: self.difficulty.clone(),
+            max_players: self.max_players,
+            online_mode: self.online_mode,
+            playit: self.playit,
+            eula: self.eula,
+        };
+        let errors = request.validate(server_count, limits);
+        if errors.is_empty() {
+            Ok(request)
+        } else {
+            Err(errors.join(" "))
+        }
+    }
 }
 
 /// Everything the hub renders between two snapshots.
@@ -269,8 +447,8 @@ pub struct HubState {
     pub cards: Vec<Card>,
     /// Card-menu choice awaiting a yes/no confirmation.
     pub pending: Option<Pending>,
-    /// The inline Create Server panel (Slice D fills it in).
-    pub create_open: bool,
+    /// The inline Create Server panel (fields, fetches, job state).
+    pub create: CreatePanel,
     /// Edition limits; the free build caps the workspace at one server.
     pub limits: PlanLimits,
     /// Slug the engine is currently focused on (highlighted card).
@@ -294,7 +472,7 @@ impl Default for HubState {
             usage: WorkspaceUsage::default(),
             cards: Vec::new(),
             pending: None,
-            create_open: false,
+            create: CreatePanel::default(),
             limits: PlanLimits::free(),
             focused: None,
             ws_menu_open: false,
@@ -656,7 +834,7 @@ pub fn projects(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 ui.add_space(14.0);
             }
 
-            if state.create_open {
+            if state.create.open {
                 create_panel(ui, state, &mut actions);
                 ui.add_space(14.0);
             }
@@ -722,7 +900,7 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
                     "Scan a folder and link or import it"
                 });
             if import.clicked() {
-                actions.push(Action::SetTab(HubTab::Migration));
+                actions.push(Action::OpenImport);
             }
 
             ui.add_space(8.0);
@@ -1008,11 +1186,14 @@ fn confirm_card(
     }
 }
 
-/// The inline Create Server panel. In the shell milestone this is an honest
-/// placeholder — Slice D replaces the body with the real form; the close
-/// behaviour and the entry point are already live.
+/// The inline Create Server panel: the original "Create New Server" modal's
+/// form. The submit travels as [`Action::Create`] and gets provisioned
+/// through the engine (`provision_server` + the verified install path).
 fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
     let mut close = false;
+    let mut submit = false;
+    let mut fetch_builds: Option<String> = None;
+
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, TEAL.gamma_multiply(0.45)))
@@ -1020,16 +1201,26 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Create Server")
-                        .size(15.0)
-                        .strong()
-                        .color(TEXT),
-                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Create New Server")
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Provisions directly into your unified workspace with \
+                             auto-matched Java & cache",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Close").size(12.5))
+                            egui::Button::new(RichText::new("✕").size(12.5))
                                 .fill(CARD_HOVER)
                                 .corner_radius(CornerRadius::same(8)),
                         )
@@ -1039,24 +1230,328 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     }
                 });
             });
+            ui.add_space(10.0);
+
+            let busy = state.create.busy;
+            let max_players_cap = state.limits.max_players_cap;
+            egui::Grid::new("create-server-form")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Server Name").size(12.5).color(TEXT_MUTED));
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut state.create.name)
+                            .hint_text("e.g. CreativeBuilders")
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Managed Workspace Directory")
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                    );
+                    let dir = state.create.target_dir(&state.workspace);
+                    ui.label(
+                        RichText::new(dir.display().to_string())
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Server Icon Preset")
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        for key in icons::PRESETS {
+                            let selected = state.create.icon == key;
+                            let (width, color) = if selected {
+                                (1.5, TEAL)
+                            } else {
+                                (1.0, CARD_BORDER)
+                            };
+                            let tile = egui::Frame::new()
+                                .stroke(Stroke::new(width, color))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(3))
+                                .show(ui, |ui| icons::tile(ui, key, 36.0));
+                            let picked = tile
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_text(key)
+                                .clicked();
+                            if picked && !busy {
+                                state.create.icon = key.to_string();
+                            }
+                        }
+                        ui.label(
+                            RichText::new("saved as 64×64 server-icon.png")
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Minecraft Version & Engine")
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        let selected_text = if state.create.mc.is_empty() {
+                            if state.create.versions_loading {
+                                "Loading version list…".to_string()
+                            } else {
+                                "—".to_string()
+                            }
+                        } else if state.create.builds_loading {
+                            format!("Paper {} (loading builds…)", state.create.mc)
+                        } else {
+                            match state.create.resolved_build() {
+                                Some(build) => {
+                                    format!("Paper {} (build {})", state.create.mc, build.id)
+                                }
+                                None => format!("Paper {}", state.create.mc),
+                            }
+                        };
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("create-mc-version")
+                                .selected_text(selected_text)
+                                .width(250.0)
+                                .show_ui(ui, |ui| {
+                                    for group in &state.create.versions {
+                                        for version in &group.versions {
+                                            ui.selectable_value(
+                                                &mut state.create.mc,
+                                                version.clone(),
+                                                format!("Paper {version}"),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                        if state
+                            .create
+                            .versions
+                            .iter()
+                            .any(|g| g.versions.iter().any(|v| v == &state.create.mc))
+                            && !state.create.builds_mc.is_empty()
+                            && state.create.builds_mc != state.create.mc
+                        {
+                            fetch_builds = state.create.request_builds();
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Required Runtime")
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                    );
+                    let required = java::required_java(&state.create.mc);
+                    let (verdict, color) = if !state.create.runtimes_scanned {
+                        ("checking installed JDKs…".to_string(), TEXT_MUTED)
+                    } else if java::pick(required, &state.create.runtimes).is_some() {
+                        ("✓ Ready".to_string(), EMERALD)
+                    } else {
+                        (
+                            "✗ not found — install it from Global Java Runtimes".to_string(),
+                            AMBER,
+                        )
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Java {required}"))
+                                .size(12.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.label(RichText::new(verdict).size(12.0).color(color));
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Server Port").size(12.5).color(TEXT_MUTED));
+                    ui.add_enabled(
+                        !busy,
+                        egui::DragValue::new(&mut state.create.port).range(1..=65535),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Gamemode").size(12.5).color(TEXT_MUTED));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt("create-gamemode")
+                            .selected_text(match state.create.gamemode.as_str() {
+                                "creative" => "Creative",
+                                "adventure" => "Adventure",
+                                _ => "Survival",
+                            })
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for (value, label) in [
+                                    ("survival", "Survival"),
+                                    ("creative", "Creative"),
+                                    ("adventure", "Adventure"),
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.create.gamemode,
+                                        value.to_string(),
+                                        label,
+                                    );
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Difficulty").size(12.5).color(TEXT_MUTED));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt("create-difficulty")
+                            .selected_text(match state.create.difficulty.as_str() {
+                                "peaceful" => "Peaceful",
+                                "easy" => "Easy",
+                                "hard" => "Hard",
+                                _ => "Normal",
+                            })
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for (value, label) in [
+                                    ("peaceful", "Peaceful"),
+                                    ("easy", "Easy"),
+                                    ("normal", "Normal"),
+                                    ("hard", "Hard"),
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.create.difficulty,
+                                        value.to_string(),
+                                        label,
+                                    );
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Max Players").size(12.5).color(TEXT_MUTED));
+                    ui.add_enabled(
+                        !busy,
+                        egui::DragValue::new(&mut state.create.max_players)
+                            .range(1..=max_players_cap),
+                    );
+                    ui.end_row();
+                });
+
             ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    !busy,
+                    egui::Checkbox::new(
+                        &mut state.create.online_mode,
+                        RichText::new("Online Mode (Mojang Auth)").size(12.0),
+                    ),
+                );
+                ui.add_space(16.0);
+                ui.add_enabled(
+                    !busy,
+                    egui::Checkbox::new(
+                        &mut state.create.playit,
+                        RichText::new("Auto-Link Playit.gg Tunnel").size(12.0),
+                    ),
+                );
+            });
             ui.label(
                 RichText::new(
-                    "Name, Minecraft version, RAM, players and icon pickers open here. \
-                     The panel ships with the Create Server milestone.",
+                    "Disable online mode for AuthMe / offline accounts. Playit uses the \
+                     shared <workspace>\\tools\\playit.exe.",
                 )
-                .size(12.5)
-                .color(TEXT_MUTED),
+                .size(11.0)
+                .color(TEXT_DIM),
             );
+            ui.add_space(4.0);
+            ui.add_enabled(
+                !busy,
+                egui::Checkbox::new(
+                    &mut state.create.eula,
+                    RichText::new(
+                        "I agree to the Minecraft EULA (aka.ms/MinecraftEULA) and \
+                         authorize eula=true generation.",
+                    )
+                    .size(12.0),
+                ),
+            );
+
+            if !state.create.error.is_empty() {
+                ui.add_space(6.0);
+                ui.colored_label(ui.visuals().error_fg_color, &state.create.error);
+            }
+            if busy {
+                ui.add_space(6.0);
+                let (text, fraction) = match state.create.progress {
+                    Some((done, Some(total))) if total > 0 => (
+                        format!(
+                            "Downloading build… {} / {}",
+                            bytes_label(done),
+                            bytes_label(total)
+                        ),
+                        done as f32 / total as f32,
+                    ),
+                    Some((done, _)) => (format!("Downloading build… {}", bytes_label(done)), 0.0),
+                    None => ("Provisioning…".to_string(), 0.0),
+                };
+                ui.add(egui::ProgressBar::new(fraction).animate(true).text(text));
+            }
+
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let create = ui.add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new("Create & Open Server").size(13.0).strong(),
+                        )
+                        .fill(EMERALD)
+                        .corner_radius(CornerRadius::same(10)),
+                    );
+                    if create.clicked() {
+                        submit = true;
+                    }
+                    ui.add_space(8.0);
+                    let cancel = ui.add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("Cancel").size(13.0))
+                            .fill(CARD_HOVER)
+                            .corner_radius(CornerRadius::same(8)),
+                    );
+                    if cancel.clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 chip(ui, "Auto-Java 8-25");
                 chip(ui, "Direct Playit.gg Setup");
                 chip(ui, "1–4 GB heap");
             });
         });
+
+    if let Some(mc) = fetch_builds {
+        actions.push(Action::FetchBuilds(mc));
+    }
+    if submit {
+        match state.create.request(state.cards.len(), &state.limits) {
+            Ok(request) => {
+                state.create.busy = true;
+                state.create.error.clear();
+                state.create.progress = None;
+                actions.push(Action::Create(request));
+            }
+            Err(error) => state.create.error = error,
+        }
+    }
     if close {
-        state.create_open = false;
+        state.create.open = false;
         actions.push(Action::Refresh);
     }
 }
@@ -2144,5 +2639,159 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert!(actions.is_empty());
+    }
+
+    // -- Create Server panel (Slice D) ------------------------------------
+
+    fn group(versions: &[&str]) -> VersionGroup {
+        VersionGroup {
+            major: "1.21".to_string(),
+            versions: versions.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    fn build(id: u64) -> Build {
+        Build {
+            id,
+            channel: versions::Channel::Stable,
+            published: "2026-11-01".to_string(),
+            sha256: format!("sha{id}"),
+            size: 1024,
+            url: "https://example.invalid/paper.jar".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_create_form_resolves_and_validates_a_request() {
+        let mut panel = CreatePanel::default();
+        let fetch = panel.on_versions("paper".to_string(), vec![group(&["1.21.11", "1.21.10"])]);
+        assert_eq!(
+            fetch.as_deref(),
+            Some("1.21.11"),
+            "the newest version is preselected and needs its build list"
+        );
+        panel.on_builds("1.21.11", vec![build(132), build(131)]);
+        panel.name = "CreativeBuilders".to_string();
+        panel.eula = true;
+
+        let request = panel.request(0, &PlanLimits::free()).expect("valid form");
+        assert_eq!(request.name, "CreativeBuilders");
+        assert_eq!(request.icon, icons::DEFAULT_PRESET);
+        assert_eq!(request.target.project, "paper");
+        assert_eq!(request.target.mc, "1.21.11");
+        assert_eq!(
+            request.target.build, 132,
+            "the latest stable build is resolved from the list"
+        );
+        assert_eq!(request.target.sha256, "sha132");
+        assert_eq!(request.port, 25565);
+        assert_eq!(request.gamemode, "survival");
+        assert_eq!(request.max_players, 20);
+        assert!(request.online_mode);
+    }
+
+    #[test]
+    fn the_create_form_lists_every_problem_at_once() {
+        let mut panel = CreatePanel {
+            versions_loading: true,
+            ..Default::default()
+        };
+        assert!(panel
+            .request(0, &PlanLimits::free())
+            .unwrap_err()
+            .contains("still loading"));
+
+        panel.versions_loading = false;
+        panel.mc = "1.21.11".to_string();
+        assert!(panel
+            .request(0, &PlanLimits::free())
+            .unwrap_err()
+            .contains("no published build"));
+
+        assert_eq!(panel.request_builds().as_deref(), Some("1.21.11"));
+        panel.on_builds("1.21.11", vec![build(132)]);
+        panel.name = "  ".to_string();
+        panel.port = 0;
+        panel.max_players = 99;
+        panel.eula = false;
+        let err = panel.request(0, &PlanLimits::free()).unwrap_err();
+        for expected in ["Server name", "Server port", "Max players", "EULA"] {
+            assert!(err.contains(expected), "missing '{expected}' in: {err}");
+        }
+
+        panel.name = "Another".to_string();
+        panel.port = 25565;
+        panel.max_players = 20;
+        panel.eula = true;
+        let err = panel.request(1, &PlanLimits::free()).unwrap_err();
+        assert!(err.contains("Free Edition"), "{err}");
+    }
+
+    #[test]
+    fn stale_build_answers_never_label_the_wrong_version() {
+        let mut panel = CreatePanel::default();
+        panel.on_versions("paper".to_string(), vec![group(&["1.21.11", "1.21.10"])]);
+        // The user moves on before the first build list lands.
+        panel.mc = "1.21.10".to_string();
+        assert_eq!(panel.request_builds().as_deref(), Some("1.21.10"));
+
+        panel.on_builds("1.21.11", vec![build(132)]);
+        assert!(panel.builds.is_empty(), "the stale answer is dropped");
+        panel.on_builds("1.21.10", vec![build(7)]);
+        assert_eq!(panel.builds.len(), 1);
+        assert_eq!(panel.resolved_build().map(|b| b.id), Some(7));
+    }
+
+    #[test]
+    fn the_managed_directory_prefills_from_the_suggested_slug() {
+        let ws = Workspace {
+            name: "Default".to_string(),
+            path: PathBuf::from("C:/ws"),
+        };
+        let panel = CreatePanel {
+            name: "CreativeBuilders".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            panel.target_dir(&ws),
+            PathBuf::from("C:/ws/servers/creativebuilders")
+        );
+    }
+
+    #[test]
+    fn the_create_panel_renders_headless() {
+        let ctx = egui::Context::default();
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+        state.create.name = "A Fresh Start".to_string();
+        state
+            .create
+            .on_versions("paper".to_string(), vec![group(&["1.21.11"])]);
+        state.create.on_builds("1.21.11", vec![build(132)]);
+
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    create_panel(ui, &mut state, &mut actions);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(actions.is_empty(), "rendering alone submits nothing");
     }
 }

@@ -112,6 +112,19 @@ pub enum EngineCmd {
     CreateWorkspace {
         name: String,
     },
+    /// Fetch the Paper version list for the create panel (no focused server
+    /// needed); answered with [`WorkerMsg::HubVersions`].
+    HubVersions,
+    /// Fetch the build list for one Minecraft version (create panel);
+    /// answered with [`WorkerMsg::HubBuilds`].
+    HubBuilds {
+        mc: String,
+    },
+    /// Provision a fresh managed server and install its jar; answered with
+    /// [`WorkerMsg::Create`] progress/outcome events.
+    CreateServer {
+        request: workspace::CreateRequest,
+    },
 }
 
 /// One server's live summary, as the hub's cards render it. Metadata the hub
@@ -206,6 +219,17 @@ pub enum WorkerMsg {
     WorkspaceChanged {
         name: String,
     },
+    /// Create-panel version browsing, independent of the Versions tab.
+    HubVersions {
+        project: String,
+        groups: Vec<VersionGroup>,
+    },
+    HubBuilds {
+        mc: String,
+        builds: Vec<Build>,
+    },
+    /// Create Server job progress and outcome.
+    Create(CreateEvent),
 }
 
 /// Versions-tab jobs. Downloads are guarded by `JobGuard` (at most one at a
@@ -305,6 +329,19 @@ pub enum VersionsEvent {
     JdkReady {
         major: u32,
     },
+    Failed(String),
+}
+
+/// Create Server panel jobs: version browsing plus the provision + install
+/// run. The panel clears its busy/fetching state on `Created`/`Failed`.
+#[derive(Debug)]
+pub enum CreateEvent {
+    /// The jar download is in flight.
+    Progress { downloaded: u64, total: Option<u64> },
+    /// Provisioning and the install both finished; `slug` is the new entry.
+    Created { slug: String },
+    /// A create-panel fetch or job failed. A provisioned entry stays
+    /// registered so the Versions tab can retry the install.
     Failed(String),
 }
 
@@ -495,6 +532,63 @@ fn handle(
             }
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
+
+        // -- Create Server panel (hub level, no focused server) -------------
+        EngineCmd::HubVersions => {
+            let project = reg.base_cfg.paper_project.clone();
+            let tx = msg_tx.clone();
+            let ctx = ctx.clone();
+            runtime.spawn(async move {
+                let result = match PaperSource::new(project.clone()) {
+                    Ok(source) => BuildSource::versions(&source).await,
+                    Err(e) => Err(e),
+                };
+                let msg = match result {
+                    Ok(groups) => WorkerMsg::HubVersions { project, groups },
+                    Err(e) => WorkerMsg::Create(CreateEvent::Failed(format!(
+                        "could not fetch the Minecraft version list: {e}"
+                    ))),
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+            None
+        }
+        EngineCmd::HubBuilds { mc } => {
+            let project = reg.base_cfg.paper_project.clone();
+            let tx = msg_tx.clone();
+            let ctx = ctx.clone();
+            runtime.spawn(async move {
+                let result = match PaperSource::new(project) {
+                    Ok(source) => BuildSource::builds(&source, &mc).await,
+                    Err(e) => Err(e),
+                };
+                let msg = match result {
+                    Ok(builds) => WorkerMsg::HubBuilds { mc, builds },
+                    Err(e) => WorkerMsg::Create(CreateEvent::Failed(format!(
+                        "could not fetch the build list for {mc}: {e}"
+                    ))),
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+            None
+        }
+        EngineCmd::CreateServer { request } => {
+            start_create_job(runtime, reg, request, ctx, msg_tx);
+            None
+        }
+        // The JDK scan probes the shared runtimes dir — hub level, so the
+        // create panel can badge Java without a focused server.
+        EngineCmd::Versions(VersionsCmd::ScanJava) => {
+            reg.java.invalidate();
+            let mut cfg = reg.base_cfg.clone();
+            cfg.workspace_root = Some(reg.ws.path.clone());
+            let entries = reg.java.scan(&cfg);
+            let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
+            ctx.request_repaint();
+            None
+        }
 
         // -- Commands acting on the focused server ---------------------------
         other => {
@@ -1349,6 +1443,85 @@ fn push_cache(tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context, cfg: &Config) {
         bytes: idx.bytes,
     }));
     ctx.request_repaint();
+}
+
+/// Provision a fresh managed server inline (fast local work), then spawn its
+/// verified jar install. The entry is saved before the install starts, so a
+/// failed download leaves it registered for a retry from the Versions tab.
+fn start_create_job(
+    runtime: &tokio::runtime::Runtime,
+    reg: &mut Registry,
+    request: workspace::CreateRequest,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) {
+    let send = |ev: CreateEvent| {
+        let _ = msg_tx.send(WorkerMsg::Create(ev));
+        ctx.request_repaint();
+    };
+
+    let entry = match workspace::provision_server(
+        &reg.ws,
+        &mut reg.index,
+        &request,
+        &workspace::PlanLimits::free(),
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            send(CreateEvent::Failed(e));
+            return;
+        }
+    };
+    // The new card must appear before the install finishes.
+    reg.refresh_usage();
+    push_hub(msg_tx, ctx, reg);
+
+    let Some(ticket) = reg.jobs.try_acquire() else {
+        send(CreateEvent::Failed(
+            "another install/stage job is already running — wait for it to finish".into(),
+        ));
+        return;
+    };
+    let cfg = reg.runtime_config(&entry);
+    let target = request.target.clone();
+    let slug = entry.slug.clone();
+    let tx = msg_tx.clone();
+    let jctx = ctx.clone();
+    runtime.spawn(async move {
+        let _ticket = ticket;
+        let source = match PaperSource::new(target.project.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::Create(CreateEvent::Failed(e.to_string())));
+                jctx.request_repaint();
+                return;
+            }
+        };
+        let mut last: Option<Instant> = None;
+        let tx_p = tx.clone();
+        let ctx_p = jctx.clone();
+        let mut progress = move |downloaded: u64, total: Option<u64>| {
+            if should_emit(last, Instant::now(), downloaded, total) {
+                last = Some(Instant::now());
+                let _ = tx_p.send(WorkerMsg::Create(CreateEvent::Progress {
+                    downloaded,
+                    total,
+                }));
+                ctx_p.request_repaint();
+            }
+        };
+        // A fresh folder has no world to lose, so the swap never needs the
+        // world-change confirmation gate.
+        match versions::install_now(&cfg, &source, &target, true, &mut progress).await {
+            Ok(_) => {
+                let _ = tx.send(WorkerMsg::Create(CreateEvent::Created { slug }));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::Create(CreateEvent::Failed(e.to_string())));
+            }
+        }
+        jctx.request_repaint();
+    });
 }
 
 /// Validate + spawn a versions job on the runtime. Refusals are reported as

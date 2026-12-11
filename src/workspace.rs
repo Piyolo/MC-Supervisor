@@ -367,6 +367,112 @@ impl PlanLimits {
     }
 }
 
+// -- Create server ----------------------------------------------------------
+
+/// Everything the Create panel collects. [`provision_server`] turns a
+/// validated request into a registered entry plus the starter files
+/// (`server.properties`, `eula.txt`, `server-icon.png`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRequest {
+    pub name: String,
+    /// Icon preset key (`grass`, `diamond`, …).
+    pub icon: String,
+    /// The Paper build the worker installs after provisioning.
+    pub target: versions::Target,
+    pub port: u16,
+    /// `survival`, `creative` or `adventure` — written verbatim.
+    pub gamemode: String,
+    /// `peaceful`, `easy`, `normal` or `hard` — written verbatim.
+    pub difficulty: String,
+    pub max_players: u32,
+    pub online_mode: bool,
+    pub playit: bool,
+    /// The Minecraft EULA checkbox. Provisioning is gated on it.
+    pub eula: bool,
+}
+
+impl CreateRequest {
+    /// Human sentences for everything wrong with the request; empty means
+    /// ready to create. The single source of truth behind the create
+    /// panel's submit button.
+    pub fn validate(&self, server_count: usize, limits: &PlanLimits) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty() {
+            errors.push("Server name is required.".to_string());
+        }
+        if self.target.build == 0 {
+            errors.push("Pick a Minecraft version.".to_string());
+        }
+        if self.port == 0 {
+            errors.push("Server port must be 1-65535.".to_string());
+        }
+        if self.max_players == 0 || u64::from(self.max_players) > limits.max_players_cap {
+            errors.push(format!("Max players must be 1-{}.", limits.max_players_cap));
+        }
+        if !self.eula {
+            errors.push("Agree to the Minecraft EULA to create the server.".to_string());
+        }
+        if !limits.can_add_server(server_count) {
+            errors.push(format!(
+                "Free Edition allows {} active server{} in the workspace \
+                 (unlink or remove the current server to add another).",
+                limits.max_servers,
+                if limits.max_servers == 1 { "" } else { "s" }
+            ));
+        }
+        errors
+    }
+}
+
+/// Provision a fresh managed server: write `server.properties`, `eula.txt`
+/// and a 64×64 `server-icon.png` into `<workspace>/servers/<slug>/`, then
+/// register the entry. The jar is installed separately by the worker — a
+/// failed install leaves the entry in place so the Versions tab can retry.
+pub fn provision_server(
+    ws: &Workspace,
+    index: &mut WorkspaceIndex,
+    req: &CreateRequest,
+    limits: &PlanLimits,
+) -> Result<ServerEntry, String> {
+    let errors = req.validate(index.servers.len(), limits);
+    if !errors.is_empty() {
+        return Err(errors.join(" "));
+    }
+
+    let slug = index.unique_slug(&slugify(&req.name));
+    let dir = ws.server_dir(&slug);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+
+    let props = format!(
+        "motd={}\nserver-port={}\ngamemode={}\ndifficulty={}\nmax-players={}\n\
+         online-mode={}\npvp=true\n",
+        req.name.trim(),
+        req.port,
+        req.gamemode,
+        req.difficulty,
+        req.max_players,
+        req.online_mode,
+    );
+    write_atomic(&dir.join("server.properties"), props.as_bytes()).map_err(|e| e.to_string())?;
+    write_atomic(&dir.join("eula.txt"), b"eula=true\n").map_err(|e| e.to_string())?;
+    write_atomic(
+        &dir.join("server-icon.png"),
+        &crate::gui::icons::write_png(&req.icon),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut entry = ServerEntry::managed(&slug, req.name.trim());
+    entry.icon = crate::gui::icons::normalize(&req.icon);
+    entry.mc = req.target.mc.clone();
+    entry.build = req.target.build;
+    entry.port = req.port;
+    entry.playit = req.playit;
+    entry.max_players = req.max_players;
+    index.upsert(entry.clone());
+    index.save(&ws.path).map_err(|e| e.to_string())?;
+    Ok(entry)
+}
+
 // -- Layout -----------------------------------------------------------------
 
 impl Workspace {
@@ -954,5 +1060,173 @@ mod tests {
         assert!(book.add("   ", &root.join("blank")).is_err(), "blank name");
         assert_eq!(book.workspaces.len(), 2, "nothing was pushed");
         assert!(book.add("Work 2", &root.join("work2")).is_ok());
+    }
+
+    // -- Create server (Slice D) --------------------------------------------
+
+    fn create_request(name: &str) -> CreateRequest {
+        CreateRequest {
+            name: name.to_string(),
+            icon: "diamond".to_string(),
+            target: versions::Target {
+                project: "paper".to_string(),
+                mc: "1.21.11".to_string(),
+                build: 132,
+                channel: versions::Channel::Stable,
+                sha256: String::new(),
+            },
+            port: 25570,
+            gamemode: "creative".to_string(),
+            difficulty: "hard".to_string(),
+            max_players: 12,
+            online_mode: false,
+            playit: true,
+            eula: true,
+        }
+    }
+
+    #[test]
+    fn provisioning_writes_the_starter_files_and_registers_the_entry() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        let mut index = WorkspaceIndex::default();
+
+        let entry = provision_server(
+            &ws,
+            &mut index,
+            &create_request("Creative Builders"),
+            &PlanLimits::free(),
+        )
+        .expect("provisioning succeeds");
+
+        assert_eq!(entry.slug, "creative-builders");
+        assert_eq!(entry.kind, ServerKind::Managed);
+        assert_eq!(entry.name, "Creative Builders");
+        assert_eq!(entry.icon, "diamond");
+        assert_eq!(entry.mc, "1.21.11");
+        assert_eq!(entry.build, 132);
+        assert_eq!(entry.port, 25570);
+        assert_eq!(entry.max_players, 12);
+        assert!(entry.playit);
+
+        let dir = ws.server_dir("creative-builders");
+        let props = fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert!(props.contains("motd=Creative Builders"));
+        assert!(props.contains("server-port=25570"));
+        assert!(props.contains("gamemode=creative"));
+        assert!(props.contains("difficulty=hard"));
+        assert!(props.contains("max-players=12"));
+        assert!(props.contains("online-mode=false"));
+        assert_eq!(
+            fs::read_to_string(dir.join("eula.txt")).unwrap(),
+            "eula=true\n"
+        );
+        let icon = fs::read(dir.join("server-icon.png")).unwrap();
+        assert_eq!(&icon[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(
+            u32::from_be_bytes([16, 17, 18, 19].map(|i| icon[i])),
+            64,
+            "IHDR width"
+        );
+        assert_eq!(
+            u32::from_be_bytes([20, 21, 22, 23].map(|i| icon[i])),
+            64,
+            "IHDR height"
+        );
+
+        // The entry survives a reload from disk.
+        let reloaded = WorkspaceIndex::load(&ws.path);
+        assert_eq!(reloaded.servers, vec![entry]);
+    }
+
+    #[test]
+    fn the_eula_gate_refuses_provisioning_before_anything_is_written() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        let mut index = WorkspaceIndex::default();
+
+        let mut req = create_request("No Eula");
+        req.eula = false;
+        let err = provision_server(&ws, &mut index, &req, &PlanLimits::free())
+            .expect_err("the EULA checkbox gates provisioning");
+        assert!(err.contains("EULA"), "unhelpful error: {err}");
+        assert!(index.servers.is_empty(), "nothing was registered");
+        assert!(
+            !ws.server_dir("no-eula").exists(),
+            "no starter files may be written without the EULA"
+        );
+    }
+
+    #[test]
+    fn a_second_server_with_the_same_name_gets_a_distinct_slug() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        let mut index = WorkspaceIndex::default();
+        // A wider edition so the collision is what is under test, not the cap.
+        let limits = PlanLimits {
+            max_servers: 4,
+            ..PlanLimits::free()
+        };
+
+        let first = provision_server(&ws, &mut index, &create_request("Survival"), &limits)
+            .expect("first server");
+        let second = provision_server(&ws, &mut index, &create_request("Survival"), &limits)
+            .expect("second server");
+        assert_eq!(first.slug, "survival");
+        assert_eq!(second.slug, "survival-2");
+        assert!(ws.server_dir("survival").join("eula.txt").exists());
+        assert!(ws.server_dir("survival-2").join("eula.txt").exists());
+    }
+
+    #[test]
+    fn creating_at_the_edition_cap_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("taken", "Taken"));
+
+        let err = provision_server(
+            &ws,
+            &mut index,
+            &create_request("Second"),
+            &PlanLimits::free(),
+        )
+        .expect_err("the free edition holds one server");
+        assert!(err.contains("Free Edition"), "unhelpful error: {err}");
+        assert_eq!(index.servers.len(), 1);
+        assert!(!ws.server_dir("second").exists());
+    }
+
+    #[test]
+    fn create_validation_lists_every_problem_at_once() {
+        let limits = PlanLimits::free();
+        let mut req = create_request("  ");
+        req.target.build = 0;
+        req.port = 0;
+        req.max_players = 25;
+        req.eula = false;
+
+        let errors = req.validate(1, &limits);
+        assert_eq!(
+            errors.len(),
+            6,
+            "name, version, port, players, EULA and the cap: {errors:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("name")));
+        assert!(errors.iter().any(|e| e.contains("version")));
+        assert!(errors.iter().any(|e| e.contains("port")));
+        assert!(errors.iter().any(|e| e.contains("players")));
+        assert!(errors.iter().any(|e| e.contains("EULA")));
+        assert!(errors.iter().any(|e| e.contains("Free Edition")));
+
+        let ready = create_request("Ready");
+        assert!(
+            ready.validate(0, &limits).is_empty(),
+            "a full request passes"
+        );
     }
 }

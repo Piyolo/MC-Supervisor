@@ -16,7 +16,9 @@ use super::hub;
 use super::logo;
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
-use super::worker::{self, EngineCmd, Lifecycle, VersionsEvent, WorkerHandles, WorkerMsg};
+use super::worker::{
+    self, CreateEvent, EngineCmd, Lifecycle, VersionsCmd, VersionsEvent, WorkerHandles, WorkerMsg,
+};
 
 /// Which screen the shell is drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,9 @@ pub struct App {
     last_state: Option<ServerState>,
     /// True while the settings-driven startup validation is in flight.
     awaiting_startup_validation: bool,
+    /// Slug of a freshly created server whose folder is being run through
+    /// the onboarding wizard (validate → Continue → dashboard).
+    awaiting_create: Option<String>,
     /// Kept so Continue can respawn the worker against the new config.
     ctx: egui::Context,
     /// Manual Java major override mirrored from `app_settings.toml`
@@ -93,6 +98,7 @@ impl App {
             close_flow: CloseFlow::default(),
             last_state: None,
             awaiting_startup_validation: false,
+            awaiting_create: None,
             ctx,
             java_override,
         };
@@ -214,8 +220,26 @@ impl App {
                     self.hub.search.clear();
                     self.hub.pending = None;
                     self.hub.tab = hub::HubTab::Projects;
+                    // The form's directory prefill belonged to the old root.
+                    self.hub.create = hub::CreatePanel::default();
                 }
+                // Create Server panel: version browsing + the install job.
+                WorkerMsg::HubVersions { project, groups } => {
+                    if let Some(mc) = self.hub.create.on_versions(project, groups) {
+                        if self.handles.cmds.send(EngineCmd::HubBuilds { mc }).is_err() {
+                            self.alert = Some("Engine worker is not running".to_string());
+                        }
+                    }
+                }
+                WorkerMsg::HubBuilds { mc, builds } => self.hub.create.on_builds(&mc, builds),
+                WorkerMsg::Create(ev) => self.on_create_event(ev),
                 WorkerMsg::Versions(ev) => {
+                    // The create panel badges Java from the same scan the
+                    // Versions tab shows.
+                    if let VersionsEvent::Runtimes { entries } = &ev {
+                        self.hub.create.runtimes = entries.clone();
+                        self.hub.create.runtimes_scanned = true;
+                    }
                     let refresh_targets = matches!(
                         ev,
                         VersionsEvent::Staged { .. } | VersionsEvent::Installed { .. }
@@ -251,6 +275,19 @@ impl App {
         // NOTE: never clear `alert` here — an Error drained after a
         // Validation in the same poll loop would be wiped before rendering.
         // The banner clears on dismissal or when Continue succeeds.
+        if let Some(slug) = self.awaiting_create.take() {
+            if passes {
+                // "Create & Open Server": the wizard's own Continue
+                // persists the settings (and respins the worker), then the
+                // dashboard opens on the fresh server.
+                self.continue_onboarding();
+                self.open_dashboard(slug);
+            } else {
+                // The wizard shows the blocking report (Java, jar, …).
+                self.screen = Screen::Onboarding;
+            }
+            return;
+        }
         if self.awaiting_startup_validation {
             self.awaiting_startup_validation = false;
             if passes {
@@ -264,6 +301,46 @@ impl App {
             }
             // else: stay on onboarding — the path is already prefilled
         }
+    }
+
+    /// Create Server job events: lock/unlock the form, then hand a finished
+    /// server to the wizard flow (or the error back to the form).
+    fn on_create_event(&mut self, ev: CreateEvent) {
+        match ev {
+            CreateEvent::Progress { downloaded, total } => {
+                self.hub.create.progress = Some((downloaded, total));
+            }
+            CreateEvent::Created { slug } => {
+                self.hub.create.busy = false;
+                self.hub.create.progress = None;
+                self.hub.create.open = false;
+                self.on_created(slug);
+            }
+            CreateEvent::Failed(error) => {
+                self.hub.create.busy = false;
+                self.hub.create.progress = None;
+                // A failed version/build fetch is reported here too — stop
+                // any spinner it left running.
+                self.hub.create.versions_loading = false;
+                self.hub.create.builds_loading = false;
+                self.hub.create.error = error;
+            }
+        }
+    }
+
+    /// A fresh server is provisioned and installed. Drive it through the
+    /// existing onboarding wizard: validate the new folder, and a passing
+    /// report continues to the dashboard (the original UI's create flow).
+    fn on_created(&mut self, slug: String) {
+        // Managed servers live at `<workspace>/servers/<slug>` (what
+        // provision_server wrote); the wizard validates that folder.
+        let dir = self.hub.workspace.path.join("servers").join(&slug);
+        self.onboarding.path = dir.to_string_lossy().into_owned();
+        self.onboarding.report = None;
+        self.onboarding.picked_jar = None;
+        self.onboarding.busy = true;
+        self.awaiting_create = Some(slug);
+        self.send_validate();
     }
 
     /// Ruling 4: persist the wizard's choices, overlay them onto the config,
@@ -559,7 +636,40 @@ impl App {
             // A card click focuses the server but keeps the hub on screen.
             hub::Action::Reveal(slug) => self.reveal_folder(&slug),
             hub::Action::SetTab(tab) => self.hub.tab = tab,
-            hub::Action::OpenCreate => self.hub.create_open = true,
+            hub::Action::OpenCreate => {
+                let create = &mut self.hub.create;
+                create.open = true;
+                create.error.clear();
+                create.versions_loading = true;
+                create.runtimes_scanned = false;
+                // Populate the version picker and the `Java N ✓` badge.
+                if self.handles.cmds.send(EngineCmd::HubVersions).is_err() {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+                if self
+                    .handles
+                    .cmds
+                    .send(EngineCmd::Versions(VersionsCmd::ScanJava))
+                    .is_err()
+                {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+            }
+            // Import drives the existing onboarding wizard, prefilled to the
+            // workspace's servers folder.
+            hub::Action::OpenImport => {
+                self.onboarding.path = self
+                    .hub
+                    .workspace
+                    .path
+                    .join("servers")
+                    .to_string_lossy()
+                    .into_owned();
+                self.onboarding.report = None;
+                self.onboarding.picked_jar = None;
+                self.onboarding.busy = false;
+                self.screen = Screen::Onboarding;
+            }
             other => {
                 if let Some(cmd) = hub_command(&other) {
                     if self.handles.cmds.send(cmd).is_err() {
@@ -720,10 +830,16 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
             Some(EngineCmd::CreateWorkspace { name: name.clone() })
         }
         hub::Action::Refresh => Some(EngineCmd::RefreshHub),
+        // The create panel's form: version browsing + provision/install.
+        hub::Action::FetchBuilds(mc) => Some(EngineCmd::HubBuilds { mc: mc.clone() }),
+        hub::Action::Create(request) => Some(EngineCmd::CreateServer {
+            request: request.clone(),
+        }),
         hub::Action::Open(_)
         | hub::Action::Reveal(_)
         | hub::Action::SetTab(_)
-        | hub::Action::OpenCreate => None,
+        | hub::Action::OpenCreate
+        | hub::Action::OpenImport => None,
     }
 }
 
@@ -1398,6 +1514,90 @@ mod tests {
             None
         );
         assert_eq!(hub_command(&hub::Action::OpenCreate), None);
+        // The create panel's form maps straight onto the create job…
+        assert_eq!(
+            hub_command(&hub::Action::FetchBuilds("1.21.11".to_string())),
+            Some(EngineCmd::HubBuilds {
+                mc: "1.21.11".to_string()
+            })
+        );
+        let request = sample_create_request();
+        assert_eq!(
+            hub_command(&hub::Action::Create(request.clone())),
+            Some(EngineCmd::CreateServer { request })
+        );
+        // …while Import moves the shell into the onboarding wizard.
+        assert_eq!(hub_command(&hub::Action::OpenImport), None);
+    }
+
+    fn sample_create_request() -> crate::workspace::CreateRequest {
+        crate::workspace::CreateRequest {
+            name: "A Fresh Start".to_string(),
+            icon: "grass".to_string(),
+            target: crate::versions::Target {
+                project: "paper".to_string(),
+                mc: "1.21.11".to_string(),
+                build: 132,
+                channel: crate::versions::Channel::Stable,
+                sha256: "ab".to_string(),
+            },
+            port: 25565,
+            gamemode: "survival".to_string(),
+            difficulty: "normal".to_string(),
+            max_players: 20,
+            online_mode: true,
+            playit: false,
+            eula: true,
+        }
+    }
+
+    #[test]
+    fn a_failed_create_event_releases_the_form_with_the_error() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+
+        app.hub.create.busy = true;
+        app.on_create_event(CreateEvent::Progress {
+            downloaded: 5,
+            total: Some(10),
+        });
+        assert_eq!(app.hub.create.progress, Some((5, Some(10))));
+
+        app.on_create_event(CreateEvent::Failed("disk full".to_string()));
+        assert!(!app.hub.create.busy, "the form unlocks");
+        assert_eq!(app.hub.create.error, "disk full");
+        assert!(!app.hub.create.versions_loading, "spinners stop too");
+    }
+
+    #[test]
+    fn a_created_server_flows_through_the_wizard_to_its_dashboard() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+        app.hub.workspace.path = cfg_dir.path().to_path_buf();
+
+        // The provisioned folder the create job would have written.
+        let server_dir = cfg_dir.path().join("servers").join("a-fresh-start");
+        fs::create_dir_all(&server_dir).expect("provisioned folder");
+        fs::write(server_dir.join("server.jar"), "").expect("write server.jar");
+        fs::write(server_dir.join("eula.txt"), "eula=true\n").expect("write eula.txt");
+
+        app.on_create_event(CreateEvent::Created {
+            slug: "a-fresh-start".to_string(),
+        });
+        assert_eq!(
+            app.onboarding.path,
+            server_dir.to_string_lossy(),
+            "the wizard validates the new folder"
+        );
+        assert!(app.awaiting_create.is_some());
+        assert!(!app.hub.create.open, "the panel closes on success");
+
+        // A passing report drives Continue, which lands on the dashboard —
+        // the original UI's "Create & Open Server".
+        pump(&mut app, |a| a.screen == Screen::Dashboard);
+        assert!(app.awaiting_create.is_none());
     }
 
     #[test]
