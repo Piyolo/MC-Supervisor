@@ -22,7 +22,9 @@ use crate::server_files;
 use crate::tunnel::PlayitInfo;
 use crate::validation::{self, Report};
 use crate::versions::{self, Build, BuildSource, PaperSource, Target, VersionGroup, WorldChange};
-use crate::workspace::{self, ServerEntry, ServerKind, Workspace, WorkspaceBook, WorkspaceIndex};
+use crate::workspace::{
+    self, ServerEntry, ServerKind, Workspace, WorkspaceBook, WorkspaceIndex, WorkspaceUsage,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,19 @@ pub enum EngineCmd {
     SwitchWorkspace {
         name: String,
     },
+    /// Drop a server from the workspace. `purge` also removes a *managed*
+    /// server's folder; linked external folders are never touched, so
+    /// `purge` degrades to an unlink for them.
+    DeleteServer {
+        slug: String,
+        purge: bool,
+    },
+    /// Register a new workspace under the workspace root. Switches into it
+    /// when nothing is running; otherwise the entry simply appears in the
+    /// switcher and the active workspace stays put.
+    CreateWorkspace {
+        name: String,
+    },
 }
 
 /// One server's live summary, as the hub's cards render it. Metadata the hub
@@ -142,6 +157,25 @@ impl HubCounts {
     }
 }
 
+/// Everything one hub frame needs, published as a unit so the cards can
+/// never show a workspace from one snapshot and statuses from another.
+///
+/// `usage` is *cached* in the [`Registry`] and only recomputed when the
+/// structure changes (refresh, workspace switch, delete) — the 500 ms ticker
+/// re-reads live state, never the disk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HubSnapshot {
+    pub workspace: Workspace,
+    pub workspaces: Vec<Workspace>,
+    /// Index entries in registration order (icon, version, port, paths…).
+    pub entries: Vec<ServerEntry>,
+    /// Live state for the same servers, in the same order.
+    pub statuses: Vec<ServerStatus>,
+    pub usage: WorkspaceUsage,
+    /// Slug the dashboard is attached to (the highlighted card).
+    pub focused: Option<String>,
+}
+
 /// Results flowing worker → GUI. Not every command produces one: successful
 /// lifecycle/raw commands are observable through the watch channels and the
 /// log stream, so they stay silent; failures always arrive as [`Error`].
@@ -166,8 +200,8 @@ pub enum WorkerMsg {
         telemetry: watch::Receiver<Telemetry>,
         logs: broadcast::Receiver<LogLine>,
     },
-    /// Every registered server's live summary (hub cards).
-    Hub(Vec<ServerStatus>),
+    /// The hub's full frame: workspace list, entries, live statuses, usage.
+    Hub(HubSnapshot),
     /// The active workspace changed; `name` is the new one.
     WorkspaceChanged {
         name: String,
@@ -414,12 +448,16 @@ fn handle(
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
         EngineCmd::RefreshHub => {
+            reg.refresh_usage();
             push_hub(msg_tx, ctx, reg);
             None
         }
         EngineCmd::HubMode { on } => {
             reg.hub_mode = on;
             if on {
+                // Re-entering the hub: re-walk once so the pinned storage bar
+                // reflects whatever changed while the ticker was off.
+                reg.refresh_usage();
                 push_hub(msg_tx, ctx, reg);
             }
             None
@@ -434,6 +472,25 @@ fn handle(
         EngineCmd::SwitchWorkspace { name } => match reg.switch_workspace(&name) {
             Ok(name) => {
                 let _ = msg_tx.send(WorkerMsg::WorkspaceChanged { name });
+                Some(WorkerMsg::Hub(reg.snapshot()))
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        EngineCmd::DeleteServer { slug, purge } => match reg.delete_server(&slug, purge) {
+            Ok(note) => {
+                let _ = msg_tx.send(WorkerMsg::Info(note));
+                Some(WorkerMsg::Hub(reg.snapshot()))
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        EngineCmd::CreateWorkspace { name } => match reg.create_workspace(&name) {
+            Ok((note, switched)) => {
+                let _ = msg_tx.send(WorkerMsg::Info(note));
+                if switched {
+                    let _ = msg_tx.send(WorkerMsg::WorkspaceChanged {
+                        name: reg.ws.name.clone(),
+                    });
+                }
                 Some(WorkerMsg::Hub(reg.snapshot()))
             }
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
@@ -685,6 +742,9 @@ struct Registry {
     base_slug: String,
     jobs: Arc<JobGuard>,
     java: Arc<JavaState>,
+    /// Cached workspace usage. Recomputed only when the workspace structure
+    /// changes, so the 500 ms hub ticker never walks the tree.
+    usage: WorkspaceUsage,
 }
 
 impl Registry {
@@ -729,6 +789,7 @@ impl Registry {
         let _ = book.save(&config_dir);
 
         let mut reg = Registry {
+            usage: workspace::usage(&ws, &index),
             config_dir,
             book,
             ws,
@@ -901,7 +962,7 @@ impl Registry {
 
     /// Every registered server, in index order, with live state where a
     /// runtime exists and OFFLINE otherwise.
-    fn snapshot(&self) -> Vec<ServerStatus> {
+    fn statuses(&self) -> Vec<ServerStatus> {
         self.index
             .servers
             .iter()
@@ -923,6 +984,83 @@ impl Registry {
                 }
             })
             .collect()
+    }
+
+    /// One hub frame: workspace list, index entries, live statuses, and the
+    /// *cached* usage (walked only by [`Registry::refresh_usage`]).
+    fn snapshot(&self) -> HubSnapshot {
+        HubSnapshot {
+            workspace: self.ws.clone(),
+            workspaces: self.book.workspaces.clone(),
+            entries: self.index.servers.clone(),
+            statuses: self.statuses(),
+            usage: self.usage,
+            focused: self.focused.clone(),
+        }
+    }
+
+    /// Re-walk the workspace and replace the cached usage. Called only when
+    /// the structure changes — never from the 500 ms ticker.
+    fn refresh_usage(&mut self) {
+        self.usage = workspace::usage(&self.ws, &self.index);
+    }
+
+    /// Drop a server from the workspace. A running server is refused in both
+    /// modes (its files are still in use); `purge` additionally removes a
+    /// managed server's folder, never following symlinks out of it.
+    fn delete_server(&mut self, slug: &str, purge: bool) -> anyhow::Result<String> {
+        let Some(entry) = self.index.entry(slug).cloned() else {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        };
+        if self
+            .runtimes
+            .get(slug)
+            .is_some_and(|r| r.sup.state() != ServerState::Offline)
+        {
+            anyhow::bail!("stop '{}' before removing it", entry.name);
+        }
+
+        // Release the runtime first: an open jar handle would block the
+        // folder delete on Windows.
+        self.runtimes.remove(slug);
+        if self.focused.as_deref() == Some(slug) {
+            self.focused = None;
+            let _ = self.focus_tx.send(None);
+        }
+
+        let removed = self.index.remove(slug).expect("entry checked above");
+        let _ = self.index.save(&self.ws.path);
+
+        let purged = purge && removed.kind == ServerKind::Managed;
+        // Containment check: the only folder a purge may touch is the managed
+        // one this slug owns under `<workspace>/servers/`.
+        let dir = self.ws.server_dir(&removed.slug);
+        if purged && dir.starts_with(self.ws.servers_dir()) {
+            // A symlink is never followed (deleting through one would take
+            // files that do not belong to this slug); a missing folder is
+            // already the desired end state.
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        // The entry is already gone; report the leftover
+                        // folder rather than resurrecting it.
+                        anyhow::bail!(
+                            "'{}' was unlinked but its folder could not be removed: {e}",
+                            removed.name
+                        );
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        self.refresh_usage();
+        Ok(format!(
+            "{} {}",
+            if purged { "Deleted" } else { "Unlinked" },
+            removed.name
+        ))
     }
 
     /// Record a dashboard visit (unix seconds) and persist the index.
@@ -955,11 +1093,36 @@ impl Registry {
         let _ = ws.ensure_layout();
         self.ws = ws;
         self.index = WorkspaceIndex::load(&self.ws.path);
+        self.refresh_usage();
         self.runtimes.clear();
         self.focused = None;
         let _ = self.focus_tx.send(None);
         self.java.invalidate();
         Ok(self.ws.name.clone())
+    }
+
+    /// Add a workspace under the workspace root and switch into it when no
+    /// server is running — runtime keys are workspace-local, so a live child
+    /// would be detached by the swap. With something running the workspace is
+    /// still created (and listed); only the switch waits.
+    fn create_workspace(&mut self, name: &str) -> anyhow::Result<(String, bool)> {
+        let root = workspace::default_root(&self.config_dir);
+        let path = root.join(workspace::slugify(name));
+        let ws = self.book.add(name, &path).map_err(anyhow::Error::msg)?;
+        ws.ensure_layout()?;
+        self.book.save(&self.config_dir)?;
+
+        if self.any_running() {
+            return Ok((
+                format!(
+                    "Created workspace '{}' — stop its servers to switch into it",
+                    ws.name
+                ),
+                false,
+            ));
+        }
+        let note = self.switch_workspace(&ws.name)?;
+        Ok((format!("Switched to workspace {note}"), true))
     }
 }
 
@@ -1546,6 +1709,7 @@ mod tests {
         ];
 
         Registry {
+            usage: WorkspaceUsage::default(),
             config_dir: config_dir.clone(),
             book: WorkspaceBook::fresh(&config_dir),
             ws,
@@ -1603,7 +1767,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
 
-        let snap = reg.snapshot();
+        let snap = reg.snapshot().statuses;
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].slug, "alpha");
         assert_eq!(snap[0].kind, ServerKind::Managed);
@@ -1626,7 +1790,7 @@ mod tests {
         sup.force_state_for_test(ServerState::Online);
         sup.force_players_for_test(&["Alex", "Steve"]);
 
-        let snap = reg.snapshot();
+        let snap = reg.snapshot().statuses;
         assert_eq!(snap[0].state, ServerState::Online);
         assert_eq!(snap[0].players, 2);
     }
@@ -1743,5 +1907,164 @@ mod tests {
         assert!(err.to_string().contains("stop"), "{err}");
         assert_eq!(reg.book.active, "Default");
         assert_eq!(reg.runtimes.len(), 1);
+    }
+
+    #[test]
+    fn creating_a_workspace_lays_it_out_and_switches_into_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+
+        let (note, switched) = reg.create_workspace("My SMP!").expect("create");
+        assert!(switched, "nothing was running, so it switches");
+        assert!(note.contains("My SMP!"), "{note}");
+        assert_eq!(reg.book.active, "My SMP!");
+        assert_eq!(reg.ws.name, "My SMP!");
+        assert!(
+            reg.ws.path.ends_with("my-smp"),
+            "the folder is slugified under the workspace root, got {}",
+            reg.ws.path.display()
+        );
+        assert!(reg.ws.servers_dir().is_dir(), "layout created eagerly");
+        assert!(reg.index.servers.is_empty(), "a new workspace starts empty");
+
+        // Both the switch and the new entry survive to disk.
+        let reloaded = WorkspaceBook::load(&reg.config_dir);
+        assert_eq!(reloaded.active, "My SMP!");
+        assert_eq!(reloaded.workspaces.len(), 2);
+    }
+
+    #[test]
+    fn creating_a_duplicate_workspace_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        reg.create_workspace("Second").expect("first");
+
+        let err = reg
+            .create_workspace("second")
+            .expect_err("names collide case-insensitively");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(reg.book.workspaces.len(), 2, "nothing was pushed");
+        assert_eq!(reg.book.active, "Second");
+    }
+
+    #[test]
+    fn a_live_server_defers_the_switch_but_the_workspace_still_appears() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        sup.force_state_for_test(ServerState::Online);
+
+        let (note, switched) = reg.create_workspace("Second").expect("create");
+        assert!(!switched, "a running child pins the active workspace");
+        assert!(note.contains("stop"), "{note}");
+        assert_eq!(reg.book.active, "Default");
+        assert!(reg.book.workspaces.iter().any(|w| w.name == "Second"));
+        assert_eq!(reg.runtimes.len(), 1, "the live runtime is untouched");
+    }
+
+    #[test]
+    fn deleting_an_unknown_slug_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+
+        let err = reg
+            .delete_server("ghost", true)
+            .expect_err("unknown slug must be refused");
+        assert!(err.to_string().contains("ghost"), "{err}");
+        assert_eq!(reg.index.servers.len(), 2, "nothing was removed");
+    }
+
+    #[test]
+    fn deleting_a_running_server_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        sup.force_state_for_test(ServerState::Online);
+
+        let err = reg
+            .delete_server("alpha", true)
+            .expect_err("a live server cannot be deleted");
+        assert!(err.to_string().contains("stop"), "{err}");
+        assert_eq!(reg.index.servers.len(), 2);
+    }
+
+    #[test]
+    fn purge_removes_the_managed_folder_and_the_entry() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let dir = reg.ws.server_dir("alpha");
+        std::fs::create_dir_all(&dir).expect("server dir");
+        std::fs::write(dir.join("server.jar"), b"jar").expect("jar");
+
+        let note = reg.delete_server("alpha", true).expect("purge");
+        assert!(note.starts_with("Deleted"), "{note}");
+        assert!(reg.index.entry("alpha").is_none(), "entry gone");
+        assert!(!dir.exists(), "the managed folder must be gone with it");
+        assert_eq!(reg.index.servers.len(), 1, "beta is untouched");
+    }
+
+    #[test]
+    fn unlinking_keeps_the_files_and_skips_a_linked_folder() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        // A linked entry pointing at a folder outside the workspace: even a
+        // `purge` must leave it alone.
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("server.jar"), b"jar").expect("jar");
+        reg.index
+            .upsert(ServerEntry::linked("linked", "Linked", outside.clone()));
+
+        let note = reg.delete_server("linked", true).expect("unlink");
+        assert!(note.starts_with("Unlinked"), "{note}");
+        assert!(outside.join("server.jar").exists(), "files stay");
+        assert!(reg.index.entry("linked").is_none());
+    }
+
+    #[test]
+    fn a_purge_releases_the_runtime_so_the_folder_can_go() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let dir = reg.ws.server_dir("alpha");
+        std::fs::create_dir_all(&dir).expect("server dir");
+        assert_eq!(reg.runtimes.len(), 1);
+        assert_eq!(reg.focused.as_deref(), Some("alpha"));
+
+        reg.delete_server("alpha", true).expect("purge");
+
+        assert!(reg.runtimes.is_empty(), "runtime dropped with the entry");
+        assert!(reg.focused.is_none(), "focus cleared");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn usage_is_cached_until_the_structure_changes() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        reg.refresh_usage();
+        assert_eq!(reg.usage.server_count, 2);
+
+        // Simulate a stale cache: the snapshot must serve it verbatim
+        // instead of walking the tree again.
+        reg.usage.used_bytes = 42;
+        assert_eq!(reg.snapshot().usage.used_bytes, 42, "cached value wins");
+
+        reg.delete_server("beta", true).expect("delete beta");
+        assert_eq!(
+            reg.usage.server_count, 1,
+            "a structural change recomputes the cache"
+        );
     }
 }

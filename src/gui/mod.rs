@@ -8,6 +8,8 @@
 
 pub mod app;
 pub mod dashboard;
+pub mod hub;
+pub mod icons;
 pub mod logo;
 pub mod onboarding;
 pub mod rail;

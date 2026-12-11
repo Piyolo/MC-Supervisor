@@ -12,6 +12,7 @@ use crate::server_files;
 use crate::validation::Report;
 
 use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice};
+use super::hub;
 use super::logo;
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
@@ -21,6 +22,8 @@ use super::worker::{self, EngineCmd, Lifecycle, VersionsEvent, WorkerHandles, Wo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Onboarding,
+    /// Home & Projects: the landing screen with the workspace sidebar.
+    Hub,
     Dashboard,
 }
 
@@ -35,6 +38,12 @@ pub struct App {
     pub onboarding: Onboarding,
     /// Dashboard screen state (console, history, input, confirm dialog…).
     dashboard: DashboardState,
+    /// Home & Projects state: cards, search, active pane, confirmations.
+    hub: hub::HubState,
+    /// Whether the 500 ms hub snapshot ticker is currently switched on. The
+    /// toggle fires once per screen transition, never once per frame (and
+    /// never in tests, which do not render).
+    hub_mode: bool,
     /// Last `WorkerMsg::Info`, rendered as the dashboard's status line.
     last_info: Option<String>,
     /// Close-while-running dialog state machine (ruling 8).
@@ -78,6 +87,8 @@ impl App {
             alert: None,
             onboarding: Onboarding::default(),
             dashboard: DashboardState::default(),
+            hub: hub::HubState::default(),
+            hub_mode: false,
             last_info: None,
             close_flow: CloseFlow::default(),
             last_state: None,
@@ -195,9 +206,15 @@ impl App {
                     self.last_info = None;
                     self.last_state = None;
                 }
-                // Hub snapshots and workspace switches are consumed by the
-                // hub screen; the dashboard shell ignores them.
-                WorkerMsg::Hub(_) | WorkerMsg::WorkspaceChanged { .. } => {}
+                // The hub consumes its own frame: cards, workspace list and
+                // usage arrive as one unit. A workspace switch resets the
+                // view; the `Hub` message that follows carries the new one.
+                WorkerMsg::Hub(snapshot) => self.hub.apply(snapshot),
+                WorkerMsg::WorkspaceChanged { .. } => {
+                    self.hub.search.clear();
+                    self.hub.pending = None;
+                    self.hub.tab = hub::HubTab::Projects;
+                }
                 WorkerMsg::Versions(ev) => {
                     let refresh_targets = matches!(
                         ev,
@@ -237,7 +254,9 @@ impl App {
         if self.awaiting_startup_validation {
             self.awaiting_startup_validation = false;
             if passes {
-                self.screen = Screen::Dashboard;
+                // The hub is the app's landing screen: pick a project card
+                // to reach its dashboard.
+                self.screen = Screen::Hub;
                 // Fresh worker: populate the rail's whitelist/bans lists.
                 if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
                     self.alert = Some("Engine worker is not running".to_string());
@@ -288,7 +307,7 @@ impl App {
                 return;
             }
             self.alert = None;
-            self.screen = Screen::Dashboard;
+            self.screen = Screen::Hub;
             return;
         }
         self.cfg.apply_settings(&settings);
@@ -318,7 +337,7 @@ impl App {
             return;
         }
         self.alert = None;
-        self.screen = Screen::Dashboard;
+        self.screen = Screen::Hub;
     }
 
     /// Error banner, drawn at the top of whichever screen is active.
@@ -494,13 +513,126 @@ impl App {
         });
     }
 
+    // -- Home & Projects ----------------------------------------------------
+
+    /// Turn the 500 ms hub snapshot ticker on exactly when the hub screen is
+    /// visible. Called once per frame; the send happens only on a transition,
+    /// so tests that never render never generate hub traffic.
+    fn sync_hub_mode(&mut self) {
+        let want = self.screen == Screen::Hub;
+        if want == self.hub_mode {
+            return;
+        }
+        self.hub_mode = want;
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::HubMode { on: want })
+            .is_err()
+            && want
+        {
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Back to Home & Projects. Deliberately sends nothing: navigating away
+    /// from a dashboard must never stop or restart a server.
+    fn go_home(&mut self) {
+        self.screen = Screen::Hub;
+        self.hub.pending = None;
+    }
+
+    /// Attach the dashboard to one project card and switch screens. The
+    /// worker answers with `Attached`, which swaps the live receivers.
+    fn open_dashboard(&mut self, slug: String) {
+        if self.handles.cmds.send(EngineCmd::Focus { slug }).is_err() {
+            self.alert = Some("Engine worker is not running".to_string());
+            return;
+        }
+        self.screen = Screen::Dashboard;
+    }
+
+    /// Translate one hub action into an engine command (or a screen change).
+    fn dispatch_hub(&mut self, action: hub::Action) {
+        match action {
+            hub::Action::Open(slug) => self.open_dashboard(slug),
+            // A card click focuses the server but keeps the hub on screen.
+            hub::Action::Reveal(slug) => self.reveal_folder(&slug),
+            hub::Action::SetTab(tab) => self.hub.tab = tab,
+            hub::Action::OpenCreate => self.hub.create_open = true,
+            other => {
+                if let Some(cmd) = hub_command(&other) {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Show a server's folder in the OS file manager (card `•••` menu).
+    fn reveal_folder(&mut self, slug: &str) {
+        let dir = self
+            .hub
+            .cards
+            .iter()
+            .find(|c| c.slug == slug)
+            .map(|card| self.hub.workspace.path.join(&card.directory));
+        let Some(dir) = dir else {
+            self.alert = Some(format!("Unknown server '{slug}'"));
+            return;
+        };
+        let spawned = if cfg!(windows) {
+            std::process::Command::new("explorer")
+                .arg(&dir)
+                .spawn()
+                .is_ok()
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .spawn()
+                .is_ok()
+        };
+        if !spawned {
+            self.alert = Some(format!("Could not open {}", dir.display()));
+        }
+    }
+
+    /// The hub screen: the active pane, then whatever actions it produced.
+    fn ui_hub(&mut self, ui: &mut egui::Ui) {
+        let actions = match self.hub.tab {
+            hub::HubTab::Projects => hub::projects(ui, &mut self.hub),
+            other => {
+                hub::placeholder(ui, other);
+                Vec::new()
+            }
+        };
+        for action in actions {
+            self.dispatch_hub(action);
+        }
+    }
+
+    /// Engine state the close dialog reasons about. On the hub the focused
+    /// watch would describe one server, so the card grid decides instead.
+    fn close_engine_state(&mut self) -> ServerState {
+        if self.screen == Screen::Hub {
+            if self.hub.cards.iter().any(|c| c.online()) {
+                ServerState::Online
+            } else {
+                ServerState::Offline
+            }
+        } else {
+            *self.handles.state.borrow_and_update()
+        }
+    }
+
     /// Ruling 8: veto a close while the engine isn't OFFLINE and offer the
     /// three-way dialog; the single-close guard lives in [`CloseFlow`].
     /// Runs every frame on both screens — the server can be running while
     /// the wizard is open (Change server doesn't stop it).
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        let engine_state = *self.handles.state.borrow_and_update();
+        let engine_state = self.close_engine_state();
         if let Some(cmd) =
             close_viewport_command(self.close_flow.on_frame(close_requested, engine_state))
         {
@@ -511,7 +643,14 @@ impl App {
             if let Some(choice) = dashboard::close_dialog(ctx) {
                 match self.close_flow.choose(choice) {
                     Some(CloseCommand::SendStop) => {
-                        let cmd = EngineCmd::Lifecycle(Lifecycle::Stop);
+                        // On the hub "stop" means *every* server: the dialog
+                        // says "N servers running", so one focused stop would
+                        // leave children behind.
+                        let cmd = if self.screen == Screen::Hub {
+                            EngineCmd::StopAll
+                        } else {
+                            EngineCmd::Lifecycle(Lifecycle::Stop)
+                        };
                         if self.handles.cmds.send(cmd).is_err() {
                             // Worker gone: the stop can never complete. Drop
                             // the wait and re-open the 3-way dialog instead
@@ -555,6 +694,39 @@ impl App {
     }
 }
 
+/// Pure mapping from a hub action to the engine command it stands for.
+/// `None` for the actions that only move the shell (open a dashboard, switch
+/// pane, open the create panel) — extracted so the wiring is testable
+/// without a worker thread.
+fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
+    match action {
+        hub::Action::Start(slug) => Some(EngineCmd::HubStart { slug: slug.clone() }),
+        hub::Action::Stop(slug) => Some(EngineCmd::HubStop { slug: slug.clone() }),
+        // Card click: attach without leaving the hub.
+        hub::Action::Focus(slug) => Some(EngineCmd::Focus { slug: slug.clone() }),
+        // Unlink keeps the files; delete also removes a managed folder.
+        hub::Action::Unlink(slug) => Some(EngineCmd::DeleteServer {
+            slug: slug.clone(),
+            purge: false,
+        }),
+        hub::Action::Delete(slug) => Some(EngineCmd::DeleteServer {
+            slug: slug.clone(),
+            purge: true,
+        }),
+        hub::Action::SwitchWorkspace(name) => {
+            Some(EngineCmd::SwitchWorkspace { name: name.clone() })
+        }
+        hub::Action::CreateWorkspace(name) => {
+            Some(EngineCmd::CreateWorkspace { name: name.clone() })
+        }
+        hub::Action::Refresh => Some(EngineCmd::RefreshHub),
+        hub::Action::Open(_)
+        | hub::Action::Reveal(_)
+        | hub::Action::SetTab(_)
+        | hub::Action::OpenCreate => None,
+    }
+}
+
 /// Map a close tick to the viewport command the shell sends (ruling 8).
 /// Extracted so the wiring is unit-testable without a window.
 fn close_viewport_command(tick: CloseTick) -> Option<egui::ViewportCommand> {
@@ -585,6 +757,10 @@ fn same_server_target(
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // egui 0.38 makes plain labels text-selectable, and a selectable
+        // label swallows the click meant for the card or row underneath it.
+        // Nothing in this app selects label text, so opt out app-wide.
+        ui.style_mut().interaction.selectable_labels = false;
         self.poll_messages();
         // Console keeps filling on every screen (review fix): lines logged
         // while the wizard is open are not lost. Playit status is folded in
@@ -601,8 +777,32 @@ impl eframe::App for App {
         // Ruling 7: keep a rolling 500 ms repaint so uptime/telemetry
         // advance even when nothing else is happening.
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // The hub ticker follows the screen: on while Home & Projects is
+        // visible, off everywhere else. Once per transition, never per frame.
+        self.sync_hub_mode();
         self.handle_close_request(&ctx);
-        if self.screen == Screen::Dashboard {
+        if self.screen == Screen::Hub {
+            let online = self.hub.counts().online;
+            let mut picked = None;
+            egui::Panel::left("hub-nav")
+                .resizable(false)
+                .default_size(198.0)
+                .min_size(198.0)
+                .max_size(198.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(hub::PANEL)
+                        .inner_margin(egui::Margin::symmetric(12, 12)),
+                )
+                .show(ui, |ui| {
+                    picked = hub::sidebar(ui, &mut self.hub, online);
+                });
+            if let Some(action) = picked {
+                self.dispatch_hub(action);
+            }
+        } else if self.screen == Screen::Dashboard {
+            let mut go_home = false;
             egui::Panel::left("nav")
                 .resizable(false)
                 .default_size(198.0)
@@ -614,18 +814,31 @@ impl eframe::App for App {
                         .fill(theme::NAV)
                         .inner_margin(egui::Margin::symmetric(12, 12)),
                 )
-                .show(ui, |ui| dashboard::nav(ui, &mut self.dashboard));
+                .show(ui, |ui| {
+                    go_home = dashboard::nav(ui, &mut self.dashboard);
+                });
+            if go_home {
+                // No stop, no respawn: the child process keeps running and
+                // only the focus moves (plan C2).
+                self.go_home();
+            }
         }
+        let fill = if self.screen == Screen::Hub {
+            hub::CANVAS
+        } else {
+            theme::BG
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(fill)
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ui, |ui| {
                 self.alert_banner(ui);
                 match self.screen {
                     Screen::Onboarding => self.ui_onboarding(ui),
+                    Screen::Hub => self.ui_hub(ui),
                     Screen::Dashboard => self.ui_dashboard(ui),
                 }
             });
@@ -743,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn passing_startup_settings_route_straight_to_dashboard() {
+    fn passing_startup_settings_route_straight_to_the_hub() {
         let folder = valid_folder();
         let cfg_dir = tempfile::tempdir().expect("cfg dir");
         let cfg = config_in(cfg_dir.path());
@@ -764,8 +977,8 @@ mod tests {
 
         assert_eq!(
             app.screen,
-            Screen::Dashboard,
-            "a passing report must route straight to the dashboard"
+            Screen::Hub,
+            "a passing report must land on Home & Projects"
         );
         let report = app.onboarding.report.as_ref().expect("report arrives");
         assert!(!report.has_blocking_failures());
@@ -862,7 +1075,7 @@ mod tests {
         // …then Continues: settings saved, cfg repointed, worker respawned
         // on B, FetchLists dispatched (ruling 4).
         app.continue_onboarding();
-        assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.screen, Screen::Hub);
 
         // The reply must come from folder B. Without the respawn the
         // spawn-time worker would answer "OldWorld" from folder A.
@@ -940,7 +1153,7 @@ mod tests {
             .send(EngineCmd::RefreshState)
             .expect("worker alive");
         app.continue_onboarding();
-        assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.screen, Screen::Hub);
 
         let msg = app
             .handles
@@ -1119,5 +1332,166 @@ mod tests {
             close_viewport_command(CloseTick::CloseNow),
             Some(egui::ViewportCommand::Close)
         );
+    }
+
+    // -- Home & Projects routing (plan Step C2) ----------------------------
+
+    #[test]
+    fn every_hub_action_maps_to_the_expected_engine_command() {
+        let start = hub::Action::Start("alpha".to_string());
+        assert_eq!(
+            hub_command(&start),
+            Some(EngineCmd::HubStart {
+                slug: "alpha".to_string()
+            })
+        );
+        let stop = hub::Action::Stop("alpha".to_string());
+        assert_eq!(
+            hub_command(&stop),
+            Some(EngineCmd::HubStop {
+                slug: "alpha".to_string()
+            })
+        );
+        // Unlink keeps the files, delete purges the managed folder.
+        assert_eq!(
+            hub_command(&hub::Action::Unlink("alpha".to_string())),
+            Some(EngineCmd::DeleteServer {
+                slug: "alpha".to_string(),
+                purge: false
+            })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::Delete("alpha".to_string())),
+            Some(EngineCmd::DeleteServer {
+                slug: "alpha".to_string(),
+                purge: true
+            })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::SwitchWorkspace("Other".to_string())),
+            Some(EngineCmd::SwitchWorkspace {
+                name: "Other".to_string()
+            })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::Focus("alpha".to_string())),
+            Some(EngineCmd::Focus {
+                slug: "alpha".to_string()
+            }),
+            "a card click focuses without navigating"
+        );
+        assert_eq!(
+            hub_command(&hub::Action::CreateWorkspace("SMP".to_string())),
+            Some(EngineCmd::CreateWorkspace {
+                name: "SMP".to_string()
+            })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::Refresh),
+            Some(EngineCmd::RefreshHub)
+        );
+        // Shell-only moves never reach the engine.
+        assert_eq!(hub_command(&hub::Action::Open("alpha".to_string())), None);
+        assert_eq!(hub_command(&hub::Action::Reveal("alpha".to_string())), None);
+        assert_eq!(
+            hub_command(&hub::Action::SetTab(hub::HubTab::Runtimes)),
+            None
+        );
+        assert_eq!(hub_command(&hub::Action::OpenCreate), None);
+    }
+
+    #[test]
+    fn opening_a_project_sends_focus_and_switches_to_the_dashboard() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        // Consume the startup `Attached` so the next reply is ours.
+        app.poll_messages();
+
+        // An unknown slug proves the Focus command left the GUI: the worker
+        // answers with its "unknown server" error.
+        app.open_dashboard("no-such-project".to_string());
+
+        assert_eq!(app.screen, Screen::Dashboard);
+        pump(&mut app, |a| a.alert.is_some());
+        assert!(
+            app.alert
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no-such-project"),
+            "the worker must have been asked to focus that slug"
+        );
+    }
+
+    #[test]
+    fn going_home_changes_the_screen_without_touching_the_engine() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+        app.screen = Screen::Dashboard;
+
+        app.go_home();
+
+        assert_eq!(app.screen, Screen::Hub);
+        assert!(
+            !app.hub_mode,
+            "the ticker is switched on by the next frame, not by go_home"
+        );
+        // Nothing was sent: the worker has no reason to answer, and the
+        // focused server's state watch is exactly where it was.
+        assert!(
+            app.handles
+                .msgs
+                .recv_timeout(Duration::from_millis(150))
+                .is_err(),
+            "going home must not stop, restart or re-announce anything"
+        );
+        assert_eq!(*app.handles.state.borrow(), ServerState::Offline);
+    }
+
+    #[test]
+    fn the_hub_renders_through_the_app_headless() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.screen = Screen::Hub;
+        app.hub.workspace.name = "Default".to_string();
+
+        let ctx = app.ctx.clone();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.poll_messages();
+            app.handle_close_request(ui.ctx());
+            egui::Panel::left("hub-nav").show(ui, |ui| {
+                let _ = hub::sidebar(ui, &mut app.hub, 0);
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.alert_banner(ui);
+                app.ui_hub(ui);
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(app.screen, Screen::Hub);
+        assert!(app.alert.is_none());
+    }
+
+    #[test]
+    fn the_hub_screen_turns_the_snapshot_ticker_on_and_off() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.poll_messages();
+
+        app.screen = Screen::Hub;
+        app.sync_hub_mode();
+        assert!(app.hub_mode);
+        // Idempotent: a second frame with the same screen sends nothing.
+        app.handles
+            .msgs
+            .recv_timeout(Duration::from_millis(50))
+            .ok();
+        app.sync_hub_mode();
+        assert!(app.hub_mode);
+
+        app.screen = Screen::Dashboard;
+        app.sync_hub_mode();
+        assert!(!app.hub_mode, "the ticker follows the screen back off");
     }
 }

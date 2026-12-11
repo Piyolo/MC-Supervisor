@@ -145,6 +145,32 @@ impl WorkspaceBook {
                 self.workspaces.iter().find(|w| w.path == p)
             })
     }
+
+    /// Register a new workspace at `path`. Duplicate names and duplicate
+    /// paths are refused so the switcher never shows two identical rows.
+    pub fn add(&mut self, name: &str, path: &Path) -> Result<Workspace, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("the workspace needs a name".to_string());
+        }
+        if self
+            .workspaces
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("a workspace called \"{name}\" already exists"));
+        }
+        let path = path.to_path_buf();
+        if self.workspaces.iter().any(|w| w.path == path) {
+            return Err(format!("{} is already a workspace", path.display()));
+        }
+        let ws = Workspace {
+            name: name.to_string(),
+            path,
+        };
+        self.workspaces.push(ws.clone());
+        Ok(ws)
+    }
 }
 
 // -- workspace.json ---------------------------------------------------------
@@ -301,6 +327,43 @@ impl WorkspaceIndex {
             }
             n += 1;
         }
+    }
+}
+
+// -- Plan limits ------------------------------------------------------------
+
+/// What the running edition allows. The hub enforces [`Self::max_servers`];
+/// the RAM slider and player field enforce the numeric window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanLimits {
+    /// Registered servers allowed in one workspace.
+    pub max_servers: usize,
+    pub min_ram_mb: u64,
+    pub max_ram_mb: u64,
+    pub max_players_cap: u64,
+    pub allow_remote_servers: bool,
+}
+
+impl PlanLimits {
+    /// The published free edition.
+    pub fn free() -> PlanLimits {
+        PlanLimits {
+            max_servers: 1,
+            min_ram_mb: 1024,
+            max_ram_mb: 4096,
+            max_players_cap: 20,
+            allow_remote_servers: false,
+        }
+    }
+
+    /// Can one more server be registered with `current` already present?
+    pub fn can_add_server(&self, current: usize) -> bool {
+        current < self.max_servers
+    }
+
+    /// Clamp a requested heap (MB) into the legal window.
+    pub fn clamp_ram_mb(&self, requested: u64) -> u64 {
+        requested.clamp(self.min_ram_mb, self.max_ram_mb)
     }
 }
 
@@ -837,5 +900,59 @@ mod tests {
         assert!(!auto_link_once(&config_dir, &mut book, &mut index));
         assert_eq!(index.servers.len(), 1);
         assert_eq!(index.servers[0].slug, "kept");
+    }
+
+    #[test]
+    fn the_free_limits_are_the_published_values() {
+        let limits = PlanLimits::free();
+        assert_eq!(limits.max_servers, 1);
+        assert_eq!(limits.min_ram_mb, 1024);
+        assert_eq!(limits.max_ram_mb, 4096);
+        assert_eq!(limits.max_players_cap, 20);
+        assert!(!limits.allow_remote_servers);
+    }
+
+    #[test]
+    fn the_server_cap_opens_exactly_once() {
+        let limits = PlanLimits::free();
+        assert!(limits.can_add_server(0), "an empty workspace may add");
+        assert!(!limits.can_add_server(1), "one server fills the edition");
+        assert!(!limits.can_add_server(2));
+    }
+
+    #[test]
+    fn ram_requests_clamp_into_the_legal_window() {
+        let limits = PlanLimits::free();
+        assert_eq!(limits.clamp_ram_mb(512), 1024, "below the floor");
+        assert_eq!(limits.clamp_ram_mb(2048), 2048, "inside the window");
+        assert_eq!(limits.clamp_ram_mb(4096), 4096, "on the ceiling");
+        assert_eq!(limits.clamp_ram_mb(8192), 4096, "above the ceiling");
+    }
+
+    #[test]
+    fn adding_a_workspace_rejects_duplicates_and_blanks() {
+        let tmp = TempDir::new().unwrap();
+        let config_dir = tmp.path().join("app");
+        fs::create_dir_all(&config_dir).unwrap();
+        let mut book = WorkspaceBook::fresh(&config_dir);
+
+        let root = default_root(&config_dir);
+        let added = book
+            .add("Work", &root.join("work"))
+            .expect("a new name and path are accepted");
+        assert_eq!(added.name, "Work");
+        assert_eq!(book.workspaces.len(), 2);
+
+        assert!(
+            book.add("work", &root.join("other")).is_err(),
+            "names collide case-insensitively"
+        );
+        assert!(
+            book.add("Other", &root.join("work")).is_err(),
+            "paths collide too"
+        );
+        assert!(book.add("   ", &root.join("blank")).is_err(), "blank name");
+        assert_eq!(book.workspaces.len(), 2, "nothing was pushed");
+        assert!(book.add("Work 2", &root.join("work2")).is_ok());
     }
 }

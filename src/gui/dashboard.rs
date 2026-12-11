@@ -580,7 +580,11 @@ pub(crate) fn drain_logs_observed(
 }
 
 /// Left navigation rail (spec: a home for upcoming features).
-pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) {
+///
+/// Returns `true` when the user asked to go back to Home & Projects; the
+/// shell turns that into a screen change without touching the engine.
+pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
+    let mut go_home = false;
     ui.add_space(4.0);
     if let Some(logo) = &state.logo {
         ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(30.0, 30.0)));
@@ -593,7 +597,38 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) {
             .strong()
             .color(theme::MUTED),
     );
-    ui.add_space(18.0);
+    ui.add_space(14.0);
+
+    // ← Home & Projects: the rail's way back to the hub. Servers keep
+    // running while the dashboard is away — this only moves the focus.
+    let (home_rect, home) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    home.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, false, "Home & Projects")
+    });
+    if home.hovered() {
+        ui.painter().rect_filled(
+            home_rect,
+            egui::CornerRadius::same(7),
+            theme::SURFACE.gamma_multiply(0.45),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(
+        home_rect.left_center() + egui::vec2(12.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "← Home & Projects",
+        egui::FontId::proportional(12.5),
+        if home.hovered() {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        },
+    );
+    if home.clicked() {
+        go_home = true;
+    }
+    ui.add_space(10.0);
 
     for tab in Tab::ALL {
         let selected = state.tab == tab;
@@ -648,6 +683,8 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) {
                 .color(theme::MUTED),
         );
     });
+
+    go_home
 }
 
 /// Players & Access tab: online players, whitelist and bans as distinct cards.
