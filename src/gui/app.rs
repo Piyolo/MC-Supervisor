@@ -13,7 +13,6 @@ use crate::validation::Report;
 
 use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice};
 use super::hub;
-use super::logo;
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
 use super::worker::{
@@ -38,6 +37,12 @@ pub struct App {
     pub screen: Screen,
     pub handles: WorkerHandles,
     pub alert: Option<String>,
+    /// `egui` time the current alert expires at (floating bottom-right
+    /// toast; 5 s after it first appeared).
+    alert_deadline: Option<f64>,
+    /// The alert text the deadline belongs to, so a *new* alert restarts
+    /// the countdown instead of inheriting the previous one's.
+    alert_shown: Option<String>,
     pub onboarding: Onboarding,
     /// Dashboard screen state (console, history, input, confirm dialog…).
     dashboard: DashboardState,
@@ -73,14 +78,6 @@ pub struct App {
     ram_applied: u64,
 }
 
-/// Rasterize `assets/logo.svg` into a GPU texture for the nav rail, once at
-/// startup. `None` (broken asset) simply hides the in-app logo; the window
-/// icon has its own fallback in [`super::run`].
-fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let image = logo::color_image(64)?;
-    Some(ctx.load_texture("app-logo", image, egui::TextureOptions::LINEAR))
-}
-
 impl App {
     /// Build the shell: overlay remembered settings onto the loaded config,
     /// spawn the engine worker, and — when settings exist — kick off the
@@ -92,12 +89,13 @@ impl App {
             cfg.apply_settings(settings);
         }
         let handles = worker::spawn(cfg.clone(), ctx.clone());
-        let logo = load_logo(&ctx);
         let mut app = App {
             cfg,
             screen: Screen::Onboarding,
             handles,
             alert: None,
+            alert_deadline: None,
+            alert_shown: None,
             onboarding: Onboarding::default(),
             dashboard: DashboardState::default(),
             hub: hub::HubState::default(),
@@ -112,7 +110,8 @@ impl App {
             ram_mb: crate::workspace::default_ram_mb(),
             ram_applied: crate::workspace::default_ram_mb(),
         };
-        app.dashboard.logo = logo;
+        // No in-app brand logo: the SVG asset stays reserved for the
+        // OS window/taskbar icon (see `super::run`).
         app.refresh_dashboard_meta();
         // The worker starts with automatic Java selection; hand it the
         // persisted override immediately (fresh worker, fresh resolution cache).
@@ -256,6 +255,7 @@ impl App {
                     self.hub.migration = hub::MigrationPanel::default();
                     self.hub.runtimes = hub::RuntimesPane::default();
                     self.hub.backups = None;
+                    self.hub.backups_refresh_until = None;
                     self.hub.settings = hub::SettingsPane::default();
                     self.hub.playit_installed = false;
                     // So did the dashboard's disk-derived state.
@@ -407,6 +407,13 @@ impl App {
                 self.hub.runtimes.busy_major = None;
                 self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
             }
+            // Cancelled from the runtimes pane: drop the busy row and
+            // rescan (the partial zip is already gone).
+            VersionsEvent::JdkCancelled => {
+                self.hub.runtimes.busy_major = None;
+                self.hub.runtimes.progress = (0, None);
+                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+            }
             VersionsEvent::Failed(err) => {
                 // Only a JDK job's failure belongs here; jar install
                 // failures are the create panel's.
@@ -424,18 +431,35 @@ impl App {
         match ev {
             MigrationEvent::Scan(report) => {
                 self.hub.migration.scanning = false;
-                self.hub.migration.scan = Some(report);
+                self.hub.migration.scan = Some(*report);
             }
-            MigrationEvent::Imported { slug, link } => {
+            MigrationEvent::Imported { slug, name, link } => {
                 self.hub.migration.busy = false;
                 self.hub.migration.scan = None;
+                self.hub.migration.error.clear();
+                // Back to the grid with the new server highlighted and a
+                // confirmation toast that survives the pane switch.
                 self.hub.tab = hub::HubTab::Projects;
+                self.hub.focused = Some(slug.clone());
+                self.hub.toast(format!("Added {name} to workspace"));
                 let verb = if link { "Linked" } else { "Imported" };
-                self.last_info = Some(format!("{verb} {slug} into the workspace"));
+                self.last_info = Some(format!("{verb} {name} into the workspace"));
+                // A focus command makes the highlight survive the next hub
+                // snapshot (same behavior as clicking the card).
+                if self.handles.cmds.send(EngineCmd::Focus { slug }).is_err() {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
             }
             MigrationEvent::Failed(error) => {
+                // A failed *scan* drops any stale result so the inline
+                // error box below the input card is the only thing shown;
+                // a failed import keeps the panel so the user can retry.
+                let was_scanning = self.hub.migration.scanning;
                 self.hub.migration.busy = false;
                 self.hub.migration.scanning = false;
+                if was_scanning {
+                    self.hub.migration.scan = None;
+                }
                 self.hub.migration.error = error;
             }
         }
@@ -515,24 +539,78 @@ impl App {
         self.screen = Screen::Hub;
     }
 
-    /// Error banner, drawn at the top of whichever screen is active.
-    /// Dismissible; also cleared when Continue succeeds (ruling 6). Never
-    /// auto-cleared by validation, so an Error always renders ≥1 frame.
+    /// Status / warning toast: a floating overlay pinned to the bottom-right
+    /// corner so it never pushes headings down or leaves a gap when
+    /// dismissed. Auto-expires after 5 s; the × clears it immediately.
     fn alert_banner(&mut self, ui: &mut egui::Ui) {
-        let mut dismiss = false;
-        if let Some(msg) = &self.alert {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, "⚠");
-                    ui.label(msg);
-                    if ui.small_button("×").clicked() {
-                        dismiss = true;
-                    }
-                });
-            });
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        // A different message starts a fresh 5 s window.
+        if self.alert.as_deref() != self.alert_shown.as_deref() {
+            self.alert_shown = self.alert.clone();
+            self.alert_deadline = self.alert.as_ref().map(|_| now + 5.0);
         }
+        if self.alert_deadline.is_some_and(|deadline| now >= deadline) {
+            self.alert = None;
+            self.alert_deadline = None;
+            self.alert_shown = None;
+        }
+        let Some(message) = self.alert.clone() else {
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("status-toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+            .show(&ctx, |ui| {
+                ui.set_max_width(380.0);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(21, 28, 39)) // #151C27
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgb(42, 53, 70), // #2A3546
+                    ))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("⚠")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(hub::AMBER),
+                            );
+                            ui.label(
+                                egui::RichText::new("NOTICE")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(hub::TEXT_DIM),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        dismiss = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(message.clone())
+                                    .size(12.5)
+                                    .color(hub::TEXT),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
         if dismiss {
             self.alert = None;
+            self.alert_deadline = None;
+            self.alert_shown = None;
         }
     }
 
@@ -882,6 +960,10 @@ impl App {
             hub::Action::Open(slug) => self.open_dashboard(slug),
             // A card click focuses the server but keeps the hub on screen.
             hub::Action::Reveal(slug) => self.reveal_folder(&slug),
+            // An explicit path (e.g. `<workspace>/tools/`): reveal as-is.
+            hub::Action::RevealPath(path) => {
+                self.reveal_path(std::path::Path::new(&path));
+            }
             hub::Action::SetTab(tab) => self.open_tab(tab),
             hub::Action::RescanBackups => self.refresh_backups(),
             // Cheap local fast-fails first; the worker re-checks everything
@@ -918,20 +1000,29 @@ impl App {
                     self.alert = Some("Engine worker is not running".to_string());
                 }
             }
-            // Import drives the existing onboarding wizard, prefilled to the
-            // workspace's servers folder.
+            // One unified import path: the Migration Assistant. Opens the
+            // pane and the folder picker together instead of the legacy
+            // single-server onboarding wizard (which never registered the
+            // folder in `workspace.json`).
             hub::Action::OpenImport => {
-                self.onboarding.path = self
-                    .hub
-                    .workspace
-                    .path
-                    .join("servers")
-                    .to_string_lossy()
-                    .into_owned();
-                self.onboarding.report = None;
-                self.onboarding.picked_jar = None;
-                self.onboarding.busy = false;
-                self.screen = Screen::Onboarding;
+                self.open_tab(hub::HubTab::Migration);
+                self.hub.migration.error.clear();
+                if !self.hub.at_cap() {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.hub.migration.path = folder.to_string_lossy().into_owned();
+                        self.hub.migration.scan = None;
+                        self.hub.migration.scanning = true;
+                        if self
+                            .handles
+                            .cmds
+                            .send(EngineCmd::ScanFolder { path: folder })
+                            .is_err()
+                        {
+                            self.hub.migration.scanning = false;
+                            self.alert = Some("Engine worker is not running".to_string());
+                        }
+                    }
+                }
             }
             other => {
                 if let Some(cmd) = hub_command(&other) {
@@ -1144,6 +1235,9 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         hub::Action::DownloadJdk(major) => {
             Some(EngineCmd::Versions(VersionsCmd::DownloadJdk { major: *major }))
         }
+        // Cancels whichever JDK download the job guard is holding; the
+        // major is just the row that asked.
+        hub::Action::CancelJdk(_) => Some(EngineCmd::Versions(VersionsCmd::CancelJdk)),
         hub::Action::RemoveJdk(major) => {
             Some(EngineCmd::Versions(VersionsCmd::RemoveJdk { major: *major }))
         }
@@ -1156,6 +1250,9 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         }),
         hub::Action::Open(_)
         | hub::Action::Reveal(_)
+        // A literal path reveal (e.g. the shared tools/ folder): opened
+        // directly in `dispatch_hub`, no engine round-trip.
+        | hub::Action::RevealPath(_)
         | hub::Action::SetTab(_)
         | hub::Action::OpenCreate
         | hub::Action::OpenImport
@@ -1966,6 +2063,7 @@ mod tests {
             java_major: Some(17),
             port: 25599,
             motd: None,
+            gamemode: "survival".to_string(),
             max_players: 20,
             world_bytes: 12,
             plugins: vec![],
@@ -1973,22 +2071,27 @@ mod tests {
             eula: true,
         };
         app.hub.migration.scanning = true;
-        app.on_migration_event(MigrationEvent::Scan(report.clone()));
+        app.on_migration_event(MigrationEvent::Scan(Box::new(report.clone())));
         assert!(!app.hub.migration.scanning);
         assert_eq!(app.hub.migration.scan.as_ref(), Some(&report));
 
-        // A finished migration unlocks the pane and returns to the grid.
+        // A finished migration unlocks the pane, returns to the grid, and
+        // leaves a confirmation toast naming the server.
         app.hub.migration.busy = true;
         app.on_migration_event(MigrationEvent::Imported {
             slug: "old-factions".to_string(),
+            name: "Old Factions".to_string(),
             link: true,
         });
         assert!(!app.hub.migration.busy);
         assert!(app.hub.migration.scan.is_none());
         assert_eq!(app.hub.tab, hub::HubTab::Projects);
+        assert_eq!(app.hub.focused.as_deref(), Some("old-factions"));
+        let (toast, _) = app.hub.toast.clone().expect("confirmation toast");
+        assert_eq!(toast, "Added Old Factions to workspace");
         assert_eq!(
             app.last_info.as_deref(),
-            Some("Linked old-factions into the workspace")
+            Some("Linked Old Factions into the workspace")
         );
 
         // A failure lands inline on the pane, not in the alert line.

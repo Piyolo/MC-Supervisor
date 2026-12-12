@@ -429,6 +429,12 @@ impl VersionsState {
             VersionsEvent::JdkRemoved { major } => {
                 self.notify(format!("Removed runtimes/jdk-{major}/"));
             }
+            // A cancelled hub-level JDK download: clear the spinner like a
+            // failure but without the error line.
+            VersionsEvent::JdkCancelled => {
+                self.java_download = None;
+                self.java_progress = (0, None);
+            }
         }
     }
 

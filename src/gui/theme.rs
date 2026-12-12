@@ -76,6 +76,9 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.interact_size.y = 27.0;
         style.spacing.menu_margin = Margin::same(8);
+        // Solid scroll bars reserve their own gutter instead of floating
+        // over the pane contents — nothing hides under a scroll bar.
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.text_styles = [
             (
                 TextStyle::Heading,
@@ -189,4 +192,54 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 /// Muted section caption used inside cards.
 pub fn caption(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(10.5).strong().color(MUTED));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scroll bars must reserve their own gutter so they never cover pane
+    /// contents (item 1: "put this scroll bar outside where it doesn't hide
+    /// something under"). This has to hold under the themed styles the app
+    /// actually runs with — egui's default is a floating overlay bar.
+    #[test]
+    fn scroll_bars_allocate_a_gutter_instead_of_overlaying_content() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        assert!(
+            !ctx.style_of(ctx.theme()).spacing.scroll.floating,
+            "themed scroll bars must not float over content"
+        );
+
+        // Geometry check: with tall content the scroll area shrinks the
+        // child's available width by the reserved bar gutter.
+        let mut inner_widths = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("theme-gutter-test")
+                        .show(ui, |ui| {
+                            for i in 0..200 {
+                                ui.label(format!("row {i}"));
+                            }
+                            inner_widths.push(ui.available_width());
+                        });
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        let gutter = 600.0 - inner_widths[0];
+        assert!(
+            gutter >= 4.0,
+            "the scroll bar reserves a gutter instead of overlaying content (gutter {gutter}px)"
+        );
+    }
 }

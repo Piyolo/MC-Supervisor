@@ -312,6 +312,8 @@ pub enum VersionsCmd {
     ScanJava,
     /// Download + unpack a portable Temurin JDK into runtimes/ (guarded).
     DownloadJdk { major: u32 },
+    /// Abort the in-flight JDK download (if any); the partial zip is removed.
+    CancelJdk,
     /// Remove the workspace-managed `runtimes/jdk-<major>/` folder.
     RemoveJdk { major: u32 },
 }
@@ -381,6 +383,8 @@ pub enum VersionsEvent {
     JdkReady {
         major: u32,
     },
+    /// The in-flight JDK download was cancelled; partial files are gone.
+    JdkCancelled,
     /// A managed `runtimes/jdk-<major>/` folder was removed; a fresh
     /// `Runtimes` was sent just before it.
     JdkRemoved {
@@ -405,10 +409,16 @@ pub enum CreateEvent {
 /// Migration Assistant outcomes: the folder fingerprint and the import run.
 #[derive(Debug)]
 pub enum MigrationEvent {
-    /// Result of `ScanFolder`.
-    Scan(workspace::ScanReport),
-    /// The folder is registered in the workspace under `slug`.
-    Imported { slug: String, link: bool },
+    /// Result of `ScanFolder`. Boxed: `ScanReport` dwarfs the other
+    /// variants and the enum travels through an mpsc channel.
+    Scan(Box<workspace::ScanReport>),
+    /// The folder is registered in the workspace under `slug` with `name`
+    /// (the scanned folder's name, shown in the confirmation toast).
+    Imported {
+        slug: String,
+        name: String,
+        link: bool,
+    },
     /// A scan or import failed; the workspace is unchanged.
     Failed(String),
 }
@@ -758,7 +768,7 @@ fn handle(
 
         // -- Migration Assistant (hub level, no focused server) -------------
         EngineCmd::ScanFolder { path } => match workspace::scan_folder(&path) {
-            Ok(report) => Some(WorkerMsg::Migration(MigrationEvent::Scan(report))),
+            Ok(report) => Some(WorkerMsg::Migration(MigrationEvent::Scan(Box::new(report)))),
             Err(e) => Some(WorkerMsg::Migration(MigrationEvent::Failed(e))),
         },
         EngineCmd::ImportServer { request } => {
@@ -771,10 +781,12 @@ fn handle(
                 Ok(entry) => {
                     let link = entry.kind == workspace::ServerKind::Linked;
                     let slug = entry.slug.clone();
+                    let name = entry.name.clone();
                     reg.refresh_usage();
                     push_hub(msg_tx, ctx, reg);
                     Some(WorkerMsg::Migration(MigrationEvent::Imported {
                         slug,
+                        name,
                         link,
                     }))
                 }
@@ -820,6 +832,12 @@ fn handle(
         // must work in a workspace with no server focused at all.
         EngineCmd::Versions(VersionsCmd::DownloadJdk { major }) => {
             start_jdk_download(runtime, reg, major, ctx, msg_tx);
+            None
+        }
+        // Flag-flip only: the download task observes it at the next chunk
+        // and answers with `JdkCancelled` (partial zip removed).
+        EngineCmd::Versions(VersionsCmd::CancelJdk) => {
+            reg.jobs.jdk_cancel();
             None
         }
         EngineCmd::Versions(VersionsCmd::RemoveJdk { major }) => match remove_jdk(reg, major) {
@@ -1839,10 +1857,12 @@ impl JavaState {
 }
 
 /// At most one Versions job (fetch / download) runs at a time. `try_acquire`
-/// hands out a ticket whose `Drop` frees the slot.
+/// hands out a ticket whose `Drop` frees the slot. The JDK download's cancel
+/// flag lives here too: `CancelJdk` flips it, the job observes it per chunk.
 #[derive(Default)]
 struct JobGuard {
     busy: Arc<AtomicBool>,
+    jdk_cancel: Arc<AtomicBool>,
 }
 
 impl JobGuard {
@@ -1853,6 +1873,17 @@ impl JobGuard {
             .map(|_| JobTicket {
                 busy: Arc::clone(&self.busy),
             })
+    }
+
+    /// Arm a fresh cancel flag for a new JDK download job.
+    fn jdk_start(&self) -> Arc<AtomicBool> {
+        self.jdk_cancel.store(false, Ordering::SeqCst);
+        Arc::clone(&self.jdk_cancel)
+    }
+
+    /// Ask the in-flight JDK download (if any) to abort.
+    fn jdk_cancel(&self) {
+        self.jdk_cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -2018,21 +2049,24 @@ fn start_jdk_download(
     let mut cfg = reg.base_cfg.clone();
     cfg.workspace_root = Some(reg.ws.path.clone());
     let java_state = Arc::clone(&reg.java);
+    let cancel = reg.jobs.jdk_start();
     let tx = msg_tx.clone();
     let ctx = ctx.clone();
     runtime.spawn(async move {
         // Held for the whole task; dropping it frees the guard.
         let _ticket = ticket;
-        run_jdk_job(&cfg, major, &java_state, &tx, &ctx).await;
+        run_jdk_job(&cfg, major, &java_state, &cancel, &tx, &ctx).await;
     });
 }
 
 /// Body of a JDK download job: verified download, extract into
-/// `runtimes/jdk-<major>/`, then republish the runtime list.
+/// `runtimes/jdk-<major>/`, then republish the runtime list. A cancelled
+/// job drops its partial zip and announces [`VersionsEvent::JdkCancelled`].
 async fn run_jdk_job(
     cfg: &Config,
     major: u32,
     java_state: &Arc<JavaState>,
+    cancel: &std::sync::atomic::AtomicBool,
     tx: &mpsc::Sender<WorkerMsg>,
     ctx: &egui::Context,
 ) {
@@ -2064,11 +2098,12 @@ async fn run_jdk_job(
     // download_jdk verifies SHA-256 against the API checksum as it streams,
     // so a bad zip never reaches extract_jdk.
     let outcome = async {
-        java::download_jdk(major, &dest_zip, progress).await?;
+        java::download_jdk(major, &dest_zip, cancel, progress).await?;
         java::extract_jdk(&dest_zip, &runtimes_dir, major, java::probe_major)?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
+    // A cancelled job's partial zip (or a failed one's) never stays behind.
     let _ = std::fs::remove_file(&dest_zip);
 
     match outcome {
@@ -2081,6 +2116,7 @@ async fn run_jdk_job(
             send(VersionsEvent::Runtimes { entries });
             send(VersionsEvent::JdkReady { major });
         }
+        Err(_) if cancel.load(Ordering::Relaxed) => send(VersionsEvent::JdkCancelled),
         Err(e) => send(VersionsEvent::Failed(e.to_string())),
     }
 }
@@ -2464,6 +2500,7 @@ async fn run_versions_job(
         | VersionsCmd::ScanJava
         | VersionsCmd::DeleteCached { .. }
         | VersionsCmd::DownloadJdk { .. }
+        | VersionsCmd::CancelJdk
         | VersionsCmd::RemoveJdk { .. } => {}
     }
 }

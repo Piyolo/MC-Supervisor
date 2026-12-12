@@ -325,14 +325,21 @@ impl WorkspaceIndex {
 
     /// A slug that no entry uses: `base`, then `base-2`, `base-3`, …
     pub fn unique_slug(&self, base: &str) -> String {
+        self.unique_slug_except(base, |_| false)
+    }
+
+    /// Like [`Self::unique_slug`], but also skips slugs `taken` claims —
+    /// e.g. a folder still on disk after an unlink must not become the
+    /// destination of a fresh import.
+    pub fn unique_slug_except(&self, base: &str, taken: impl Fn(&str) -> bool) -> String {
         let base = slugify(base);
-        if self.entry(&base).is_none() {
+        if self.entry(&base).is_none() && !taken(&base) {
             return base;
         }
         let mut n = 2;
         loop {
             let candidate = format!("{base}-{n}");
-            if self.entry(&candidate).is_none() {
+            if self.entry(&candidate).is_none() && !taken(&candidate) {
                 return candidate;
             }
             n += 1;
@@ -449,7 +456,8 @@ pub fn provision_server(
         return Err(errors.join(" "));
     }
 
-    let slug = index.unique_slug(&slugify(&req.name));
+    // Skip slugs whose folder still exists (e.g. left behind by an unlink).
+    let slug = index.unique_slug_except(&slugify(&req.name), |s| ws.server_dir(s).exists());
     let dir = ws.server_dir(&slug);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 
@@ -498,6 +506,8 @@ pub struct ScanReport {
     pub java_major: Option<u32>,
     pub port: u16,
     pub motd: Option<String>,
+    /// `server.properties` gamemode (survival/creative/…).
+    pub gamemode: String,
     pub max_players: u32,
     pub world_bytes: u64,
     /// File names inside `plugins/`.
@@ -542,6 +552,7 @@ pub fn scan_folder(path: &Path) -> Result<ScanReport, String> {
         jar_name,
         port: server_files::port(path).unwrap_or(25565),
         motd: server_files::motd(path),
+        gamemode: server_files::load_properties(path).gamemode,
         max_players: server_files::max_players(path).unwrap_or(20),
         world_bytes: crate::worlds::find_worlds(path)
             .iter()
@@ -593,8 +604,24 @@ pub fn import_server(
             req.path.display()
         ));
     }
+    // A folder already linked into this workspace must not be registered a
+    // second time under a new slug (two cards for one server).
+    if let Some(existing) = index
+        .servers
+        .iter()
+        .find(|e| !e.path.as_os_str().is_empty() && same_path(&e.path, &req.path))
+    {
+        return Err(format!(
+            "{} is already registered in this workspace as '{}'.",
+            req.path.display(),
+            existing.name
+        ));
+    }
 
-    let slug = index.unique_slug(&slugify(name));
+    // Skip slugs whose folder still exists: an unlinked managed server keeps
+    // its folder, and a re-import must land somewhere fresh instead of
+    // failing on "already exists" (or merging into the old folder).
+    let slug = index.unique_slug_except(&slugify(name), |s| ws.server_dir(s).exists());
     let mut entry = if req.link {
         ServerEntry::linked(&slug, name, req.path.clone())
     } else {
@@ -1177,6 +1204,58 @@ mod tests {
         assert_eq!(index.unique_slug("Survival"), "survival-2");
         index.upsert(ServerEntry::managed("survival-2", "Survival"));
         assert_eq!(index.unique_slug("Survival"), "survival-3");
+    }
+
+    #[test]
+    fn unique_slug_skips_folders_left_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        let index = WorkspaceIndex::default();
+        // An unlinked managed server keeps its folder: nothing owns the slug
+        // in the index, but the folder still claims it on disk.
+        std::fs::create_dir_all(ws.server_dir("pvptestserver")).unwrap();
+        assert_eq!(
+            index.unique_slug_except("PvPTestServer", |s| ws.server_dir(s).exists()),
+            "pvptestserver-2",
+            "the orphaned folder blocks the base slug"
+        );
+        // Plain unique_slug is index-only on purpose (linked entries).
+        assert_eq!(index.unique_slug("PvPTestServer"), "pvptestserver");
+    }
+
+    #[test]
+    fn reimporting_after_an_unlink_picks_a_free_folder() {
+        let tmp = TempDir::new().unwrap();
+        let dir = server_fixture(tmp.path(), "PvPTestServer", "1.20.4", 132, Some("agent"));
+        let ws = workspace(&tmp);
+        let mut index = WorkspaceIndex::default();
+        let req = ImportRequest {
+            path: dir.clone(),
+            name: "PvPTestServer".into(),
+            link: false,
+        };
+
+        let first = import_server(&ws, &mut index, &req, &roomy_limits()).expect("first import");
+        assert_eq!(first.slug, "pvptestserver");
+
+        // Unlink: the entry goes away, the files stay.
+        index.remove(&first.slug);
+
+        // Importing the same server again must not collide with the folder
+        // the unlink left behind — it lands one suffix further along.
+        let second = import_server(&ws, &mut index, &req, &roomy_limits()).expect("re-import");
+        assert_eq!(second.slug, "pvptestserver-2");
+        let old = ws.server_dir("pvptestserver");
+        let new = ws.server_dir("pvptestserver-2");
+        assert!(
+            old.join("world/level.dat").is_file(),
+            "the unlinked folder is untouched"
+        );
+        assert_eq!(
+            fs::read(new.join("world/level.dat")).unwrap(),
+            b"level",
+            "the re-import copied the folder into the free slug"
+        );
     }
 
     #[test]
@@ -1893,6 +1972,26 @@ mod tests {
         assert!(!ws.cache_dir().exists(), "link seeds no cache");
         assert!(!ws.tools_dir().exists(), "link touches no shared tools");
         assert!(dir.join("world/level.dat").is_file(), "source untouched");
+
+        // The registration is persisted: a reload from disk sees it.
+        let reloaded = WorkspaceIndex::load(&ws.path);
+        assert_eq!(reloaded.servers, vec![entry]);
+
+        // Linking the same folder again is refused instead of adding a
+        // second card for one server.
+        let err = import_server(
+            &ws,
+            &mut index,
+            &ImportRequest {
+                path: dir.clone(),
+                name: "Again".into(),
+                link: true,
+            },
+            &roomy_limits(),
+        )
+        .unwrap_err();
+        assert!(err.contains("already registered"), "{err}");
+        assert_eq!(index.servers.len(), 1);
     }
 
     #[test]

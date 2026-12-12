@@ -60,8 +60,13 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
 
 /// Fixed project-card height. Every line inside truncates instead of
-/// wrapping, so one number keeps the grid's rows aligned.
-const CARD_HEIGHT: f32 = 280.0;
+/// wrapping, so one number keeps the grid's rows aligned. Sized so the
+/// footer buttons land inside the border at the app's theme metrics.
+const CARD_HEIGHT: f32 = 320.0;
+
+/// How long the Workspace Backups Refresh button shows its spinner while the
+/// snapshots are re-scanned (the scan itself is synchronous and instant).
+const REFRESH_FEEDBACK: std::time::Duration = std::time::Duration::from_millis(450);
 
 // ---------------------------------------------------------------------------
 // Tabs
@@ -98,6 +103,18 @@ impl HubTab {
             HubTab::Tunnels => "Playit Tunnels",
             HubTab::Backups => "Workspace Backups",
             HubTab::Settings => "App Settings",
+        }
+    }
+
+    /// The vector glyph drawn left of this tab's sidebar row.
+    fn nav_icon(self) -> icons::NavIcon {
+        match self {
+            HubTab::Projects => icons::NavIcon::Grid,
+            HubTab::Migration => icons::NavIcon::ImportFolder,
+            HubTab::Runtimes => icons::NavIcon::Terminal,
+            HubTab::Tunnels => icons::NavIcon::Globe,
+            HubTab::Backups => icons::NavIcon::SnapshotClock,
+            HubTab::Settings => icons::NavIcon::Sliders,
         }
     }
 
@@ -169,7 +186,7 @@ impl Card {
             port: entry.port,
             playit: entry.playit,
             tunnel: playit.address.unwrap_or_default(),
-            directory,
+            directory: win_path(&directory),
             last_active: entry.last_active,
             icon: icons::normalize(&entry.icon),
         }
@@ -248,6 +265,8 @@ pub enum Action {
     Focus(String),
     /// Show the server's folder in the OS file manager.
     Reveal(String),
+    /// Show an arbitrary folder in the OS file manager (e.g. `tools/`).
+    RevealPath(String),
     Start(String),
     Stop(String),
     Unlink(String),
@@ -270,6 +289,8 @@ pub enum Action {
     Migrate(ImportRequest),
     /// Global Java Runtimes: fetch + unpack one Temurin JDK.
     DownloadJdk(u32),
+    /// Global Java Runtimes: abort the in-flight JDK download.
+    CancelJdk(u32),
     /// Global Java Runtimes: drop the managed `runtimes/jdk-<major>/`.
     RemoveJdk(u32),
     /// Playit Tunnels: toggle one server's agent on its next start.
@@ -543,6 +564,11 @@ pub struct HubState {
     pub cards: Vec<Card>,
     /// Card-menu choice awaiting a yes/no confirmation.
     pub pending: Option<Pending>,
+    /// The `•••` popup currently open (slug), dismissed by click-away.
+    pub card_menu: Option<String>,
+    /// Transient confirmation toast: (message, expiry instant). Rendered as
+    /// a floating bottom-right overlay.
+    pub toast: Option<(String, std::time::Instant)>,
     /// The inline Create Server panel (fields, fetches, job state).
     pub create: CreatePanel,
     /// The Migration Assistant pane.
@@ -551,6 +577,8 @@ pub struct HubState {
     pub runtimes: RuntimesPane,
     /// Workspace snapshot rows (`None` until the pane is first opened).
     pub backups: Option<Vec<BackupRow>>,
+    /// Deadline for the Backups pane's Refresh spinner (set on click).
+    pub backups_refresh_until: Option<std::time::Instant>,
     /// The App Settings pane.
     pub settings: SettingsPane,
     /// Edition limits; the free build caps the workspace at one server.
@@ -578,10 +606,13 @@ impl Default for HubState {
             usage: WorkspaceUsage::default(),
             cards: Vec::new(),
             pending: None,
+            card_menu: None,
+            toast: None,
             create: CreatePanel::default(),
             migration: MigrationPanel::default(),
             runtimes: RuntimesPane::default(),
             backups: None,
+            backups_refresh_until: None,
             settings: SettingsPane::default(),
             limits: PlanLimits::free(),
             playit_installed: false,
@@ -618,6 +649,15 @@ impl HubState {
     pub fn is_focused(&self, slug: &str) -> bool {
         self.focused.as_deref() == Some(slug)
     }
+
+    /// Queue a brief bottom-right toast (e.g. "Copied folder path"); the
+    /// newest message wins.
+    pub fn toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((
+            message.into(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        ));
+    }
 }
 
 impl HubState {
@@ -640,13 +680,19 @@ impl HubState {
             })
             .collect();
 
-        // A workspace switch invalidates any in-flight confirmation.
+        // A workspace switch invalidates any in-flight confirmation and
+        // leaves any open card menu pointing at nothing.
         if let Some(pending) = &self.pending {
             let slug = match pending {
                 Pending::Unlink(s) | Pending::Delete(s) => s,
             };
             if !self.cards.iter().any(|c| &c.slug == slug) {
                 self.pending = None;
+            }
+        }
+        if let Some(slug) = &self.card_menu {
+            if !self.cards.iter().any(|c| &c.slug == slug) {
+                self.card_menu = None;
             }
         }
     }
@@ -716,10 +762,10 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
     let mut action = None;
 
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        brand_mark(ui, 30.0);
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
+    // Brand header: typography only, left-aligned with the nav labels (12px).
+    Frame::new()
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
             ui.label(
                 RichText::new("mc-supervisor")
                     .size(15.0)
@@ -733,7 +779,6 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
                     .color(TEXT_DIM),
             );
         });
-    });
     ui.add_space(16.0);
 
     ui.label(
@@ -775,8 +820,14 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
         } else {
             TEXT_MUTED
         };
+        // 14×14 vector glyph, vertically centred in the row, then the label.
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
+            egui::vec2(14.0, 14.0),
+        );
+        icons::nav(ui.painter(), icon_rect, tab.nav_icon(), color);
         ui.painter().text(
-            rect.left_center() + egui::vec2(12.0, 0.0),
+            rect.left_center() + egui::vec2(33.0, 0.0),
             egui::Align2::LEFT_CENTER,
             tab.label(),
             egui::FontId::proportional(13.0),
@@ -787,12 +838,17 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
         }
     }
 
-    // Push the pinned card to the bottom of the rail.
-    ui.add_space(ui.available_height().max(8.0));
-
-    workspace_root_card(ui, state);
-
-    ui.horizontal(|ui| {
+    // Pin the bottom block (version row + Workspace Root card) to the bottom
+    // of the rail. A bottom-up layout inside the remaining space keeps it
+    // above the 12px bottom margin instead of pushing it off-screen and
+    // clipping it at the window edge.
+    let remaining = ui.available_rect_before_wrap();
+    let mut bottom = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(remaining)
+            .layout(egui::Layout::bottom_up(egui::Align::Min)),
+    );
+    bottom.horizontal(|ui| {
         ui.label(
             RichText::new(env!("CARGO_PKG_VERSION"))
                 .monospace()
@@ -812,6 +868,7 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
             }
         });
     });
+    workspace_root_card(&mut bottom, state);
 
     action
 }
@@ -830,7 +887,7 @@ fn workspace_root_card(ui: &mut egui::Ui, state: &HubState) {
     } else {
         state.workspace.name.clone()
     };
-    let path = state.workspace.path.to_string_lossy().into_owned();
+    let path = win_path(&state.workspace.path.to_string_lossy());
     let count = state.usage.server_count;
 
     Frame::new()
@@ -882,41 +939,6 @@ fn workspace_root_card(ui: &mut egui::Ui, state: &HubState) {
         });
 }
 
-/// The two-tone diamond mark the prototype uses as the app logo.
-fn brand_mark(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), CARD);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, CARD_BORDER),
-        egui::StrokeKind::Middle,
-    );
-
-    let c = rect.center();
-    let r = size * 0.30;
-    let diamond = |p: egui::Pos2, half: f32| {
-        vec![
-            p + egui::vec2(0.0, -half),
-            p + egui::vec2(half, 0.0),
-            p + egui::vec2(0.0, half),
-            p + egui::vec2(-half, 0.0),
-        ]
-    };
-    painter.add(egui::Shape::convex_polygon(
-        diamond(c, r),
-        Color32::TRANSPARENT,
-        Stroke::new(1.6, TEAL),
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        diamond(c, r * 0.55),
-        Color32::TRANSPARENT,
-        Stroke::new(1.4, SKY.gamma_multiply(0.85)),
-    ));
-    painter.circle_filled(c, size * 0.075, EMERALD);
-}
-
 // ---------------------------------------------------------------------------
 // Projects screen
 // ---------------------------------------------------------------------------
@@ -937,8 +959,8 @@ pub fn projects(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 limit_banner(ui, state);
             }
             ui.add_space(16.0);
-            filter_row(ui, state);
-            ui.add_space(18.0);
+            let _ = filter_row(ui, state);
+            ui.add_space(16.0);
 
             if let Some(pending) = state.pending.clone() {
                 confirm_card(ui, &pending, state, &mut actions);
@@ -954,7 +976,50 @@ pub fn projects(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
             ui.add_space(16.0);
         });
 
+    toast_ui(ui, state);
     actions
+}
+
+/// Transient confirmation toast (e.g. "Copied …"), floating over the
+/// bottom-right corner so it never pushes the pane's layout around. The ×
+/// dismisses it immediately and the 5 s deadline expires it otherwise.
+fn toast_ui(ui: &mut egui::Ui, state: &mut HubState) {
+    let Some((message, expiry)) = state.toast.clone() else {
+        return;
+    };
+    if std::time::Instant::now() >= expiry {
+        state.toast = None;
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(250));
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::unique("hub-toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(380.0);
+            Frame::new()
+                .fill(Color32::from_rgb(21, 28, 39)) // #151C27
+                .stroke(Stroke::new(1.0, Color32::from_rgb(42, 53, 70))) // #2A3546
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("✓").size(12.5).strong().color(EMERALD));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new(message).size(12.5).color(TEXT)).wrap());
+                });
+        });
+    if dismiss {
+        state.toast = None;
+    }
 }
 
 fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
@@ -999,7 +1064,7 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
                     egui::Button::new(
                         RichText::new("Import Existing Folder…")
                             .size(13.0)
-                            .color(TEXT),
+                            .color(if cap { TEXT_DIM } else { TEXT }),
                     )
                     .fill(CARD)
                     .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -1016,10 +1081,20 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
 
             ui.add_space(8.0);
 
+            // At the edition cap both create paths are disabled with muted
+            // styling so the Free-Edition limit reads at a glance.
+            let mut create_label = RichText::new("+ Create Server").size(13.0).strong();
+            if cap {
+                create_label = create_label.color(TEXT_DIM);
+            }
             let create = ui.add_enabled(
                 !cap,
-                egui::Button::new(RichText::new("+ Create Server").size(13.0).strong())
-                    .fill(EMERALD)
+                egui::Button::new(create_label)
+                    .fill(if cap {
+                        EMERALD.gamma_multiply(0.35)
+                    } else {
+                        EMERALD
+                    })
                     .stroke(Stroke::new(1.0, EMERALD.gamma_multiply(0.5)))
                     .corner_radius(CornerRadius::same(10)),
             );
@@ -1084,7 +1159,7 @@ fn workspace_menu(
                         ui.painter().text(
                             rect.left_center() + egui::vec2(8.0, 9.0),
                             egui::Align2::LEFT_CENTER,
-                            ws.path.to_string_lossy().into_owned(),
+                            win_path(&ws.path.to_string_lossy()),
                             egui::FontId::monospace(9.5),
                             TEXT_DIM,
                         );
@@ -1166,61 +1241,73 @@ fn limit_banner(ui: &mut egui::Ui, state: &HubState) {
         });
 }
 
-fn filter_row(ui: &mut egui::Ui, state: &mut HubState) {
+/// Search box + stats pill. Both are pinned to the identical outer size
+/// (equal width, 36px height) on one baseline, so their borders share the
+/// exact top and bottom `y` at any window width. Returns both responses for
+/// layout assertions.
+fn filter_row(ui: &mut egui::Ui, state: &mut HubState) -> (egui::Response, egui::Response) {
     let counts = state.counts();
 
-    ui.horizontal(|ui| {
-        let search = egui::TextEdit::singleline(&mut state.search)
-            .hint_text("Search servers…")
-            .desired_width(300.0)
-            .margin(Margin::symmetric(12, 7));
-        let _ = ui.add(search);
+    const ROW_H: f32 = 36.0;
+    const GAP: f32 = 10.0;
+    // Equal split of the row: the pill follows the search box width so the
+    // two stay the same size and level at every window width.
+    let w = ((ui.available_width() - GAP) / 2.0).max(160.0);
 
-        ui.add_space(10.0);
+    // Bounded to one 36px row: `horizontal_centered` allocates the full
+    // remaining pane height and drops a giant vertical spacer in its place.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut state.search)
+                    .hint_text("Search servers…")
+                    .desired_width(w)
+                    .margin(Margin::symmetric(12, 8))
+                    .min_size(egui::vec2(w, ROW_H)),
+            );
 
-        // `N Servers • X Online • Y Managed • Z Linked`
-        Frame::new()
-            .fill(CARD)
-            .stroke(Stroke::new(1.0, CARD_BORDER))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 7))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} Servers", counts.servers))
-                            .size(12.0)
-                            .color(TEXT),
-                    );
-                    dot(ui, TEXT_DIM);
-                    if counts.online > 0 {
-                        ui.label(
-                            RichText::new(format!("{} Online", counts.online))
-                                .size(12.0)
-                                .strong()
-                                .color(EMERALD),
-                        );
-                    } else {
-                        ui.label(RichText::new("0 Online").size(12.0).color(TEXT_MUTED));
-                    }
-                    dot(ui, TEXT_DIM);
-                    ui.label(
-                        RichText::new(format!("{} Managed", counts.managed))
-                            .size(12.0)
-                            .color(TEXT),
-                    );
-                    dot(ui, TEXT_DIM);
-                    ui.label(
-                        RichText::new(format!("{} Linked", counts.linked))
-                            .size(12.0)
-                            .color(TEXT),
-                    );
-                });
-            });
-    });
-}
+            ui.add_space(GAP);
 
-fn dot(ui: &mut egui::Ui, color: Color32) {
-    ui.label(RichText::new("•").size(12.0).color(color));
+            // `N Servers • X Online • Y Managed • Z Linked`, painted at an
+            // exact size: an inner widget row would let theme metrics
+            // (interact_size) inflate the plate off the shared baseline.
+            let (rect, pill) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(10), CARD);
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::same(10),
+                Stroke::new(1.0, CARD_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let seg = |color| egui::text::TextFormat {
+                font_id: egui::FontId::proportional(12.0),
+                color,
+                ..Default::default()
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&format!("{} Servers", counts.servers), 0.0, seg(TEXT));
+            job.append(" • ", 0.0, seg(TEXT_DIM));
+            if counts.online > 0 {
+                job.append(&format!("{} Online", counts.online), 0.0, seg(EMERALD));
+            } else {
+                job.append("0 Online", 0.0, seg(TEXT_MUTED));
+            }
+            job.append(" • ", 0.0, seg(TEXT_DIM));
+            job.append(&format!("{} Managed", counts.managed), 0.0, seg(TEXT));
+            job.append(" • ", 0.0, seg(TEXT_DIM));
+            job.append(&format!("{} Linked", counts.linked), 0.0, seg(TEXT));
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            // One galley centred on the plate — vertical and horizontal.
+            let pos = rect.center() - galley.size() / 2.0;
+            ui.painter().add(egui::Shape::galley(pos, galley, TEXT));
+
+            (search, pill)
+        },
+    )
+    .inner
 }
 
 /// Yes/no confirmation for Unlink / Delete, shown above the grid.
@@ -1239,14 +1326,27 @@ fn confirm_card(
             ),
             "Unlink",
         ),
-        Pending::Delete(slug) => (
-            "Delete this server?",
-            format!(
-                "The '{slug}' entry and its managed folder are removed from the workspace. \
-                 This cannot be undone."
-            ),
-            "Delete",
-        ),
+        Pending::Delete(slug) => {
+            // Deleting a *linked* folder only unlinks it — its files live
+            // outside the workspace and are never touched.
+            let linked = state
+                .cards
+                .iter()
+                .find(|c| &c.slug == slug)
+                .is_some_and(|c| !c.managed());
+            let body = if linked {
+                format!(
+                    "'{slug}' is a linked external folder, so its files are kept: \
+                     deleting here only unlinks it from the workspace."
+                )
+            } else {
+                format!(
+                    "The '{slug}' entry and its managed folder are removed from the \
+                     workspace. This cannot be undone."
+                )
+            };
+            ("Delete this server?", body, "Delete")
+        }
     };
 
     let mut confirmed = false;
@@ -1365,7 +1465,7 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     );
                     let dir = state.create.target_dir(&state.workspace);
                     ui.label(
-                        RichText::new(dir.display().to_string())
+                        RichText::new(win_path(&dir.display().to_string()))
                             .size(11.5)
                             .color(TEXT_DIM),
                     );
@@ -1721,13 +1821,22 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action
                             .color(TEXT_MUTED),
                     );
                     ui.add_space(16.0);
+                    let cap = state.at_cap();
+                    let mut create_label = RichText::new("+ Create Server").size(13.0).strong();
+                    if cap {
+                        create_label = create_label.color(TEXT_DIM);
+                    }
                     let create = ui.add_enabled(
-                        !state.at_cap(),
-                        egui::Button::new(RichText::new("+ Create Server").size(13.0).strong())
-                            .fill(EMERALD)
+                        !cap,
+                        egui::Button::new(create_label)
+                            .fill(if cap {
+                                EMERALD.gamma_multiply(0.35)
+                            } else {
+                                EMERALD
+                            })
                             .corner_radius(CornerRadius::same(10)),
                     );
-                    if state.at_cap() {
+                    if cap {
                         create.on_hover_text(cap_hint());
                     } else if create.clicked() {
                         actions.push(Action::OpenCreate);
@@ -1765,8 +1874,9 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action
 /// edition cap holds: the tile stays visible (it explains the limit) but
 /// never fires.
 fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
+    // Same fixed height as every server card so a row never mismatches.
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 268.0),
+        egui::vec2(ui.available_width(), CARD_HEIGHT),
         egui::Sense::click(),
     );
     let painter = ui.painter_at(rect);
@@ -1782,19 +1892,26 @@ fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
         Color32::from_rgb(42, 55, 74)
     };
     painter.rect_filled(rect, CornerRadius::same(16), fill);
-    // Dashed border: four sides of short segments.
-    dashed_border(&painter, rect, border, 7.0, 5.0);
+    // Dashed border tracing the same rounded shape as the fill.
+    dashed_border(&painter, rect, 16.0, border, 7.0, 5.0);
 
     let mut body = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink(20.0))
+            // 20px sides/top, 14px bottom: the bottom-pinned button keeps
+            // clear of the dashed border.
+            .max_rect(egui::Rect::from_min_max(
+                rect.min + egui::vec2(20.0, 20.0),
+                rect.max - egui::vec2(20.0, 14.0),
+            ))
             .layout(egui::Layout::top_down(egui::Align::Center)),
     );
-    body.add_space(18.0);
+    body.add_space(14.0);
 
-    // The glowing "+" disc.
+    // The glowing "+" disc. The allocation is 8px wider than the disc so
+    // the 2px stroke ring can never clip at the edges.
     let disc = egui::vec2(56.0, 56.0);
-    let (disc_rect, _) = body.allocate_exact_size(disc, egui::Sense::hover());
+    let (disc_rect, _) =
+        body.allocate_exact_size(disc + egui::vec2(8.0, 8.0), egui::Sense::hover());
     let dp = body.painter_at(disc_rect);
     dp.circle_filled(disc_rect.center(), disc.x / 2.0, TEAL.gamma_multiply(0.15));
     dp.circle_stroke(disc_rect.center(), disc.x / 2.0, Stroke::new(2.0, TEAL));
@@ -1806,7 +1923,7 @@ fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
         Color32::from_rgb(45, 212, 191),
     );
 
-    body.add_space(14.0);
+    body.add_space(10.0);
     body.label(
         RichText::new("Create Server")
             .size(19.0)
@@ -1818,7 +1935,7 @@ fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
             .size(12.5)
             .color(TEXT_MUTED),
     );
-    body.add_space(14.0);
+    body.add_space(12.0);
 
     body.horizontal_wrapped(|ui| {
         ui.vertical_centered(|ui| {
@@ -1829,18 +1946,25 @@ fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
         });
     });
 
-    body.add_space(18.0);
+    // Pin `+ Start Setup` to the tile bottom (14px inset above).
+    body.add_space((body.available_height() - 34.0).max(0.0));
+    let mut label = RichText::new("+ Start Setup")
+        .size(13.0)
+        .strong()
+        .color(TEXT);
+    if !enabled {
+        label = label.color(TEXT_DIM);
+    }
     let button = body.add_enabled(
         enabled,
-        egui::Button::new(
-            RichText::new("+ Start Setup")
-                .size(13.0)
-                .strong()
-                .color(TEXT),
-        )
-        .fill(CARD_HOVER)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(47, 61, 82)))
-        .corner_radius(CornerRadius::same(10)),
+        egui::Button::new(label)
+            .fill(if enabled {
+                CARD_HOVER
+            } else {
+                CARD_HOVER.gamma_multiply(0.7)
+            })
+            .stroke(Stroke::new(1.0, Color32::from_rgb(47, 61, 82)))
+            .corner_radius(CornerRadius::same(10)),
     );
     let clicked = button.clicked();
     button.on_hover_text(if enabled {
@@ -1902,7 +2026,14 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
 
     let mut body = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink(20.0))
+            // 20px sides/top. The bottom stops 52px above the border: the
+            // footer buttons below get their own pinned strip (34px row +
+            // 8px gap + 10px inner margin), so the body can never push them
+            // out of the card however the text lines wrap.
+            .max_rect(egui::Rect::from_min_max(
+                rect.min + egui::vec2(20.0, 20.0),
+                rect.max - egui::vec2(20.0, 52.0),
+            ))
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
     let ui = &mut body;
@@ -1940,10 +2071,13 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
 
     ui.add_space(14.0);
     ui.add(egui::Label::new(RichText::new(&card.name).size(17.0).strong().color(TEXT)).truncate());
-    ui.label(
-        RichText::new(card.version_line())
-            .size(12.5)
-            .color(TEXT_MUTED),
+    ui.add(
+        egui::Label::new(
+            RichText::new(card.version_line())
+                .size(12.5)
+                .color(TEXT_MUTED),
+        )
+        .truncate(),
     );
 
     ui.add_space(12.0);
@@ -1972,7 +2106,7 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
     } else {
         (network, TEXT_MUTED)
     };
-    ui.label(RichText::new(network).size(12.0).color(tint));
+    ui.add(egui::Label::new(RichText::new(network).size(12.0).color(tint)).truncate());
 
     ui.add(
         egui::Label::new(
@@ -1984,64 +2118,76 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
         .truncate(),
     );
     let last = relative_time(card.last_active);
-    ui.label(
-        RichText::new(format!("Last Active: {last}"))
-            .size(12.0)
-            .color(if online {
-                Color32::from_rgb(167, 243, 208)
-            } else {
-                TEXT_MUTED
-            }),
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("Last Active: {last}"))
+                .size(12.0)
+                .color(if online {
+                    Color32::from_rgb(167, 243, 208)
+                } else {
+                    TEXT_MUTED
+                }),
+        )
+        .truncate(),
     );
 
-    ui.add_space(16.0);
-
-    // Footer: Open Dashboard + overflow menu.
-    ui.horizontal(|ui| {
-        let open_label = if online {
-            RichText::new("Open Dashboard")
-                .size(13.0)
-                .strong()
-                .color(Color32::from_rgb(167, 243, 208))
-        } else {
-            RichText::new("Open Dashboard")
-                .size(13.0)
-                .strong()
-                .color(TEXT)
-        };
-        let open = ui.add_sized(
-            [ui.available_width() - 44.0, 34.0],
-            egui::Button::new(open_label)
-                .fill(if online {
-                    EMERALD.gamma_multiply(0.14)
+    // Footer: Open Dashboard + overflow menu, in their own 34px strip
+    // pinned to the card bottom (8px gap above, 10px inner margin below).
+    // The strip is a sibling of the body, not part of it, so however the
+    // body content wraps the buttons stay inside the border.
+    let mut footer = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + 20.0, rect.max.y - 44.0),
+                rect.max - egui::vec2(20.0, 10.0),
+            ))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let ui = &mut footer;
+    let open_label = if online {
+        RichText::new("Open Dashboard")
+            .size(13.0)
+            .strong()
+            .color(Color32::from_rgb(167, 243, 208))
+    } else {
+        RichText::new("Open Dashboard")
+            .size(13.0)
+            .strong()
+            .color(TEXT)
+    };
+    // 48 = the 40px ••• button + the 8px gap the row layout inserts.
+    let open = ui.add_sized(
+        [ui.available_width() - 48.0, 34.0],
+        egui::Button::new(open_label)
+            .fill(if online {
+                EMERALD.gamma_multiply(0.14)
+            } else {
+                CARD_HOVER
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if online {
+                    EMERALD.gamma_multiply(0.5)
                 } else {
-                    CARD_HOVER
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if online {
-                        EMERALD.gamma_multiply(0.5)
-                    } else {
-                        Color32::from_rgb(43, 55, 73)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(10)),
-        );
-        if open.clicked() {
-            actions.push(Action::Open(card.slug.clone()));
-        }
+                    Color32::from_rgb(43, 55, 73)
+                },
+            ))
+            .corner_radius(CornerRadius::same(10)),
+    );
+    if open.clicked() {
+        actions.push(Action::Open(card.slug.clone()));
+    }
 
-        let menu = ui
-            .add_sized(
-                [40.0, 34.0],
-                egui::Button::new(RichText::new("•••").size(13.0).color(TEXT_MUTED))
-                    .fill(CARD_HOVER)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(43, 55, 73)))
-                    .corner_radius(CornerRadius::same(10)),
-            )
-            .on_hover_text("Server actions");
-        card_menu(ui, &menu, card, state, actions);
-    });
+    let menu = ui
+        .add_sized(
+            [40.0, 34.0],
+            egui::Button::new(RichText::new("•••").size(13.0).color(TEXT_MUTED))
+                .fill(CARD_HOVER)
+                .stroke(Stroke::new(1.0, Color32::from_rgb(43, 55, 73)))
+                .corner_radius(CornerRadius::same(10)),
+        )
+        .on_hover_text("Server actions");
+    card_menu(ui, &menu, card, state, actions);
 
     // A click anywhere on the card body focuses that server; the footer
     // buttons above claimed their own clicks, so this only fires on the
@@ -2051,7 +2197,9 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
     }
 }
 
-/// The `•••` popup: quick start/stop, icon, unlink/delete.
+/// The `•••` popup: open the server folder, copy its path, unlink, or
+/// delete. Stays open across frames (`state.card_menu`) until an item is
+/// picked, a click lands outside, or Escape is pressed.
 fn card_menu(
     ui: &mut egui::Ui,
     button: &egui::Response,
@@ -2059,16 +2207,20 @@ fn card_menu(
     state: &mut HubState,
     actions: &mut Vec<Action>,
 ) {
-    if !button.clicked() && !button.secondary_clicked() {
+    let open = state.card_menu.as_deref() == Some(card.slug.as_str());
+    if button.clicked() || button.secondary_clicked() {
+        state.card_menu = if open { None } else { Some(card.slug.clone()) };
         return;
     }
-    let slug = card.slug.clone();
-    let online = card.online();
-    let managed = card.managed();
+    if !open {
+        return;
+    }
 
-    egui::Area::new(egui::Id::unique(("card-menu", slug.clone())))
+    let slug = card.slug.clone();
+    let mut done: Option<&'static str> = None;
+    let shown = egui::Area::new(egui::Id::unique(("card-menu", slug.clone())))
         .order(egui::Order::Foreground)
-        .fixed_pos(button.rect.left_top() - egui::vec2(0.0, 4.0))
+        .fixed_pos(button.rect.left_bottom() + egui::vec2(0.0, 6.0))
         .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(CARD_HOVER)
@@ -2077,50 +2229,52 @@ fn card_menu(
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_min_width(210.0);
-                    let mut done = None;
-                    menu_item(
-                        ui,
-                        if online {
-                            "Stop Server"
-                        } else {
-                            "Quick Start Server"
-                        },
-                        false,
-                        &mut done,
-                    );
-                    menu_item(ui, "Open Folder", false, &mut done);
-                    menu_item(
-                        ui,
-                        if managed {
-                            "Delete Server"
-                        } else {
-                            "Unlink Folder"
-                        },
-                        true,
-                        &mut done,
-                    );
+                    menu_item(ui, "Open Server Folder", false, &mut done);
+                    menu_item(ui, "Copy Folder Path", false, &mut done);
                     ui.separator();
-                    menu_item(ui, "Cancel", false, &mut done);
-
-                    match done.as_deref() {
-                        Some("Stop Server") => actions.push(Action::Stop(slug.clone())),
-                        Some("Quick Start Server") => actions.push(Action::Start(slug.clone())),
-                        Some("Open Folder") => actions.push(Action::Reveal(slug.clone())),
-                        Some("Delete Server") if managed => {
-                            state.pending = Some(Pending::Delete(slug.clone()));
-                            actions.push(Action::Refresh);
-                        }
-                        Some("Unlink Folder") => {
-                            state.pending = Some(Pending::Unlink(slug.clone()));
-                            actions.push(Action::Refresh);
-                        }
-                        _ => {}
-                    }
+                    menu_item(ui, "Unlink Server", false, &mut done);
+                    menu_item(ui, "Delete Server…", true, &mut done);
                 });
         });
+
+    match done {
+        Some("Open Server Folder") => actions.push(Action::Reveal(slug.clone())),
+        Some("Copy Folder Path") => {
+            // Managed folders resolve under the workspace root; linked ones
+            // are already absolute.
+            let dir = if card.managed() {
+                state.workspace.path.join(&card.directory)
+            } else {
+                PathBuf::from(&card.directory)
+            };
+            let path = win_path(&dir.display().to_string());
+            ui.ctx().copy_text(path.clone());
+            state.toast(format!("Copied {path}"));
+        }
+        // Unlink keeps the files and frees the edition slot; delete goes
+        // through the two-step inline confirmation card.
+        Some("Unlink Server") => actions.push(Action::Unlink(slug.clone())),
+        Some("Delete Server…") => state.pending = Some(Pending::Delete(slug.clone())),
+        _ => {}
+    }
+    if done.is_some() {
+        state.card_menu = None;
+        return;
+    }
+
+    // Outside click or Escape dismisses without acting.
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let inside = match pointer {
+        Some(p) => button.rect.contains(p) || shown.response.rect.contains(p),
+        None => false,
+    };
+    let clicked_outside = ui.input(|i| i.pointer.any_click()) && !inside;
+    if clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.card_menu = None;
+    }
 }
 
-fn menu_item(ui: &mut egui::Ui, label: &str, danger: bool, out: &mut Option<String>) {
+fn menu_item(ui: &mut egui::Ui, label: &'static str, danger: bool, out: &mut Option<&'static str>) {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
     let color = if danger {
@@ -2140,7 +2294,7 @@ fn menu_item(ui: &mut egui::Ui, label: &str, danger: bool, out: &mut Option<Stri
         color,
     );
     if response.clicked() {
-        *out = Some(label.to_string());
+        *out = Some(label);
     }
 }
 
@@ -2160,14 +2314,17 @@ fn pane_title(ui: &mut egui::Ui, tab: HubTab) {
 }
 
 /// A titled pane section card (the Migration pane's numbered steps, the
-/// Settings pane's blocks).
-fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+/// Settings pane's blocks). `width` is the shared outer column width, so
+/// every card in every pane ends on the same right-hand edge.
+fn section(ui: &mut egui::Ui, width: f32, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, CARD_BORDER))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(20))
         .show(ui, |ui| {
+            // 20px margins each side + the 1px hairline.
+            ui.set_width((width - 42.0).max(160.0));
             ui.label(RichText::new(title).size(13.0).strong().color(TEXT));
             ui.add_space(12.0);
             body(ui);
@@ -2175,25 +2332,105 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-/// One labelled fact inside the fingerprint grid.
-fn artifact(ui: &mut egui::Ui, label: &str, value: &str, sub: &str) {
+/// One labelled fact inside the fingerprint grid. `width` is the card's
+/// outer width; every label wraps inside it instead of pushing the card
+/// past the column edge.
+fn artifact(ui: &mut egui::Ui, width: f32, label: &str, value: &str, sub: &str) {
     Frame::new()
         .fill(WELL)
         .stroke(Stroke::new(1.0, CARD_BORDER))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width(230.0);
-            ui.label(
-                RichText::new(label.to_ascii_uppercase())
-                    .size(10.5)
-                    .strong()
-                    .color(TEXT_DIM),
-            );
-            ui.add_space(4.0);
-            ui.label(RichText::new(value).size(13.0).strong().color(TEXT));
-            ui.add_space(2.0);
-            ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
+            // `Frame::show` inherits the caller's layout, and this card is
+            // drawn inside the fingerprint grid's left-to-right cells — pin
+            // the stacked labels to a column.
+            ui.vertical(|ui| {
+                // 12px margins each side + the 1px hairline.
+                ui.set_width((width - 26.0).max(80.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label.to_ascii_uppercase())
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(RichText::new(value).size(13.0).strong().color(TEXT)).wrap(),
+                );
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(TEXT_MUTED)).wrap());
+            });
+        });
+}
+
+/// One migration-strategy card: title + badge line over a wrapped
+/// description, outlined in its accent when selected. `width` is the card's
+/// outer width, so both strategies always end on the same right-hand edge.
+fn strategy_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    selected: bool,
+    title: &str,
+    badge: &str,
+    text: &str,
+    accent: Color32,
+) -> egui::Response {
+    Frame::new()
+        .fill(if selected { CARD_HOVER } else { WELL })
+        .stroke(Stroke::new(
+            if selected { 1.5 } else { 1.0 },
+            if selected { accent } else { CARD_BORDER },
+        ))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            // `Frame::show` inherits the caller's layout, and the two
+            // strategy cards are drawn inside a `ui.horizontal` row — pin
+            // title-over-description to a column.
+            ui.vertical(|ui| {
+                // 16px margins each side + the hairline.
+                ui.set_width((width - 34.0).max(120.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(title).size(14.0).strong().color(TEXT))
+                            .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    pill(ui, badge, accent, WELL, CARD_BORDER);
+                });
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(text).size(11.5).color(TEXT_MUTED)).wrap());
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+}
+
+/// Inline error box: "this folder is not a server" and friends.
+fn error_box(ui: &mut egui::Ui, message: &str) {
+    Frame::new()
+        .fill(Color32::from_rgb(60, 22, 26))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(127, 29, 29)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("✕")
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(248, 113, 113)),
+                );
+                ui.label(
+                    RichText::new(message)
+                        .size(12.0)
+                        .color(Color32::from_rgb(252, 165, 165)),
+                );
+            });
         });
 }
 
@@ -2209,9 +2446,17 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
     egui::ScrollArea::vertical()
         .id_salt("hub-pane-migration")
         .auto_shrink([false, false])
+        // Keep the scrollbar visible: the submit buttons live at the bottom
+        // of step 3, so the affordance to reach them must be obvious.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             pane_title(ui, HubTab::Migration);
-            if state.at_cap() {
+            let card_w = ui.available_width();
+            let capped = state.at_cap();
+            // The cap notice leads the pane until step 3 puts the commit
+            // buttons on screen — then it moves down to stand over them, so
+            // the same banner is never painted twice.
+            if capped && state.migration.scan.is_none() {
                 limit_banner(ui, state);
                 ui.add_space(12.0);
             }
@@ -2225,7 +2470,7 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 .map(|f| f.path().to_path_buf())
                 .filter(|p| !p.as_os_str().is_empty())
             {
-                if !busy {
+                if !busy && !state.at_cap() {
                     state.migration.path = path.to_string_lossy().into_owned();
                     state.migration.scan = None;
                     state.migration.error.clear();
@@ -2234,45 +2479,80 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 }
             }
 
-            section(ui, "1. Select or Test an Existing Server Folder", |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.migration.path)
-                                .hint_text("C:\\Servers\\MyOldServer")
-                                .desired_width(380.0),
-                        );
-                    });
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Browse…"))
-                        .clicked()
-                    {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            state.migration.path = folder.to_string_lossy().into_owned();
-                            state.migration.scan = None;
-                            state.migration.error.clear();
+            // At the edition cap nothing can be brought in, so the whole
+            // input row is disabled with the reason attached.
+            let input_on = !busy && !capped;
+            let cap_why = cap_hint();
+
+            section(
+                ui,
+                card_w,
+                "1. Select or Test an Existing Server Folder",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let input = ui.add_enabled_ui(input_on, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.migration.path)
+                                    .hint_text("C:\\Servers\\MyOldServer")
+                                    .desired_width(380.0),
+                            )
+                        });
+                        if capped {
+                            input.response.on_hover_text(cap_why);
                         }
-                    }
-                    let scan_ready = !busy && !state.migration.path.trim().is_empty();
-                    if ui
-                        .add_enabled(scan_ready, egui::Button::new("Scan Folder"))
-                        .clicked()
-                    {
-                        state.migration.scanning = true;
-                        state.migration.error.clear();
-                        actions.push(Action::ScanFolder(state.migration.path.trim().to_string()));
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Or drag & drop a server folder anywhere on this pane.")
-                        .size(11.0)
-                        .color(TEXT_DIM),
-                );
-            });
+                        let browse = ui
+                            .add_enabled(input_on, egui::Button::new("Browse…"))
+                            .on_hover_text(if capped {
+                                cap_why
+                            } else {
+                                "Pick a server folder to scan"
+                            });
+                        if browse.clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                state.migration.path = folder.to_string_lossy().into_owned();
+                                state.migration.scan = None;
+                                state.migration.error.clear();
+                                // Picking a folder scans it immediately, exactly
+                                // like dropping one on the pane.
+                                state.migration.scanning = true;
+                                actions.push(Action::ScanFolder(
+                                    state.migration.path.trim().to_string(),
+                                ));
+                            }
+                        }
+                        let scan_ready = input_on && !state.migration.path.trim().is_empty();
+                        let scan = ui
+                            .add_enabled(scan_ready, egui::Button::new("Scan Folder"))
+                            .on_hover_text(if capped {
+                                cap_why
+                            } else {
+                                "Fingerprint the folder's server artifacts"
+                            });
+                        if scan.clicked() {
+                            state.migration.scanning = true;
+                            state.migration.error.clear();
+                            actions
+                                .push(Action::ScanFolder(state.migration.path.trim().to_string()));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Or drag & drop a server folder anywhere on this pane.")
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                },
+            );
+
+            // A failed scan renders as a visible inline error box right
+            // below the input card.
+            if state.migration.scan.is_none() && !state.migration.error.is_empty() {
+                ui.add_space(8.0);
+                error_box(ui, &state.migration.error);
+            }
 
             if let Some(scan) = &state.migration.scan {
-                section(ui, "2. Auto-Detected Server Artifacts", |ui| {
+                section(ui, card_w, "2. Auto-Detected Server Artifacts", |ui| {
                     ui.horizontal(|ui| {
                         pill(
                             ui,
@@ -2305,27 +2585,44 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     let playit_sub = scan
                         .playit_binary
                         .as_ref()
-                        .map(|p| p.display().to_string())
+                        .map(|p| win_path(&p.display().to_string()))
                         .unwrap_or_else(|| "—".to_string());
-                    ui.horizontal_wrapped(|ui| {
-                        artifact(ui, "Engine & Build", &build_line, &java_line);
-                        artifact(
-                            ui,
-                            "World & Plugins",
-                            &format!("{} World", bytes_label(scan.world_bytes)),
-                            &format!("{} JARs in plugins/", scan.plugins.len()),
-                        );
-                        artifact(
-                            ui,
-                            "server.properties",
-                            &format!("Port {}", scan.port),
-                            eula_line,
-                        );
-                        artifact(ui, "Playit.gg Agent", playit_value, &playit_sub);
-                    });
+                    let world_value = if scan.world_bytes > 0 {
+                        format!("world/ • {}", bytes_label(scan.world_bytes))
+                    } else {
+                        "No world/ data".to_string()
+                    };
+                    // Four artifacts in a true 2×2 grid: each column is
+                    // exactly `col_w` wide, so PLAYIT.GG can never clip past
+                    // the right edge (1100–1440px window widths included).
+                    let inner_w = ui.available_width();
+                    let col_w = ((inner_w - 12.0) / 2.0).max(220.0);
+                    egui::Grid::new("migration-artifacts")
+                        .num_columns(2)
+                        .spacing([10.0, 10.0])
+                        .show(ui, |ui| {
+                            artifact(ui, col_w, "Engine & Build", &build_line, &java_line);
+                            artifact(
+                                ui,
+                                col_w,
+                                "server.properties",
+                                &format!("Port {} • {}", scan.port, scan.gamemode),
+                                &format!("Max players {} • {eula_line}", scan.max_players),
+                            );
+                            ui.end_row();
+                            artifact(
+                                ui,
+                                col_w,
+                                "World & Plugins",
+                                &world_value,
+                                &format!("{} JARs in plugins/", scan.plugins.len()),
+                            );
+                            artifact(ui, col_w, "Playit.gg Agent", playit_value, &playit_sub);
+                            ui.end_row();
+                        });
                 });
 
-                section(ui, "3. Choose Migration Strategy", |ui| {
+                section(ui, card_w, "3. Choose Migration Strategy", |ui| {
                     let (import_title, import_badge, import_text) = (
                         "Import into Workspace",
                         "Recommended",
@@ -2340,47 +2637,38 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                          Folder without duplicating multi-GB worlds, while still \
                          sharing workspace JDKs and JAR cache.",
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        for (selected, title, badge, text, stroke) in [
-                            (
-                                state.migration.import,
-                                import_title,
-                                import_badge,
-                                import_text,
-                                TEAL,
-                            ),
-                            (
-                                !state.migration.import,
-                                link_title,
-                                link_badge,
-                                link_text,
-                                AMBER,
-                            ),
-                        ] {
-                            let width = if selected { 1.5 } else { 1.0 };
-                            let color = if selected { stroke } else { CARD_BORDER };
-                            let frame = Frame::new()
-                                .fill(if selected { CARD_HOVER } else { WELL })
-                                .stroke(Stroke::new(width, color))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::same(16))
-                                .show(ui, |ui| {
-                                    ui.set_width(360.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(title).size(14.0).strong().color(TEXT),
-                                        );
-                                        ui.add_space(8.0);
-                                        pill(ui, badge, stroke, WELL, CARD_BORDER);
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new(text).size(11.5).color(TEXT_MUTED));
-                                });
-                            if frame.response.interact(egui::Sense::click()).clicked() && !busy {
-                                state.migration.import = title == import_title;
+                    // Two strategy cards share the row at strictly `col_w`
+                    // each; below 540px inner width they stack so the
+                    // wrapped descriptions never clip off the right edge.
+                    let inner_w = ui.available_width();
+                    let stacked = inner_w < 540.0;
+                    let col_w = ((inner_w - 12.0) / 2.0).max(220.0);
+                    let width = if stacked { inner_w } else { col_w };
+                    let strategies = [
+                        (true, import_title, import_badge, import_text, TEAL),
+                        (false, link_title, link_badge, link_text, AMBER),
+                    ];
+                    let mut draw =
+                        |ui: &mut egui::Ui, strategy: &(bool, &str, &str, &str, Color32)| {
+                            let (import, title, badge, text, accent) = *strategy;
+                            let selected = state.migration.import == import;
+                            let card =
+                                strategy_card(ui, width, selected, title, badge, text, accent);
+                            if card.clicked() && !busy {
+                                state.migration.import = import;
                             }
-                        }
-                    });
+                        };
+                    if stacked {
+                        draw(ui, &strategies[0]);
+                        ui.add_space(10.0);
+                        draw(ui, &strategies[1]);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            draw(ui, &strategies[0]);
+                            draw(ui, &strategies[1]);
+                        });
+                    }
 
                     if !state.migration.error.is_empty() {
                         ui.add_space(6.0);
@@ -2398,19 +2686,64 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     }
 
                     ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if state.migration.import {
-                            "Import Server into Workspace"
-                        } else {
-                            "Link External Folder"
-                        };
-                        let submit = ui.add_enabled(
-                            !busy,
-                            egui::Button::new(RichText::new(label).size(13.0).strong())
+                    if capped {
+                        limit_banner(ui, state);
+                        ui.add_space(8.0);
+                    }
+                    // Two explicit submit paths: the chosen strategy is set
+                    // by the button itself, so both always work.
+                    ui.horizontal_wrapped(|ui| {
+                        let import = ui
+                            .add_enabled(
+                                !busy && !capped,
+                                egui::Button::new(
+                                    RichText::new("Import into Workspace")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if busy || capped { TEXT_DIM } else { TEXT }),
+                                )
                                 .fill(TEAL)
                                 .corner_radius(CornerRadius::same(10)),
-                        );
-                        if submit.clicked() {
+                            )
+                            .on_hover_text(if capped {
+                                cap_why
+                            } else {
+                                "Copy the server into this workspace's servers/ folder"
+                            });
+                        if import.clicked() {
+                            state.migration.import = true;
+                            match state.migration.request(state.cards.len(), &state.limits) {
+                                Ok(request) => {
+                                    state.migration.busy = true;
+                                    state.migration.error.clear();
+                                    actions.push(Action::Migrate(request));
+                                }
+                                Err(e) => state.migration.error = e,
+                            }
+                        }
+
+                        ui.add_space(8.0);
+
+                        let link = ui
+                            .add_enabled(
+                                !busy && !capped,
+                                egui::Button::new(
+                                    RichText::new("Link In-Place")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if busy || capped { TEXT_DIM } else { TEXT }),
+                                )
+                                .fill(CARD_HOVER)
+                                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text(if capped {
+                                cap_why
+                            } else {
+                                "Register the folder where it is, without copying files"
+                            });
+                        if link.clicked() {
+                            state.migration.import = false;
                             match state.migration.request(state.cards.len(), &state.limits) {
                                 Ok(request) => {
                                     state.migration.busy = true;
@@ -2440,6 +2773,11 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .show(ui, |ui| {
             pane_title(ui, HubTab::Runtimes);
 
+            // Every runtime card shares one width — the full pane width —
+            // so the cards read as one uniform stack stretching across the
+            // pane and using up all available space.
+            let card_w = ui.available_width();
+
             for row in &state.runtimes.rows {
                 Frame::new()
                     .fill(CARD)
@@ -2447,7 +2785,8 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.set_width(card_w - 32.0);
+                        ui.horizontal(|ui| {
                             Frame::new()
                                 .fill(WELL)
                                 .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -2462,84 +2801,155 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                     );
                                 });
                             ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Eclipse Temurin {}", row.major))
-                                        .size(14.0)
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                                let hint = row
-                                    .java_exe
-                                    .clone()
-                                    .unwrap_or_else(|| {
-                                        state
-                                            .workspace
-                                            .runtimes_dir()
-                                            .join(format!("jdk-{}/bin/java", row.major))
-                                    })
-                                    .display()
-                                    .to_string();
-                                ui.label(RichText::new(hint).size(11.0).color(TEXT_DIM));
-                            });
-                            ui.add_space(20.0);
-                            if row.installed {
-                                pill(
-                                    ui,
-                                    &format!("✓ Installed • {}", bytes_label(row.bytes)),
-                                    EMERALD,
-                                    Color32::from_rgb(6, 46, 34),
-                                    Color32::from_rgb(16, 110, 78),
-                                );
-                            } else {
-                                pill(ui, "Not Installed", TEXT_MUTED, WELL, CARD_BORDER);
-                            }
-                            ui.add_space(12.0);
-                            if state.runtimes.busy_major == Some(row.major) {
-                                let (done, total) = state.runtimes.progress;
-                                let (text, fraction) = match total {
-                                    Some(t) if t > 0 => (
-                                        format!(
-                                            "Downloading… {} / {}",
-                                            bytes_label(done),
-                                            bytes_label(t)
-                                        ),
-                                        done as f32 / t as f32,
-                                    ),
-                                    _ => (format!("Downloading… {}", bytes_label(done)), 0.0),
-                                };
-                                ui.add(
-                                    egui::ProgressBar::new(fraction)
-                                        .animate(true)
-                                        .text(text)
-                                        .desired_width(220.0),
-                                );
-                            } else if row.installed {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Remove").size(12.0))
-                                            .corner_radius(CornerRadius::same(10)),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(Action::RemoveJdk(row.major));
-                                }
-                            } else {
-                                let free = state.runtimes.busy_major.is_none();
-                                if ui
-                                    .add_enabled(
-                                        free,
-                                        egui::Button::new(
-                                            RichText::new("Download Temurin").size(12.0).strong(),
+
+                            // Left column: name + resolved java path, given
+                            // only the width the action column leaves free.
+                            // Both lines truncate so the row stays one row.
+                            // 68 Cancel + 8 + 112 readout + 8 + 160 bar, all fixed.
+                            let action_width = 360.0;
+                            let text_width = (ui.available_width() - action_width - 8.0).max(120.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_width, 40.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Eclipse Temurin {}", row.major))
+                                                .size(14.0)
+                                                .strong()
+                                                .color(TEXT),
                                         )
-                                        .fill(TEAL)
-                                        .corner_radius(CornerRadius::same(10)),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(Action::DownloadJdk(row.major));
-                                }
-                            }
+                                        .truncate(),
+                                    );
+                                    let hint = win_path(
+                                        &row.java_exe
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                state
+                                                    .workspace
+                                                    .runtimes_dir()
+                                                    .join(format!("jdk-{}/bin/java", row.major))
+                                            })
+                                            .display()
+                                            .to_string(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(hint).size(11.0).color(TEXT_DIM),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            // Right-hand action column. While downloading,
+                            // the progress bar + readout + Cancel replace the
+                            // idle badge/button pair *in place* so nothing
+                            // wraps onto a second line under the J17 badge.
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if state.runtimes.busy_major == Some(row.major) {
+                                        // Fixed-width Cancel so the whole
+                                        // progress cluster never shifts.
+                                        if ui
+                                            .add_sized(
+                                                [68.0, 26.0],
+                                                egui::Button::new(
+                                                    RichText::new("Cancel").size(12.0).color(TEXT),
+                                                )
+                                                .fill(CARD_HOVER)
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgb(127, 29, 29),
+                                                ))
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::CancelJdk(row.major));
+                                        }
+                                        let (done, total) = state.runtimes.progress;
+                                        let fraction = match total {
+                                            Some(t) if t > 0 => done as f32 / t as f32,
+                                            _ => 0.0,
+                                        };
+                                        // Whole megabytes, zero-padded, in a
+                                        // monospace face: the readout grows
+                                        // 6 MB → 105 MB without reflowing.
+                                        let readout = match total {
+                                            Some(t) => {
+                                                format!("{:>3} MB / {:>3} MB", done >> 20, t >> 20)
+                                            }
+                                            None => format!("{:>3} MB", done >> 20),
+                                        };
+                                        ui.add_space(8.0);
+                                        // Fixed 112px, right-aligned: the
+                                        // byte counter can never nudge the
+                                        // bar left as the digits grow.
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(112.0, 20.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(readout)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(fraction)
+                                                .animate(true)
+                                                .desired_width(160.0),
+                                        );
+                                    } else if row.installed {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Remove").size(12.0),
+                                                )
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::RemoveJdk(row.major));
+                                        }
+                                        ui.add_space(10.0);
+                                        pill(
+                                            ui,
+                                            &format!("✓ Installed • {}", bytes_label(row.bytes)),
+                                            EMERALD,
+                                            Color32::from_rgb(6, 46, 34),
+                                            Color32::from_rgb(16, 110, 78),
+                                        );
+                                    } else {
+                                        let free = state.runtimes.busy_major.is_none();
+                                        if ui
+                                            .add_enabled(
+                                                free,
+                                                egui::Button::new(
+                                                    RichText::new("Download Temurin")
+                                                        .size(12.0)
+                                                        .strong(),
+                                                )
+                                                .fill(TEAL)
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::DownloadJdk(row.major));
+                                        }
+                                        ui.add_space(10.0);
+                                        pill(ui, "Not Installed", TEXT_MUTED, WELL, CARD_BORDER);
+                                    }
+                                },
+                            );
                         });
                     });
                 ui.add_space(10.0);
@@ -2564,25 +2974,46 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             pane_title(ui, HubTab::Tunnels);
+            let card_w = ui.available_width();
 
-            ui.horizontal_wrapped(|ui| {
-                if state.playit_installed {
-                    pill(
-                        ui,
-                        "● Agent Ready",
-                        EMERALD,
-                        Color32::from_rgb(6, 46, 34),
-                        Color32::from_rgb(16, 110, 78),
-                    );
-                } else {
-                    pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
-                    ui.label(
-                        RichText::new("Drop playit.exe into the workspace tools/ folder.")
-                            .size(11.5)
-                            .color(TEXT_DIM),
-                    );
-                }
-            });
+            // Bounded 32px status row, same rhythm as the other panes'
+            // header toolbars.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 32.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if state.playit_installed {
+                        pill(
+                            ui,
+                            "● Agent Ready",
+                            EMERALD,
+                            Color32::from_rgb(6, 46, 34),
+                            Color32::from_rgb(16, 110, 78),
+                        );
+                    } else {
+                        pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
+                        ui.label(
+                            RichText::new("Drop playit.exe into the workspace tools/ folder.")
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                        );
+                        // Open the exact folder the agent needs to land in.
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Open tools folder").size(11.5))
+                                    .fill(CARD_HOVER)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            let tools =
+                                win_path(&state.workspace.tools_dir().display().to_string());
+                            actions.push(Action::RevealPath(tools));
+                        }
+                    }
+                },
+            );
             ui.add_space(14.0);
 
             for card in &state.cards {
@@ -2592,6 +3023,8 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
+                        // 16px margins each side + the hairline.
+                        ui.set_width((card_w - 34.0).max(200.0));
                         ui.horizontal_wrapped(|ui| {
                             icons::tile(ui, &card.icon, 30.0);
                             ui.add_space(10.0);
@@ -2664,19 +3097,45 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             pane_title(ui, HubTab::Backups);
+            let card_w = ui.available_width();
 
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Refresh").size(12.0))
-                            .corner_radius(CornerRadius::same(10)),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::RescanBackups);
-                }
-            });
-            ui.add_space(12.0);
+            // The Refresh spinner runs for a short, fixed window so a click
+            // visibly confirms the snapshots were re-scanned.
+            let now = std::time::Instant::now();
+            if state
+                .backups_refresh_until
+                .is_some_and(|until| now >= until)
+            {
+                state.backups_refresh_until = None;
+            }
+            let refreshing = state.backups_refresh_until.is_some();
+            // Bounded 32px toolbar row: `horizontal_centered` allocates the
+            // full remaining pane height and pushes the snapshot list into a
+            // giant black gap below.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 32.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Refresh").size(12.0))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .clicked()
+                    {
+                        state.backups_refresh_until = Some(now + REFRESH_FEEDBACK);
+                        actions.push(Action::RescanBackups);
+                    }
+                    if refreshing {
+                        ui.spinner();
+                        ui.label(RichText::new("Refreshing…").size(11.5).color(TEXT_MUTED));
+                        // Keep the spinner turning for the whole window.
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                },
+            );
+            ui.add_space(16.0);
 
             let rows = state.backups.clone().unwrap_or_default();
             if rows.is_empty() {
@@ -2686,6 +3145,8 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
+                        // 24px margins each side + the hairline.
+                        ui.set_width((card_w - 50.0).max(200.0));
                         ui.set_min_height(160.0);
                         ui.vertical_centered(|ui| {
                             ui.add_space(36.0);
@@ -2716,6 +3177,8 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
+                        // 16px margins each side + the hairline.
+                        ui.set_width((card_w - 34.0).max(200.0));
                         ui.horizontal_wrapped(|ui| {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -2764,10 +3227,13 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             pane_title(ui, HubTab::Settings);
+            // All three cards share this column width, so their right-hand
+            // edges align exactly.
+            let card_w = ui.available_width();
 
-            section(ui, "Active Workspace Root", |ui| {
+            section(ui, card_w, "Active Workspace Root", |ui| {
                 ui.label(
-                    RichText::new(state.workspace.path.display().to_string())
+                    RichText::new(win_path(&state.workspace.path.display().to_string()))
                         .size(12.0)
                         .color(TEAL),
                 );
@@ -2786,8 +3252,25 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                             .hint_text("D:\\Minecraft\\workspace")
                             .desired_width(380.0),
                     );
-                    let changed = state.settings.root_edit.trim()
-                        != state.workspace.path.display().to_string();
+                    // Browse… fills the input with a picked folder.
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Browse…").size(12.0))
+                                .fill(CARD_HOVER)
+                                .stroke(Stroke::new(1.0, CARD_BORDER))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            state.settings.root_edit = folder.to_string_lossy().into_owned();
+                            state.settings.error.clear();
+                        }
+                    }
+                    // Move Root only lights up when the typed path actually
+                    // differs from the current root.
+                    let changed = win_path(state.settings.root_edit.trim())
+                        != win_path(&state.workspace.path.display().to_string());
                     if ui
                         .add_enabled(
                             changed && !state.settings.root_edit.trim().is_empty(),
@@ -2810,7 +3293,7 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
             });
 
             let limits = state.limits;
-            section(ui, "Free Edition Limits", |ui| {
+            section(ui, card_w, "Free Edition Limits", |ui| {
                 for (label, value) in [
                     ("Servers per workspace", format!("{}", limits.max_servers)),
                     (
@@ -2835,7 +3318,7 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 }
             });
 
-            section(ui, "Behavior", |ui| {
+            section(ui, card_w, "Behavior", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Keep Servers Running When Returning to Projects Hub")
@@ -2877,35 +3360,98 @@ fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, fill: Color32, border: Color
         .corner_radius(CornerRadius::same(128))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(fg));
+            // truncate: pills appear in both row and column flows; never wrap.
+            ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(fg)).truncate());
         });
 }
 
-/// Four dashed edges around `rect`.
-fn dashed_border(painter: &egui::Painter, rect: egui::Rect, color: Color32, dash: f32, gap: f32) {
+/// Windows display convention: every rendered path uses backslashes, never
+/// the mixed `/` and `\` a `Path::join` or a Unix-style label can produce.
+fn win_path(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
+/// Dashed outline that traces `rect`'s rounded border exactly — corners
+/// included — so the dashes hug the same rounded shape the tile's fill has.
+fn dashed_border(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    color: Color32,
+    dash: f32,
+    gap: f32,
+) {
     let stroke = Stroke::new(1.6, color);
-    let h = |y: f32| {
-        let mut x = rect.left() + 2.0;
-        let right = rect.right() - 2.0;
-        while x < right {
-            let end = (x + dash).min(right);
-            painter.line_segment([egui::pos2(x, y), egui::pos2(end, y)], stroke);
-            x = end + gap;
+    let r = radius
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0)
+        .max(0.0);
+
+    // The outline as a dense polyline: four straights + four quarter arcs,
+    // walked clockwise from the top-left corner.
+    let (l, t, right, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    let arc = |center: egui::Pos2, start: f32, end: f32, pts: &mut Vec<egui::Pos2>| {
+        const STEPS: usize = 8;
+        for i in 0..=STEPS {
+            let a = start + (end - start) * (i as f32 / STEPS as f32);
+            pts.push(center + r * egui::vec2(a.cos(), a.sin()));
         }
     };
-    let v = |x: f32| {
-        let mut y = rect.top() + 2.0;
-        let bottom = rect.bottom() - 2.0;
-        while y < bottom {
-            let end = (y + dash).min(bottom);
-            painter.line_segment([egui::pos2(x, y), egui::pos2(x, end)], stroke);
-            y = end + gap;
+    pts.push(egui::pos2(l + r, t));
+    pts.push(egui::pos2(right - r, t));
+    arc(
+        egui::pos2(right - r, t + r),
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+        &mut pts,
+    );
+    pts.push(egui::pos2(right, b - r));
+    arc(
+        egui::pos2(right - r, b - r),
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+        &mut pts,
+    );
+    pts.push(egui::pos2(l + r, b));
+    arc(
+        egui::pos2(l + r, b - r),
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+        &mut pts,
+    );
+    pts.push(egui::pos2(l, t + r));
+    arc(
+        egui::pos2(l + r, t + r),
+        std::f32::consts::PI,
+        std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+        &mut pts,
+    );
+
+    // Walk the loop alternating `dash` on, `gap` off, so the pattern runs
+    // continuously around the corners instead of restarting per edge.
+    let mut on = true;
+    let mut budget = dash;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let seg = a.distance(b);
+        let mut walked = 0.0;
+        while walked < seg {
+            let step = budget.min(seg - walked);
+            if on {
+                let p0 = a.lerp(b, walked / seg);
+                let p1 = a.lerp(b, (walked + step) / seg);
+                painter.line_segment([p0, p1], stroke);
+            }
+            walked += step;
+            budget -= step;
+            if budget <= 0.0 {
+                on = !on;
+                budget = if on { dash } else { gap };
+            }
         }
-    };
-    h(rect.top());
-    h(rect.bottom());
-    v(rect.left());
-    v(rect.right());
+    }
 }
 
 /// `1.4 GB` / `312 MB` / `48 KB`.
@@ -3075,6 +3621,59 @@ mod tests {
         assert_eq!(HubState::columns(1100.0), 3);
         assert_eq!(HubState::columns(1500.0), 4);
         assert_eq!(HubState::columns(3000.0), 4);
+    }
+
+    #[test]
+    fn the_search_box_and_stats_pill_share_one_baseline() {
+        let ctx = egui::Context::default();
+        let mut state = HubState::default();
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 1)],
+        ));
+
+        crate::gui::theme::apply(&ctx);
+        for width in [1100.0, 1440.0] {
+            let mut rects = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        rects = Some(filter_row(ui, &mut state));
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+
+            let (search, pill) = rects.expect("the filter row renders");
+            for (name, rect) in [("search box", search.rect), ("stats pill", pill.rect)] {
+                assert!(
+                    (rect.height() - 36.0).abs() < 0.01,
+                    "{name} is 36px tall at {width}px window, got {}",
+                    rect.height()
+                );
+            }
+            assert!(
+                (search.rect.width() - pill.rect.width()).abs() < 0.01,
+                "search and pill are the same width at {width}px window: {} vs {}",
+                search.rect.width(),
+                pill.rect.width()
+            );
+            assert!(
+                (search.rect.top() - pill.rect.top()).abs() < 0.01,
+                "shared top y at {width}px"
+            );
+            assert!(
+                (search.rect.bottom() - pill.rect.bottom()).abs() < 0.01,
+                "shared bottom y at {width}px"
+            );
+        }
     }
 
     #[test]
@@ -3509,6 +4108,299 @@ mod tests {
         );
     }
 
+    /// `(top-left, galley size, text)` for every painted label in a frame,
+    /// sorted top to bottom. Walking the emitted shapes is how the layout
+    /// tests measure real on-screen gaps between rows.
+    fn painted_texts(output: &egui::FullOutput) -> Vec<(egui::Pos2, egui::Vec2, String)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, egui::Vec2, String)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.pos, t.galley.size(), t.galley.text().to_string()));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out.sort_by(|a, b| {
+            a.0.y
+                .partial_cmp(&b.0.y)
+                .unwrap()
+                .then(a.0.x.partial_cmp(&b.0.x).unwrap())
+        });
+        out
+    }
+
+    fn y_of(texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str) -> f32 {
+        texts
+            .iter()
+            .find(|(_, _, t)| t.contains(needle))
+            .map(|(p, _, _)| p.y)
+            .unwrap_or_else(|| panic!("painted text not found: {needle:?}"))
+    }
+
+    /// The commit buttons are rows inside `CentralPanel`. A row built with
+    /// `horizontal_centered` allocates the full remaining pane height and
+    /// drops a giant black gap around it — this pins every pane's text flow
+    /// to content-sized rhythm instead.
+    #[test]
+    fn no_hub_row_stretches_into_a_giant_vertical_gap() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let mut state = HubState::default();
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 1)],
+        ));
+        state.migration.path = "C:\\Old".to_string();
+        state.migration.scan = Some(scan("C:\\Old"));
+        state.runtimes.rows = vec![JdkRow {
+            major: 21,
+            installed: true,
+            java_exe: None,
+            bytes: 1 << 30,
+        }];
+        state.backups = None;
+        state.playit_installed = true;
+
+        for tab in HubTab::ALL {
+            state.tab = tab;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = match tab {
+                            HubTab::Projects => projects(ui, &mut state),
+                            HubTab::Migration => migration(ui, &mut state),
+                            HubTab::Runtimes => runtimes(ui, &mut state),
+                            HubTab::Tunnels => tunnels(ui, &mut state),
+                            HubTab::Backups => backups(ui, &mut state),
+                            HubTab::Settings => settings(ui, &mut state),
+                        };
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            assert!(!texts.is_empty(), "{tab:?} paints text");
+
+            let title = match tab {
+                HubTab::Projects => "Projects",
+                HubTab::Migration => "Migration Assistant",
+                HubTab::Runtimes => "Global Java Runtimes",
+                HubTab::Tunnels => "Playit Tunnels",
+                HubTab::Backups => "Workspace Backups",
+                HubTab::Settings => "App Settings",
+            };
+            let header_y = y_of(&texts, title);
+            assert!(
+                header_y < 100.0,
+                "{tab:?} header bar sits at the top of the pane, got y={header_y}"
+            );
+
+            for pair in texts.windows(2) {
+                let gap = pair[1].0.y - pair[0].0.y;
+                if gap >= 150.0 {
+                    for (p, s, t) in &texts {
+                        eprintln!("y={:7.1} x={:7.1} h={:5.1} {:?}", p.y, p.x, s.y, t);
+                    }
+                }
+                assert!(
+                    gap < 150.0,
+                    "{tab:?} has a {gap:.0}px vertical gap between {:?} and {:?}",
+                    pair[0].2,
+                    pair[1].2
+                );
+            }
+        }
+
+        // Home & Projects: the search row hugs the header's subtitle.
+        state.tab = HubTab::Projects;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = projects(ui, &mut state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        let gap = y_of(&texts, "Search servers") - y_of(&texts, "Select an existing server");
+        assert!(
+            gap < 140.0,
+            "the search + stats row sits right under the header, got {gap:.0}px"
+        );
+
+        // Workspace Backups: title + subtitle at the top, the Refresh
+        // toolbar below them, the empty state right below that.
+        state.tab = HubTab::Backups;
+        state.backups = None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = backups(ui, &mut state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts[0].2 == "Workspace Backups",
+            "the pane title leads the page, got {:?}",
+            texts.first().map(|t| &t.2)
+        );
+        assert!(
+            texts[1].2.contains("World snapshots"),
+            "the pane subtitle follows the title, got {:?}",
+            texts.get(1).map(|t| &t.2)
+        );
+        let gap = y_of(&texts, "Refresh") - y_of(&texts, "World snapshots");
+        assert!(
+            gap < 140.0,
+            "Refresh sits under the subtitle, got {gap:.0}px"
+        );
+        let gap = y_of(&texts, "No snapshots yet") - y_of(&texts, "Refresh");
+        assert!(
+            gap < 140.0,
+            "the empty-state card sits right under Refresh, got {gap:.0}px"
+        );
+    }
+
+    /// Free Edition allows one active server: once the workspace is full the
+    /// Migration Assistant's commit buttons must stand down entirely — no
+    /// action, and no half-enabled button that trips validation instead.
+    #[test]
+    fn the_migration_commit_buttons_respect_the_free_edition_cap() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let mut state = HubState::default();
+        state.migration.path = "C:\\Old".to_string();
+        state.migration.scan = Some(scan("C:\\Old"));
+
+        let render = |ctx: &egui::Context, state: &mut HubState| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = migration(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let click = |ctx: &egui::Context, state: &mut HubState, at: egui::Pos2| -> Vec<Action> {
+            let mut actions = Vec::new();
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            actions = migration(ui, state);
+                        });
+                    },
+                );
+                output.drop_without_applying_deltas();
+            }
+            actions
+        };
+        // The button label is painted last under its strategy card, which
+        // shares the "Import into Workspace" wording — click the label
+        // centre of the lower match.
+        let button_at = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
+            let (pos, size) = texts
+                .iter()
+                .filter(|(_, _, t)| t.as_str() == needle)
+                .map(|(p, s, _)| (*p, *s))
+                .next_back()
+                .unwrap_or_else(|| panic!("button label not painted: {needle:?}"));
+            pos + size * 0.5
+        };
+
+        // Below the cap both commit buttons work.
+        let texts = render(&ctx, &mut state);
+        let import_at = button_at(&texts, "Import into Workspace");
+        let link_at = button_at(&texts, "Link In-Place");
+        for (needle, at) in [
+            ("Import into Workspace", import_at),
+            ("Link In-Place", link_at),
+        ] {
+            let out = click(&ctx, &mut state, at);
+            assert!(
+                out.iter().any(|a| matches!(a, Action::Migrate(_))),
+                "{needle} commits a migration below the cap, got {out:?}"
+            );
+            // The app would hand the finished migration back to the hub;
+            // the test stands in for that round trip.
+            state.migration.busy = false;
+        }
+
+        // One active server fills the free edition.
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![],
+        ));
+        assert!(state.at_cap());
+        let texts = render(&ctx, &mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|(_, _, t)| t.contains("Free Edition allows")),
+            "the amber cap notice is painted next to the commit buttons"
+        );
+        for needle in ["Import into Workspace", "Link In-Place"] {
+            let out = click(&ctx, &mut state, button_at(&texts, needle));
+            assert!(out.is_empty(), "the cap disables {needle}, got {out:?}");
+            assert!(
+                state.migration.error.is_empty(),
+                "a disabled button never validates, got {:?}",
+                state.migration.error
+            );
+        }
+    }
+
     #[test]
     fn both_empty_states_render_headless() {
         let ctx = egui::Context::default();
@@ -3706,6 +4598,7 @@ mod tests {
             java_major: Some(17),
             port: 25599,
             motd: None,
+            gamemode: "survival".to_string(),
             max_players: 20,
             world_bytes: 12,
             plugins: vec![],
@@ -3825,6 +4718,294 @@ mod tests {
                     assert!(actions.is_empty(), "{tab:?} renders without acting");
                 });
             });
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    /// Every painted rectangle: `(rect, corner radius, fill)`.
+    fn painted_rects(output: &egui::FullOutput) -> Vec<(egui::Rect, u8, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, u8, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((r.rect, r.corner_radius.nw, r.fill)),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Endpoints of every painted straight segment (the dashed borders).
+    fn painted_line_endpoints(output: &egui::FullOutput) -> Vec<egui::Pos2> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => out.extend_from_slice(points),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Open Dashboard + ••• must sit inside the card's rounded border at
+    /// every width, and the body text must end above them (item 2).
+    #[test]
+    fn footer_buttons_stay_inside_the_server_card() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        for width in [320.0f32, 420.0, 600.0, 900.0] {
+            let mut state = state_with(vec![card(
+                "alpha",
+                "Alpha",
+                ServerKind::Managed,
+                ServerState::Online,
+            )]);
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let card = state.cards[0].clone();
+                        server_card(ui, &card, &mut state, &mut actions);
+                    });
+                },
+            );
+            let rects = painted_rects(&output);
+            let card_rect = rects
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5 && *fill == CARD
+                })
+                .map(|(r, _, _)| *r)
+                .expect("the card plate is painted");
+            let buttons: Vec<egui::Rect> = rects
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 10
+                        && (r.height() - 34.0).abs() < 0.5
+                        && *fill != egui::Color32::TRANSPARENT
+                })
+                .map(|(r, _, _)| *r)
+                .collect();
+            assert_eq!(buttons.len(), 2, "Open Dashboard + ••• at {width}px");
+            for btn in &buttons {
+                assert!(
+                    card_rect.shrink(8.0).contains_rect(*btn),
+                    "footer button {btn:?} sits inside the card border {card_rect:?} at {width}px"
+                );
+            }
+            let texts = painted_texts(&output);
+            let last = texts
+                .iter()
+                .find(|(_, _, t)| t.contains("Last Active"))
+                .expect("Last Active line");
+            let last_bottom = last.0.y + last.1.y;
+            let button_top = buttons
+                .iter()
+                .map(|r| r.top())
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                last_bottom < button_top,
+                "the body ends above the footer at {width}px ({last_bottom} vs {button_top})"
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    /// The Create Server tile's dashed outline hugs the same rounded corners
+    /// the tile fill has (item 4).
+    #[test]
+    fn the_dashed_border_traces_the_rounded_corners() {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    create_tile(ui, true, &mut actions);
+                });
+            },
+        );
+
+        // The tile's rounded plate: the shape the dashes must hug.
+        let radius = 16.0f32;
+        let plate = painted_rects(&output)
+            .iter()
+            .find(|(_, rad, _)| *rad == radius as u8)
+            .map(|(r, _, _)| *r)
+            .expect("the tile plate is painted");
+
+        let ends = painted_line_endpoints(&output);
+        assert!(
+            ends.len() >= 40,
+            "the border is dashed, got {} endpoints",
+            ends.len()
+        );
+
+        // Signed distance to the rounded-rect outline.
+        let sdf = |p: egui::Pos2| {
+            let half = plate.size() / 2.0;
+            let q = (p - plate.center()).abs() - (half - egui::vec2(radius, radius));
+            q.max(egui::Vec2::ZERO).length() + q.x.max(q.y).min(0.0) - radius
+        };
+        for p in &ends {
+            assert!(
+                sdf(*p).abs() <= 2.0,
+                "dash endpoint {p:?} is {}px off the rounded border",
+                sdf(*p).abs()
+            );
+        }
+
+        // Each corner arc carries dashes, not just the four straight runs.
+        let (l, t, r, b) = (plate.left(), plate.top(), plate.right(), plate.bottom());
+        let corners: [(&str, egui::Rect); 4] = [
+            (
+                "top-left",
+                egui::Rect::from_min_max(
+                    egui::pos2(l - 2.0, t - 2.0),
+                    egui::pos2(l + radius, t + radius),
+                ),
+            ),
+            (
+                "top-right",
+                egui::Rect::from_min_max(
+                    egui::pos2(r - radius, t - 2.0),
+                    egui::pos2(r + 2.0, t + radius),
+                ),
+            ),
+            (
+                "bottom-right",
+                egui::Rect::from_min_max(
+                    egui::pos2(r - radius, b - radius),
+                    egui::pos2(r + 2.0, b + 2.0),
+                ),
+            ),
+            (
+                "bottom-left",
+                egui::Rect::from_min_max(
+                    egui::pos2(l - 2.0, b - radius),
+                    egui::pos2(l + radius, b + 2.0),
+                ),
+            ),
+        ];
+        for (name, region) in corners {
+            assert!(
+                ends.iter().any(|p| region.contains(*p)),
+                "{name} arc carries dash endpoints"
+            );
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    /// Every pane's cards use the full window width instead of a 760px
+    /// design cap (item 5): at 1600px the widest card must stretch well
+    /// past the old cap.
+    #[test]
+    fn cards_stretch_across_the_full_pane() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 1)],
+        ));
+        state.migration.path = "C:\\Old".to_string();
+        state.migration.scan = Some(scan("C:\\Old"));
+        state.runtimes.rows = vec![
+            JdkRow {
+                major: 21,
+                installed: true,
+                java_exe: None,
+                bytes: 1 << 30,
+            },
+            JdkRow {
+                major: 8,
+                installed: false,
+                java_exe: None,
+                bytes: 0,
+            },
+        ];
+        state.backups = Some(vec![BackupRow {
+            slug: "alpha".to_string(),
+            name: "Alpha".to_string(),
+            id: "worlds-1765000000000".to_string(),
+            reason: "PreSwitch".to_string(),
+            created_unix: 1765000000,
+            bytes: 12,
+        }]);
+        state.settings.root_edit = state.workspace.path.display().to_string();
+        state.playit_installed = true;
+
+        for tab in [
+            HubTab::Migration,
+            HubTab::Runtimes,
+            HubTab::Tunnels,
+            HubTab::Backups,
+            HubTab::Settings,
+        ] {
+            state.tab = tab;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = match tab {
+                            HubTab::Projects => projects(ui, &mut state),
+                            HubTab::Migration => migration(ui, &mut state),
+                            HubTab::Runtimes => runtimes(ui, &mut state),
+                            HubTab::Tunnels => tunnels(ui, &mut state),
+                            HubTab::Backups => backups(ui, &mut state),
+                            HubTab::Settings => settings(ui, &mut state),
+                        };
+                    });
+                },
+            );
+            let widest = painted_rects(&output)
+                .iter()
+                .filter(|(_, rad, fill)| *rad == 14 && *fill == CARD)
+                .map(|(r, _, _)| r.width())
+                .fold(0.0f32, f32::max);
+            assert!(
+                widest >= 1300.0,
+                "{tab:?} cards stretch across the pane (widest {widest}px, the old cap would cap them at 760px)"
+            );
             output.drop_without_applying_deltas();
         }
     }

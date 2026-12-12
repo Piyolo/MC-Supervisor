@@ -49,10 +49,12 @@ pub fn temurin_zip(json: &serde_json::Value) -> Result<(String, String)> {
 
 /// Resolve the latest Temurin JDK for `major`, download it to `dest_zip`
 /// with progress, and verify it against the API's SHA-256. Returns the
-/// zip's path (caller extracts, then may delete it).
+/// zip's path (caller extracts, then may delete it). Setting `cancelled`
+/// aborts the stream at the next chunk; the caller removes the partial zip.
 pub async fn download_jdk(
     major: u32,
     dest_zip: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
     progress: impl Fn(u64, Option<u64>),
 ) -> Result<PathBuf> {
     let api = temurin_latest_url(major);
@@ -100,6 +102,9 @@ pub async fn download_jdk(
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
     while let Some(chunk) = resp.chunk().await.context("failed to read download body")? {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            anyhow::bail!("JDK download cancelled");
+        }
         hasher.update(&chunk);
         std::io::Write::write_all(&mut file, &chunk).context("failed to write download")?;
         downloaded += chunk.len() as u64;

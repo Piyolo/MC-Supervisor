@@ -4,7 +4,9 @@
 //! Every test bounds its receive with a timeout and drops the handles so the
 //! worker thread exits — `cargo test` can never hang on a spawned worker.
 
-use mc_supervisor::gui::worker::{spawn, EngineCmd, Lifecycle, WorkerHandles, WorkerMsg};
+use mc_supervisor::gui::worker::{
+    spawn, EngineCmd, Lifecycle, MigrationEvent, WorkerHandles, WorkerMsg,
+};
 use mc_supervisor::validation::{CheckId, Report, Verdict};
 use mc_supervisor::workspace::WorkspaceBook;
 use mc_supervisor::{Config, ServerState};
@@ -341,7 +343,7 @@ fn delete_cached_answers_with_a_fresh_index_only() {
 
 use mc_supervisor::gui::worker::{CreateEvent, HubSnapshot};
 use mc_supervisor::versions::sha256_file;
-use mc_supervisor::workspace::CreateRequest;
+use mc_supervisor::workspace::{CreateRequest, ImportRequest, ServerKind, WorkspaceIndex};
 
 /// A config rooted entirely inside the fixture: the workspace book and its
 /// cache must never touch the shared system temp.
@@ -349,6 +351,21 @@ fn fixture_config(dir: &Path) -> Config {
     let mut cfg = config_for(dir);
     cfg.config_dir = dir.to_path_buf();
     cfg
+}
+
+/// Next `Migration` outcome, discarding hub snapshots and attach noise.
+fn recv_migration(h: &WorkerHandles) -> MigrationEvent {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let msg = h
+            .msgs
+            .recv_timeout(remaining)
+            .unwrap_or_else(|e| panic!("no Migration event within 5s: {e}"));
+        if let WorkerMsg::Migration(ev) = msg {
+            return ev;
+        }
+    }
 }
 
 /// Next `Hub` snapshot, discarding every other message. Commands answer
@@ -534,6 +551,79 @@ fn create_provisions_the_server_and_installs_the_jar_from_the_cache() {
     assert_eq!(entry.mc, "9.9.9-test");
     assert_eq!(entry.build, 7);
     assert_eq!(entry.port, 25570);
+
+    drop(h);
+}
+
+// -- Migration Assistant -----------------------------------------------------
+
+/// The migration path the GUI now drives: importing an existing folder must
+/// persist a `ServerEntry` into `workspace.json` and publish it in the hub
+/// snapshot (the Home & Projects grid reads that list).
+#[test]
+fn migration_import_registers_the_folder_in_workspace_json_and_the_hub() {
+    let tmp = fixture();
+    let h = spawn(fixture_config(tmp.path()), egui::Context::default());
+
+    // A brand-new workspace keeps the free-edition server slot open; the
+    // auto-linked fixture server stays in the original workspace.
+    h.cmds
+        .send(EngineCmd::CreateWorkspace {
+            name: "Import Target".to_string(),
+        })
+        .expect("worker alive");
+    let ws_path = recv_hub(&h).workspace.path;
+
+    // An existing server folder outside the workspace: scan_folder accepts
+    // it because it carries a server.jar + server.properties.
+    let src = tmp.path().join("Legacy Factions");
+    fs::create_dir_all(&src).expect("legacy folder");
+    fs::write(src.join("server.jar"), b"jar").expect("jar");
+    fs::write(src.join("server.properties"), "server-port=25591\n").expect("properties");
+
+    h.cmds
+        .send(EngineCmd::ImportServer {
+            request: ImportRequest {
+                path: src.clone(),
+                name: "Legacy Factions".to_string(),
+                link: true,
+            },
+        })
+        .expect("worker alive");
+
+    match recv_migration(&h) {
+        MigrationEvent::Imported { slug, name, link } => {
+            assert_eq!(slug, "legacy-factions");
+            assert_eq!(name, "Legacy Factions");
+            assert!(link, "the request asked for a linked folder");
+        }
+        other => panic!("expected Imported, got {other:?}"),
+    }
+
+    // The hub snapshot (what Home & Projects renders) lists the new server.
+    h.cmds.send(EngineCmd::RefreshHub).expect("worker alive");
+    let snapshot = recv_hub(&h);
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|e| e.slug == "legacy-factions")
+        .expect("the imported server is registered");
+    assert_eq!(entry.name, "Legacy Factions");
+    assert_eq!(entry.kind, ServerKind::Linked);
+    assert_eq!(entry.path, src);
+
+    // workspace.json on disk carries the same entry.
+    let index = WorkspaceIndex::load(&ws_path);
+    let persisted = index
+        .servers
+        .iter()
+        .find(|e| e.slug == "legacy-factions")
+        .expect("workspace.json has the imported server");
+    assert_eq!(persisted.path, src);
+    assert_eq!(persisted.kind, ServerKind::Linked);
+
+    // Linking never moves the folder.
+    assert!(src.join("server.jar").is_file());
 
     drop(h);
 }

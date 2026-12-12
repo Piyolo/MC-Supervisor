@@ -1,4 +1,5 @@
-//! Minimal PNG encoder: 8-bit RGB, filter 0, stored (uncompressed) deflate.
+//! Minimal PNG encoder: 8-bit RGB/RGBA, filter 0, stored (uncompressed)
+//! deflate.
 //!
 //! The hub needs a 64×64 `server-icon.png` on disk and nothing else — no
 //! decoder, no palette, no interlacing. Keeping the deflate stream *stored*
@@ -14,16 +15,30 @@ pub const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Panics when `rgb` does not hold exactly `width * height * 3` bytes — a
 /// programming error in the caller, not a runtime condition.
 pub fn encode_rgb_8(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let stride = width as usize * 3;
+    encode(width, height, rgb, 3, 2) // truecolour
+}
+
+/// Encode `rgba` (row-major, 4 bytes per pixel) as an `width × height` PNG.
+///
+/// Minecraft's `server-icon.png` accepts RGBA, and the procedural icon
+/// presets keep every pixel opaque, so the alpha channel is always 255.
+pub fn encode_rgba_8(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    encode(width, height, rgba, 4, 6) // truecolour + alpha
+}
+
+/// Shared encoder: `bpp` bytes per pixel, `colour_type` per the PNG spec
+/// (2 = RGB, 6 = RGBA). 8-bit depth, filter 0, no interlace.
+fn encode(width: u32, height: u32, pixels: &[u8], bpp: usize, colour_type: u8) -> Vec<u8> {
+    let stride = width as usize * bpp;
     assert_eq!(
-        rgb.len(),
+        pixels.len(),
         stride * height as usize,
-        "rgb buffer does not match the declared size"
+        "pixel buffer does not match the declared size"
     );
 
     // Each scanline is prefixed with filter type 0 (None).
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);
-    for row in rgb.chunks(stride) {
+    for row in pixels.chunks(stride) {
         raw.push(0);
         raw.extend_from_slice(row);
     }
@@ -34,7 +49,7 @@ pub fn encode_rgb_8(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit, truecolour, no interlace
+    ihdr.extend_from_slice(&[8, colour_type, 0, 0, 0]); // 8-bit, no interlace
     push_chunk(&mut out, b"IHDR", &ihdr);
     push_chunk(&mut out, b"IDAT", &zlib_store(&raw));
     push_chunk(&mut out, b"IEND", &[]);
@@ -120,6 +135,16 @@ mod tests {
         assert_eq!(&chunks[0].1[0..8], &[0, 0, 0, 2, 0, 0, 0, 2]);
         assert_eq!(chunks[0].1[8], 8, "bit depth");
         assert_eq!(chunks[0].1[9], 2, "truecolour");
+    }
+
+    #[test]
+    fn encodes_rgba_with_the_alpha_colour_type() {
+        let png = encode_rgba_8(2, 1, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        let chunks = chunks(&png);
+        assert_eq!(chunks[0].0, "IHDR");
+        assert_eq!(&chunks[0].1[0..8], &[0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(chunks[0].1[8], 8, "bit depth");
+        assert_eq!(chunks[0].1[9], 6, "truecolour + alpha");
     }
 
     #[test]
