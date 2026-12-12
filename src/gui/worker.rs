@@ -153,6 +153,12 @@ pub enum EngineCmd {
         slug: String,
         on: bool,
     },
+    /// Set (or clear, with `None`) the focused server's custom Join Address
+    /// hostname; persisted in `workspace.json` and pushed into the live
+    /// supervisor so the console announcement follows it.
+    SetPlayitDomain {
+        domain: Option<String>,
+    },
     /// Set the focused server's heap (MB) for its next start; clamped to the
     /// plan window and persisted in `workspace.json`.
     SetRam {
@@ -249,6 +255,8 @@ pub enum WorkerMsg {
         slug: String,
         /// The server's persisted heap pick (MB) for the Settings slider.
         ram_mb: u64,
+        /// The server's persisted custom Join Address hostname, if any.
+        playit_domain: Option<String>,
         state: watch::Receiver<ServerState>,
         telemetry: watch::Receiver<Telemetry>,
         logs: broadcast::Receiver<LogLine>,
@@ -798,6 +806,12 @@ fn handle(
                 let _ = msg_tx.send(WorkerMsg::Info(note));
                 Some(WorkerMsg::Hub(reg.snapshot()))
             }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        // Same shape as `SetRam`: a workspace.json write, so it belongs here
+        // where the registry is mutable.
+        EngineCmd::SetPlayitDomain { domain } => match reg.set_playit_domain(domain) {
+            Ok(note) => Some(WorkerMsg::Info(note)),
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
         EngineCmd::RelocateWorkspace { path } => match reg.relocate_workspace(&path) {
@@ -1358,11 +1372,12 @@ impl Registry {
         let previous = self.focused.replace(slug.to_string());
         let _ = self.focus_tx.send(Some(slug.to_string()));
         self.touch_last_active(slug);
-        let (sup, ram_mb, state, telemetry, logs) = {
+        let (sup, ram_mb, playit_domain, state, telemetry, logs) = {
             let r = self.runtimes.get(slug).expect("runtime just ensured");
             (
                 Arc::clone(&r.sup),
                 self.index.entry(slug).map(|e| e.ram_mb).unwrap_or(2048),
+                self.index.entry(slug).and_then(|e| e.playit_domain.clone()),
                 r.sup.state_watch(),
                 r.sup.telemetry_watch(),
                 r.sup.subscribe_logs(),
@@ -1371,6 +1386,7 @@ impl Registry {
         let _ = tx.send(WorkerMsg::Attached {
             slug: slug.to_string(),
             ram_mb,
+            playit_domain,
             state,
             telemetry,
             logs,
@@ -1404,6 +1420,8 @@ impl Registry {
         let sup = Supervisor::new(cfg.clone());
         // The entry's persisted heap pick governs every GUI start.
         sup.set_ram_mb(Some(entry.ram_mb));
+        // …and so does its custom Join Address hostname.
+        sup.set_join_domain(entry.playit_domain.clone());
         let playit = Arc::new(Mutex::new(PlayitInfo {
             configured: cfg.resolved_playit_command().is_some(),
             ..PlayitInfo::default()
@@ -1664,6 +1682,28 @@ impl Registry {
             "Server memory for {name} set to {:.1} GB — applies on the next start",
             mb as f64 / 1024.0
         ))
+    }
+
+    /// Set (or clear, with `None`) the focused server's custom Join Address
+    /// hostname. Persisted in `workspace.json` and pushed into the live
+    /// supervisor so a server that is already up re-announces with it.
+    fn set_playit_domain(&mut self, domain: Option<String>) -> anyhow::Result<String> {
+        let Some(slug) = self.focused.clone() else {
+            anyhow::bail!("no server is focused — open a project from Home & Projects");
+        };
+        let Some(entry) = self.index.entry_mut(&slug) else {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        };
+        entry.playit_domain = domain.clone();
+        let name = entry.name.clone();
+        let _ = self.index.save(&self.ws.path);
+        if let Some(rt) = self.runtimes.get(&slug) {
+            rt.sup.set_join_domain(domain.clone());
+        }
+        Ok(match &domain {
+            Some(d) => format!("Join address for {name} set to {d}"),
+            None => format!("Custom join address cleared for {name}"),
+        })
     }
 
     /// Re-point the active workspace at `path`. Refused while any server
@@ -2678,6 +2718,75 @@ mod tests {
             4096,
             "persisted in workspace.json"
         );
+    }
+
+    #[test]
+    fn set_playit_domain_persists_and_reaches_the_live_supervisor() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+
+        let reply = handle(
+            &rt,
+            &mut reg,
+            EngineCmd::SetPlayitDomain {
+                domain: Some("mine.joinmc.link".into()),
+            },
+            &ctx,
+            &tx,
+        );
+        assert!(
+            matches!(reply, Some(WorkerMsg::Error(_))),
+            "no server focused → a refusal, not a crash"
+        );
+
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        assert_eq!(sup.join_address(), "localhost:25565", "nothing set yet");
+
+        let reply = handle(
+            &rt,
+            &mut reg,
+            EngineCmd::SetPlayitDomain {
+                domain: Some("mine.joinmc.link".into()),
+            },
+            &ctx,
+            &tx,
+        );
+        assert!(
+            matches!(reply, Some(WorkerMsg::Info(_))),
+            "a saved override reports back through the status line"
+        );
+        assert_eq!(
+            reg.index.entry("alpha").unwrap().playit_domain.as_deref(),
+            Some("mine.joinmc.link"),
+            "persisted in workspace.json"
+        );
+        assert_eq!(
+            sup.join_address(),
+            "mine.joinmc.link",
+            "the live supervisor picked it up"
+        );
+
+        // A runtime built later (fresh visit / next boot) reads it back.
+        reg.runtimes.clear();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("refocus alpha");
+        let fresh = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        assert_eq!(fresh.join_address(), "mine.joinmc.link");
+
+        // Clearing falls back to whatever the tunnel reports.
+        let reply = handle(
+            &rt,
+            &mut reg,
+            EngineCmd::SetPlayitDomain { domain: None },
+            &ctx,
+            &tx,
+        );
+        assert!(matches!(reply, Some(WorkerMsg::Info(_))));
+        assert_eq!(reg.index.entry("alpha").unwrap().playit_domain, None);
+        assert_eq!(fresh.join_address(), "localhost:25565");
     }
 
     #[test]

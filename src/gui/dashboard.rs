@@ -163,6 +163,16 @@ pub struct DashboardState {
     pub log_search: String,
     /// Playit status folded from console lines.
     pub playit: PlayitInfo,
+    /// Operator override for the Join Address, carried by `Attached`.
+    pub playit_domain: Option<String>,
+    /// Frame time of the last header copy; drives the "Copied!" badge.
+    pub join_copied_at: Option<f64>,
+    /// The inline Join Address editor is open.
+    pub join_editing: bool,
+    /// Focus the editor on its next frame (set the moment✎ is pressed).
+    pub join_edit_focus: bool,
+    /// Draft text in the inline Join Address editor.
+    pub join_edit_input: String,
     /// Header card metadata (filled by the shell).
     pub server_name: String,
     pub server_dir: String,
@@ -198,6 +208,11 @@ impl Default for DashboardState {
             log_filter: LogFilter::All,
             log_search: String::new(),
             playit: PlayitInfo::default(),
+            playit_domain: None,
+            join_copied_at: None,
+            join_editing: false,
+            join_edit_focus: false,
+            join_edit_input: String::new(),
             server_name: String::new(),
             server_dir: String::new(),
             max_players: 20,
@@ -219,6 +234,9 @@ pub enum Action {
     Send(EngineCmd),
     /// Back to the onboarding wizard (the shell prefills the path).
     ChangeServer,
+    /// Persist (or clear, with `None`) the focused server's custom Join
+    /// Address hostname in `workspace.json`.
+    SetPlayitDomain { domain: Option<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -277,11 +295,12 @@ pub fn show(
     action
 }
 
-/// Top status header card: server identity, folder badge, status pill,
-/// metric chips and the playit tunnel chip (spec: structured header bar).
+/// Top status header card: server identity, folder badge, status pill, the
+/// clickable Join Address, metric chips and the playit tunnel chip (spec:
+/// structured header bar).
 pub fn header_card(
     ui: &mut egui::Ui,
-    state: &DashboardState,
+    state: &mut DashboardState,
     engine_state: ServerState,
     tel: &Telemetry,
     action: &mut Option<Action>,
@@ -323,6 +342,8 @@ pub fn header_card(
             });
         });
 
+        ui.add_space(10.0);
+        join_address_row(ui, state, action);
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             theme::chip(
@@ -384,6 +405,117 @@ fn status_pill(ui: &mut egui::Ui, state: ServerState) {
                 );
             });
         });
+}
+
+/// The Join Address shown in the header: the operator's custom hostname,
+/// else the tunnel's best endpoint (domain preferred, raw connect endpoint
+/// as fallback), else the local endpoint the server listens on.
+fn join_address(state: &DashboardState) -> String {
+    if let Some(custom) = state
+        .playit_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        return custom.to_string();
+    }
+    if let Some(best) = state.playit.best_address() {
+        return best.to_string();
+    }
+    let port = if state.server_dir.is_empty() {
+        25565
+    } else {
+        crate::server_files::port(std::path::Path::new(&state.server_dir)).unwrap_or(25565)
+    };
+    format!("localhost:{port}")
+}
+
+/// How long the "Copied!" badge stays up after a click.
+const COPIED_SECS: f64 = 2.0;
+
+/// Join Address row of the header card. Clicking the address copies it (and
+/// flashes a green "Copied!" badge); the ✎ button opens a one-line editor
+/// for a custom `*.joinmc.link` hostname. The `[SUPERVISOR]` console line
+/// points users at exactly this row.
+fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("JOIN ADDRESS")
+                .size(10.0)
+                .strong()
+                .color(theme::MUTED),
+        );
+
+        if state.join_editing {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut state.join_edit_input)
+                    .id(egui::Id::unique("join-address-edit"))
+                    .hint_text("your-name.joinmc.link")
+                    .desired_width(260.0),
+            );
+            if state.join_edit_focus {
+                edit.request_focus();
+                state.join_edit_focus = false;
+            }
+            let save = ui
+                .add(
+                    egui::Button::new(RichText::new("Save").strong().color(theme::BG))
+                        .fill(theme::GREEN),
+                )
+                .clicked();
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if save || enter {
+                let text = state
+                    .join_edit_input
+                    .trim()
+                    .trim_end_matches(['/', '.'])
+                    .to_string();
+                let domain = if text.is_empty() { None } else { Some(text) };
+                state.join_editing = false;
+                *action = Some(Action::SetPlayitDomain { domain });
+            }
+            if ui.small_button("Cancel").clicked() {
+                state.join_editing = false;
+            }
+            return;
+        }
+
+        let address = join_address(state);
+        let now = ui.ctx().input(|i| i.time);
+        let copied = state.join_copied_at.is_some_and(|t| now - t < COPIED_SECS);
+        let tint = if copied { theme::GREEN } else { theme::ACCENT };
+        let resp = egui::Frame::new()
+            .fill(tint.gamma_multiply(0.10))
+            .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.45)))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(&address)
+                        .monospace()
+                        .size(12.0)
+                        .color(theme::TEXT),
+                )
+            })
+            .response;
+        let resp = resp.on_hover_text("Click to copy the join address");
+        if resp.clicked() {
+            ui.ctx().copy_text(address.clone());
+            state.join_copied_at = Some(now);
+        }
+        if copied {
+            theme::badge(ui, "Copied!", theme::GREEN);
+        }
+        if ui
+            .small_button("✎")
+            .on_hover_text("Set a custom join address (e.g. your-name.joinmc.link)")
+            .clicked()
+        {
+            state.join_editing = true;
+            state.join_edit_focus = true;
+            state.join_edit_input = address;
+        }
+    });
 }
 
 /// Tunnel status chip: dot + PLAYIT + address/state.
@@ -775,6 +907,20 @@ fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
 /// One console row: playit gets a teal badge; server lines are coloured by
 /// level (INFO default, WARN amber, ERROR red, unlevelled muted).
 fn console_line(ui: &mut egui::Ui, line: &LogLine) {
+    // The engine's own Join Address announcement: no level token, so it would
+    // otherwise fall through to the muted `Other` branch.
+    if let Some(rest) = line.text.strip_prefix("[SUPERVISOR]") {
+        ui.horizontal_wrapped(|ui| {
+            theme::badge(ui, "SUPERVISOR", theme::GREEN);
+            ui.label(
+                RichText::new(rest.trim())
+                    .monospace()
+                    .size(12.0)
+                    .color(theme::GREEN),
+            );
+        });
+        return;
+    }
     if is_playit(&line.text) {
         let body_color = match log_level(&line.text) {
             LogLevel::Error => theme::RED,

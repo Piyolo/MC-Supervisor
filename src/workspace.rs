@@ -221,6 +221,11 @@ pub struct ServerEntry {
     pub port: u16,
     #[serde(default)]
     pub playit: bool,
+    /// Operator-supplied Join Address (a `*.joinmc.link` hostname) that
+    /// overrides whatever the tunnel agent reports. GUI-written, so it is
+    /// optional and defaults to `None` for older `workspace.json` files.
+    #[serde(default)]
+    pub playit_domain: Option<String>,
     #[serde(default)]
     pub java_override: Option<u32>,
     #[serde(default = "default_max_players")]
@@ -247,6 +252,7 @@ impl ServerEntry {
             jar_name: default_jar_name(),
             port: default_port(),
             playit: false,
+            playit_domain: None,
             java_override: None,
             max_players: default_max_players(),
             ram_mb: default_ram_mb(),

@@ -76,6 +76,15 @@ pub struct App {
     /// The last heap value sent to the worker, so a no-op slider release
     /// does not re-save `workspace.json`.
     ram_applied: u64,
+    /// Cached `online-mode` from `server.properties`. `None` = not read yet
+    /// for the focused server; the Settings tab fills it on first paint and
+    /// `Attached` / config changes clear it again.
+    online_mode: Option<bool>,
+    /// The authentication toggle changed while the server was already up, so
+    /// the amber "restart to apply" note belongs under it.
+    online_mode_restart_note: bool,
+    /// Transient status line rendered inside the Settings card (its toast).
+    settings_note: Option<String>,
 }
 
 impl App {
@@ -109,6 +118,9 @@ impl App {
             java_override,
             ram_mb: crate::workspace::default_ram_mb(),
             ram_applied: crate::workspace::default_ram_mb(),
+            online_mode: None,
+            online_mode_restart_note: false,
+            settings_note: None,
         };
         // No in-app brand logo: the SVG asset stays reserved for the
         // OS window/taskbar icon (see `super::run`).
@@ -143,6 +155,9 @@ impl App {
         self.dashboard.playit.configured = self.cfg.resolved_playit_command().is_some();
         self.dashboard.minecraft_version = self.cfg.minecraft_version.clone();
         self.dashboard.versions.project = self.cfg.paper_project.clone();
+        // The folder may have changed: re-read `server.properties` next paint.
+        self.online_mode = None;
+        self.settings_note = None;
     }
 
     /// Send `EngineCmd::Validate` for the path in the box. `busy` is already
@@ -220,6 +235,7 @@ impl App {
                 // the newly focused server. Its console starts clean.
                 WorkerMsg::Attached {
                     ram_mb,
+                    playit_domain,
                     state,
                     telemetry,
                     logs,
@@ -231,6 +247,15 @@ impl App {
                     // The Settings slider shows this server's heap pick.
                     self.ram_mb = ram_mb;
                     self.ram_applied = ram_mb;
+                    // …and the header shows this server's Join Address.
+                    self.dashboard.playit_domain = playit_domain;
+                    self.dashboard.join_copied_at = None;
+                    self.dashboard.join_editing = false;
+                    self.dashboard.join_edit_input.clear();
+                    // A different server means a different server.properties.
+                    self.online_mode = None;
+                    self.online_mode_restart_note = false;
+                    self.settings_note = None;
                     self.dashboard.console.clear();
                     // Snapshots and plugins belong to the previously
                     // focused server.
@@ -652,7 +677,13 @@ impl App {
         let telemetry = self.handles.telemetry.borrow().clone();
 
         let mut action = None;
-        dashboard::header_card(ui, &self.dashboard, engine_state, &telemetry, &mut action);
+        dashboard::header_card(
+            ui,
+            &mut self.dashboard,
+            engine_state,
+            &telemetry,
+            &mut action,
+        );
         ui.add_space(10.0);
 
         match self.dashboard.tab {
@@ -838,6 +869,19 @@ impl App {
                 }
             }
             Some(dashboard::Action::ChangeServer) => self.change_server(),
+            // The header's ✎ editor: mirror the new hostname locally so the
+            // badge flips this frame, then persist it through the worker.
+            Some(dashboard::Action::SetPlayitDomain { domain }) => {
+                self.dashboard.playit_domain = domain.clone();
+                if self
+                    .handles
+                    .cmds
+                    .send(EngineCmd::SetPlayitDomain { domain })
+                    .is_err()
+                {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+            }
         }
     }
 
@@ -912,7 +956,76 @@ impl App {
                     .size(11.0)
                     .color(theme::MUTED),
             );
+
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("Authentication").strong());
+            // Read once per focused server (not per frame); `None` on the
+            // first paint after a focus/config change.
+            if self.online_mode.is_none() {
+                self.online_mode =
+                    Some(server_files::load_properties(&self.cfg.server_dir).online_mode);
+            }
+            let online = self.online_mode.unwrap_or(true);
+            let mut next = online;
+            egui::Frame::new()
+                .fill(theme::SURFACE.gamma_multiply(0.55))
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.checkbox(
+                        &mut next,
+                        egui::RichText::new("Minecraft Authentication (Online Mode)").strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Disable this if you or your friends are playing on a cracked / \
+                             offline Minecraft launcher.",
+                        )
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
+                });
+            if next != online {
+                self.set_online_mode(next);
+            }
+            if let Some(note) = &self.settings_note {
+                ui.label(egui::RichText::new(note).size(11.0).color(theme::GREEN));
+            }
+            let engine_state = *self.handles.state.borrow();
+            if self.online_mode_restart_note && engine_state == ServerState::Online {
+                ui.label(
+                    egui::RichText::new(
+                        "Restart the server for authentication changes to take effect.",
+                    )
+                    .size(11.0)
+                    .color(theme::AMBER),
+                );
+            }
+            // A note about an offline server is stale by definition: the
+            // next boot applies it.
+            if engine_state != ServerState::Online {
+                self.online_mode_restart_note = false;
+            }
         });
+    }
+
+    /// Flip `online-mode` in `server.properties`. The existing load → modify
+    /// → save path keeps every other key and comment intact, so only the one
+    /// managed line changes.
+    fn set_online_mode(&mut self, value: bool) {
+        let mut props = server_files::load_properties(&self.cfg.server_dir);
+        props.online_mode = value;
+        if let Err(e) = server_files::save_properties(&self.cfg.server_dir, &props) {
+            self.settings_note = Some(format!("Could not save online-mode: {e}"));
+            self.online_mode = Some(!value);
+            return;
+        }
+        self.online_mode = Some(value);
+        self.settings_note = Some(format!("Saved online-mode={value} to server.properties"));
+        if *self.handles.state.borrow() == ServerState::Online {
+            self.online_mode_restart_note = true;
+        }
     }
 
     // -- Home & Projects ----------------------------------------------------

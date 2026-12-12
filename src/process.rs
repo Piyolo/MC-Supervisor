@@ -125,6 +125,22 @@ impl Inner {
     }
 }
 
+/// What the Join Address announcement knows for one server run. Kept apart
+/// from [`PlayitInfo`]-style GUI state because the *console line itself* is
+/// emitted here, where the log channel lives.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct JoinState {
+    /// Operator override from `workspace.json` (`playit_domain`).
+    domain: Option<String>,
+    /// Domain-shaped tunnel hostname published by the agent.
+    host: Option<String>,
+    /// Raw `ip:port` connect endpoint published by the agent.
+    connect: Option<String>,
+    /// Address carried by the last `[SUPERVISOR]` announcement (None → the
+    /// server has not come up yet this run).
+    announced: Option<String>,
+}
+
 pub struct Supervisor {
     cfg: Config,
     state_tx: watch::Sender<ServerState>,
@@ -136,6 +152,10 @@ pub struct Supervisor {
     /// unchanged, which is exactly what the CLI uses). Written by the worker
     /// before a lifecycle Start, read once in `start()`.
     ram_mb: std::sync::RwLock<Option<u64>>,
+    /// Join Address bookkeeping for the `[SUPERVISOR]` console announcement:
+    /// the operator's custom hostname, the best endpoint folded from
+    /// `[playit]` lines, and the address the last announcement carried.
+    join: std::sync::RwLock<JoinState>,
     /// A watch `Sender` only persists/notifies while a receiver exists.
     /// We hold one alive for the process lifetime so `send()` always works
     /// (state transitions + `changed()` waiters), rather than failing because
@@ -166,6 +186,7 @@ impl Supervisor {
             state_tx,
             java_launch: std::sync::RwLock::new(None),
             ram_mb: std::sync::RwLock::new(None),
+            join: std::sync::RwLock::new(JoinState::default()),
             _state_rx: state_rx,
             log_tx,
             telemetry_tx,
@@ -202,6 +223,90 @@ impl Supervisor {
         if let Ok(mut g) = self.ram_mb.write() {
             *g = mb;
         }
+    }
+
+    /// Set (or clear) the operator's custom Join Address hostname. A server
+    /// that is already up re-announces when the address actually changed.
+    pub fn set_join_domain(&self, domain: Option<String>) {
+        let cleaned = domain
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        self.join_state().domain = cleaned;
+        if self.state() == ServerState::Online {
+            self.announce_join_address();
+        }
+    }
+
+    /// The write side of [`Supervisor::join`], poison-tolerant like the rest
+    /// of the GUI's shared state.
+    fn join_state(&self) -> std::sync::RwLockWriteGuard<'_, JoinState> {
+        self.join.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Best-known Join Address: the operator's hostname, else the tunnel's
+    /// domain-shaped host, else its raw connect endpoint, else the local
+    /// endpoint the server is listening on.
+    pub fn join_address(&self) -> String {
+        {
+            let st = self.join.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = st.domain.as_deref() {
+                return d.to_string();
+            }
+            if let Some(h) = st.host.as_deref() {
+                return h.to_string();
+            }
+            if let Some(c) = st.connect.as_deref() {
+                return c.to_string();
+            }
+        }
+        let port = crate::server_files::port(&self.cfg.server_dir).unwrap_or(25565);
+        format!("localhost:{port}")
+    }
+
+    /// Fold one `[playit]` line into the Join Address bookkeeping. When the
+    /// server is already ONLINE and the address improved (the tunnel usually
+    /// resolves a beat after the jar finishes booting), announce it.
+    fn observe_join_line(&self, body: &str) {
+        let changed = {
+            let mut st = self.join_state();
+            let before = st.host.clone().or_else(|| st.connect.clone());
+            if let Some(a) = crate::tunnel::extract_playit_address(body) {
+                if crate::tunnel::is_tunnel_hostname(&a) {
+                    st.host = Some(a);
+                } else {
+                    st.connect = Some(a);
+                }
+            }
+            if let Some(c) = crate::tunnel::extract_connect_addr(body) {
+                st.connect = Some(c);
+            }
+            before != st.host.clone().or_else(|| st.connect.clone())
+        };
+        if changed && self.state() == ServerState::Online {
+            self.announce_join_address();
+        }
+    }
+
+    /// Append the `[SUPERVISOR]` Join Address line to the shared console.
+    /// Each distinct address is announced at most once per run, so the
+    /// "refresh once when the tunnel resolves later" case emits exactly one
+    /// extra line and a Pause/Resume never repeats it.
+    fn announce_join_address(&self) {
+        let address = self.join_address();
+        {
+            let mut st = self.join_state();
+            if st.announced.as_deref() == Some(address.as_str()) {
+                return;
+            }
+            st.announced = Some(address.clone());
+        }
+        let _ = self.log_tx.send(LogLine {
+            from_stderr: false,
+            text: format!(
+                "[SUPERVISOR] Server ready — Join address: {address} \
+                 (click the address bar above to copy)"
+            ),
+        });
     }
 
     pub fn state(&self) -> ServerState {
@@ -252,6 +357,7 @@ impl Supervisor {
     }
 
     fn set_state(&self, next: ServerState) {
+        let was_online = *self.state_tx.borrow() == ServerState::Online;
         // Reaching ONLINE means a jar actually ran: record which MC version
         // the world booted on (the base for the downgrade warning). Unknown
         // jar → nothing to record. Best-effort — never blocks the transition.
@@ -261,6 +367,12 @@ impl Supervisor {
             }
         }
         let _ = self.state_tx.send(next);
+        // Fresh boot into ONLINE: announce the Join Address with whatever is
+        // known right now. A tunnel that resolves a beat later refreshes it
+        // once from `observe_join_line`.
+        if next == ServerState::Online && !was_online {
+            self.announce_join_address();
+        }
     }
 }
 
@@ -291,6 +403,11 @@ impl Supervisor {
             from_stderr,
             text: line.clone(),
         });
+        // The tunnel agent's lines carry the Join Address; fold them in from
+        // either stream before the stdout-only parsing below.
+        if crate::tunnel::is_playit(&line) {
+            self.observe_join_line(crate::tunnel::playit_body(&line));
+        }
         if from_stderr {
             return; // only stdout carries the structured game log
         }
@@ -1097,6 +1214,108 @@ mod tests {
 
         sup.set_ram_mb(None);
         assert_eq!(sup.ram_mb(), None, "clearing falls back to the config args");
+    }
+
+    /// Pull the next console line, or panic if the announcement never came.
+    fn next_line(logs: &mut broadcast::Receiver<LogLine>) -> String {
+        logs.try_recv().expect("expected a console line").text
+    }
+
+    /// Nothing pending on the log channel.
+    fn assert_silent(logs: &mut broadcast::Receiver<LogLine>) {
+        assert!(
+            matches!(logs.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "no duplicate announcement expected"
+        );
+    }
+
+    #[test]
+    fn join_address_prefers_custom_then_tunnel_hostname_then_connect_then_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::with_defaults(dir.path().join("server"), "server.jar".into());
+        let sup = Supervisor::new(cfg);
+
+        assert_eq!(
+            sup.join_address(),
+            "localhost:25565",
+            "nothing known yet → the local endpoint (no server.properties → the default)"
+        );
+
+        // The agent first publishes its raw connect endpoint…
+        sup.observe_join_line("tunnel up connect_addr=203.0.113.7:25565");
+        assert_eq!(sup.join_address(), "203.0.113.7:25565");
+
+        // …then the vanity hostname, which outranks it.
+        sup.observe_join_line("players join at cool-name.joinmc.link:25565");
+        assert_eq!(sup.join_address(), "cool-name.joinmc.link:25565");
+
+        // The operator's override outranks everything…
+        sup.set_join_domain(Some("  mine.joinmc.link  ".into()));
+        assert_eq!(sup.join_address(), "mine.joinmc.link", "trimmed on save");
+
+        // …and a blank override clears rather than blanks the display.
+        sup.set_join_domain(Some("   ".into()));
+        assert_eq!(sup.join_address(), "cool-name.joinmc.link:25565");
+    }
+
+    #[test]
+    fn online_announces_once_and_refreshes_when_the_tunnel_resolves_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::with_defaults(dir.path().join("server"), "server.jar".into());
+        let sup = Supervisor::new(cfg);
+        let mut logs = sup.subscribe_logs();
+
+        sup.set_state(ServerState::Starting);
+        sup.set_state(ServerState::Online);
+        let first = next_line(&mut logs);
+        assert!(
+            first.starts_with("[SUPERVISOR] Server ready — Join address: localhost:25565"),
+            "announced at ONLINE with the best-known address: {first}"
+        );
+        assert!(
+            first.contains("click the address bar above to copy"),
+            "the line points at the header badge: {first}"
+        );
+
+        // Pause → Resume is not a fresh boot: no second line.
+        sup.set_state(ServerState::Paused);
+        sup.set_state(ServerState::Online);
+        assert_silent(&mut logs);
+
+        // The tunnel resolving after boot refreshes the announcement once…
+        sup.observe_join_line("players join at cool-name.joinmc.link:25565");
+        let second = next_line(&mut logs);
+        assert!(
+            second.contains("Join address: cool-name.joinmc.link:25565"),
+            "refreshed with the real join address: {second}"
+        );
+
+        // …and the same address never repeats.
+        sup.observe_join_line("players join at cool-name.joinmc.link:25565");
+        assert_silent(&mut logs);
+    }
+
+    #[test]
+    fn setting_the_join_domain_while_online_reannounces() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::with_defaults(dir.path().join("server"), "server.jar".into());
+        let sup = Supervisor::new(cfg);
+        let mut logs = sup.subscribe_logs();
+
+        sup.set_state(ServerState::Online);
+        let _ = next_line(&mut logs);
+
+        sup.set_join_domain(Some("mine.joinmc.link".into()));
+        assert!(
+            next_line(&mut logs).contains("Join address: mine.joinmc.link"),
+            "an override saved while up is announced immediately"
+        );
+        // Saving the same value again changes nothing.
+        sup.set_join_domain(Some("mine.joinmc.link".into()));
+        assert_silent(&mut logs);
     }
 
     #[test]

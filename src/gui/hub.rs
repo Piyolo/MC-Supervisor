@@ -185,7 +185,13 @@ impl Card {
             build: entry.build,
             port: entry.port,
             playit: entry.playit,
-            tunnel: playit.address.unwrap_or_default(),
+            // Join Address shown on the card: the operator's custom hostname
+            // first, then whatever the tunnel agent published.
+            tunnel: entry
+                .playit_domain
+                .clone()
+                .or_else(|| playit.best_address().map(str::to_string))
+                .unwrap_or_default(),
             directory: win_path(&directory),
             last_active: entry.last_active,
             icon: icons::normalize(&entry.icon),
@@ -1672,8 +1678,9 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
             });
             ui.label(
                 RichText::new(
-                    "Disable online mode for AuthMe / offline accounts. Playit uses the \
-                     shared <workspace>\\tools\\playit.exe.",
+                    "Disable this if you or your friends are playing on a cracked / offline \
+                     Minecraft launcher (also required for AuthMe / offline accounts). Playit \
+                     uses the shared <workspace>\\tools\\playit.exe.",
                 )
                 .size(11.0)
                 .color(TEXT_DIM),

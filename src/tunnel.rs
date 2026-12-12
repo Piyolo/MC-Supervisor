@@ -21,7 +21,11 @@ pub fn playit_body(text: &str) -> &str {
 pub struct PlayitInfo {
     pub configured: bool,
     pub running: bool,
+    /// Public tunnel hostname (or, rarely, a bare endpoint) the agent printed.
     pub address: Option<String>,
+    /// Raw `ip:port` connect endpoint, kept separately as the Join Address
+    /// fallback when no hostname was ever printed.
+    pub connect_addr: Option<String>,
     pub error: Option<String>,
 }
 
@@ -44,7 +48,104 @@ impl PlayitInfo {
         if let Some(addr) = extract_playit_address(body) {
             self.address = Some(addr);
         }
+        if let Some(addr) = extract_connect_addr(body) {
+            self.connect_addr = Some(addr);
+        }
     }
+
+    /// Best public endpoint for the Join Address badge: a tunnel hostname
+    /// always wins, then the raw connect endpoint, then whatever the status
+    /// chip already shows.
+    pub fn best_address(&self) -> Option<&str> {
+        if let Some(addr) = &self.address {
+            if is_tunnel_hostname(addr) {
+                return Some(addr);
+            }
+        }
+        self.connect_addr.as_deref().or(self.address.as_deref())
+    }
+}
+
+/// Split a playit line into the tokens the parsers look at.
+fn split_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']')
+    })
+    .map(|raw| raw.trim_matches(|c: char| !c.is_ascii_graphic()))
+}
+
+/// Drop a leading `key=` / `key:` field name so `connect_addr=1.2.3.4:25565`
+/// is parsed as the endpoint itself. A `key:` prefix is only stripped when the
+/// value is itself an endpoint (or the field is `connect_addr`), so
+/// `localhost:25565` and ISO timestamps stay intact.
+fn strip_key(token: &str) -> &str {
+    if let Some((key, value)) = token.split_once('=') {
+        if !value.is_empty()
+            && !key.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return value;
+        }
+        return token;
+    }
+    if let Some((key, value)) = token.split_once(':') {
+        if !value.is_empty()
+            && !key.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (looks_like_endpoint(value) || key.eq_ignore_ascii_case("connect_addr"))
+        {
+            return value;
+        }
+    }
+    token
+}
+
+/// The host half of a `host` or `host:port` token (timestamps and other
+/// non-endpoints fall through to the whole token).
+fn host_of(token: &str) -> &str {
+    let trimmed = token.trim_end_matches(['.', ',', ';', ':']);
+    match trimmed.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => trimmed,
+    }
+}
+
+/// A token as it should be shown in the Join Address badge: no trailing
+/// punctuation left over from the sentence it was cut out of.
+fn tidy(token: &str) -> String {
+    token.trim_end_matches(['.', ',', ';', ':']).to_string()
+}
+
+/// True for the host half of a playit-hosted tunnel hostname: the joinmc.link
+/// vanity domains, `*.playit.gg`, and the `*.ply.gg` family (which includes
+/// `*.at.ply.gg`).
+fn is_tunnel_domain(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: [&str; 3] = [".joinmc.link", ".playit.gg", ".ply.gg"];
+    SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
+        || host == "joinmc.link"
+        || host == "playit.gg"
+        || host == "ply.gg"
+}
+
+/// True for an address token that is a playit-hosted hostname rather than a
+/// bare `ip:port` endpoint. The Join Address badge prefers these.
+pub fn is_tunnel_hostname(addr: &str) -> bool {
+    is_tunnel_domain(host_of(addr))
+}
+
+/// True for a dotted-quad `ip:port` (the shape of a raw connect endpoint).
+fn is_ipv4_endpoint(token: &str) -> bool {
+    let host = host_of(token);
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets
+            .iter()
+            .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// A `host:port` endpoint (hostname/IPv4 + numeric port). Rejects ISO
@@ -64,28 +165,65 @@ fn looks_like_endpoint(token: &str) -> bool {
     !(host.starts_with(|c: char| c.is_ascii_digit()) && host.contains('-'))
 }
 
-/// Best-effort tunnel address from a playit output line: a `*.playit.gg`
-/// token when present, else the endpoint after an "address"/"tunnel" word.
+/// Best-effort tunnel address from a playit output line: a playit-hosted
+/// hostname (`*.joinmc.link`, `*.playit.gg`, `*.ply.gg`) when present — no
+/// keyword gate, a vanity domain is always the answer — else the endpoint
+/// after an "address"/"tunnel" word.
 pub fn extract_playit_address(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let wants_endpoint = lower.contains("address") || lower.contains("tunnel");
     let mut fallback = None;
 
-    for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']')
-    }) {
-        let token = raw.trim_matches(|c: char| !c.is_ascii_graphic());
-        if token.contains("playit.gg") {
-            let trimmed = token.trim_end_matches(['.', ',', ';', ':']);
-            if trimmed.len() > "playit.gg".len() {
-                return Some(trimmed.to_string());
-            }
+    for token in split_tokens(text) {
+        let value = strip_key(strip_scheme_path(token));
+        if is_tunnel_domain(host_of(value)) {
+            return Some(tidy(value));
         }
-        if wants_endpoint && fallback.is_none() && looks_like_endpoint(token) {
-            fallback = Some(token.trim_end_matches(['.', ',', ';']).to_string());
+        if wants_endpoint && fallback.is_none() && looks_like_endpoint(value) {
+            fallback = Some(tidy(value));
         }
     }
     fallback
+}
+
+/// Raw `ip:port` connect endpoint from a playit output line: an explicit
+/// `connect_addr=` / `connect_addr:` field when the agent prints one, else a
+/// dotted-quad endpoint next to an "address"/"tunnel" word. Kept apart from
+/// [`extract_playit_address`] so a Join Address can prefer the hostname.
+pub fn extract_connect_addr(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let wants_endpoint = lower.contains("address") || lower.contains("tunnel");
+    let mut fallback = None;
+
+    for token in split_tokens(text) {
+        let value = strip_key(strip_scheme_path(token));
+        if is_connect_field(token) && looks_like_endpoint(value) {
+            return Some(tidy(value));
+        }
+        if wants_endpoint && fallback.is_none() && is_ipv4_endpoint(value) {
+            fallback = Some(tidy(value));
+        }
+    }
+    fallback
+}
+
+/// Drop a `scheme://` prefix and any path, so `https://host:25565/` reduces to
+/// `host:25565` before the field and endpoint parsers see it.
+fn strip_scheme_path(token: &str) -> &str {
+    let after_scheme = match token.find("://") {
+        Some(idx) => &token[idx + 3..],
+        None => token,
+    };
+    match after_scheme.find('/') {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    }
+}
+
+/// True for an explicit `connect_addr=…` / `connect_addr:…` field.
+fn is_connect_field(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("connect_addr=") || lower.starts_with("connect_addr:")
 }
 
 #[cfg(test)]
@@ -148,6 +286,71 @@ mod tests {
         assert_eq!(extract_playit_address(line), None);
         assert_eq!(
             extract_playit_address("2026-12-08T12:26:57.8Z  INFO tunnels ready"),
+            None
+        );
+    }
+
+    #[test]
+    fn vanity_join_domains_are_recognised_without_a_keyword() {
+        // A `*.joinmc.link` / `*.at.ply.gg` hostname is the Join Address even
+        // when the line never says "address" or "tunnel".
+        assert_eq!(
+            extract_playit_address("[playit] ready cool-name.joinmc.link:25565"),
+            Some("cool-name.joinmc.link:25565".to_string())
+        );
+        assert_eq!(
+            extract_playit_address("[playit] endpoint alpha.at.ply.gg:25565"),
+            Some("alpha.at.ply.gg:25565".to_string())
+        );
+        assert_eq!(
+            extract_playit_address("[playit] https://cool-name.joinmc.link:25565/"),
+            Some("cool-name.joinmc.link:25565".to_string()),
+            "a scheme/path prefix is stripped for display"
+        );
+        // A lookalike domain must not be mistaken for a tunnel hostname.
+        assert_eq!(extract_playit_address("[playit] notplayit.gg:25565"), None);
+    }
+
+    #[test]
+    fn connect_addr_is_captured_separately_from_the_hostname() {
+        let mut info = PlayitInfo::default();
+        info.observe("[playit] tunnel up connect_addr=203.0.113.7:25565");
+        assert_eq!(info.connect_addr.as_deref(), Some("203.0.113.7:25565"));
+        assert_eq!(info.best_address(), Some("203.0.113.7:25565"));
+
+        info.observe("[playit] players join at cool-name.joinmc.link");
+        assert_eq!(info.address.as_deref(), Some("cool-name.joinmc.link"));
+        assert_eq!(
+            info.best_address(),
+            Some("cool-name.joinmc.link"),
+            "the vanity hostname wins over the raw connect endpoint"
+        );
+    }
+
+    #[test]
+    fn best_address_falls_back_to_the_status_chip_address() {
+        let info = PlayitInfo {
+            address: Some("example.playit.gg:25565".into()),
+            ..PlayitInfo::default()
+        };
+        assert_eq!(info.best_address(), Some("example.playit.gg:25565"));
+        assert_eq!(PlayitInfo::default().best_address(), None);
+    }
+
+    #[test]
+    fn connect_addr_parses_the_keyword_gated_ip_endpoint() {
+        assert_eq!(
+            extract_connect_addr("Tunnel address: 198.51.100.9:25565"),
+            Some("198.51.100.9:25565".to_string())
+        );
+        assert_eq!(
+            extract_connect_addr("2026-12-08T12:26:57.877Z INFO tunnels loaded"),
+            None,
+            "timestamps are never endpoints"
+        );
+        // A hostname endpoint is the public address, not a connect address.
+        assert_eq!(
+            extract_connect_addr("Tunnel address: my-host.net:25565"),
             None
         );
     }

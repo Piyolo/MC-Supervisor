@@ -383,6 +383,61 @@ mod tests {
     }
 
     #[test]
+    fn toggling_online_mode_leaves_every_other_property_alone() {
+        // The Settings tab's authentication checkbox does a load → modify →
+        // save round trip; only the one managed line may change.
+        let tmp = TempDir::new().unwrap();
+        let original = "#Minecraft server properties\n\
+            #Mon Dec 08 12:00:00 UTC 2026\n\
+            motd=A curated motd\n\
+            server-port=25577\n\
+            gamemode=creative\n\
+            difficulty=hard\n\
+            max-players=12\n\
+            online-mode=true\n\
+            pvp=false\n\
+            view-distance=16\n\
+            spawn-protection=0\n\
+            level-type=flat\n\
+            unknown-key=stay\n";
+        fs::write(tmp.path().join("server.properties"), original).unwrap();
+
+        let mut props = load_properties(tmp.path());
+        assert!(props.online_mode, "the default reads as authenticated");
+        props.online_mode = false;
+        save_properties(tmp.path(), &props).unwrap();
+
+        let text = fs::read_to_string(tmp.path().join("server.properties")).unwrap();
+        for kept in [
+            "#Minecraft server properties",
+            "#Mon Dec 08 12:00:00 UTC 2026",
+            "motd=A curated motd",
+            "server-port=25577",
+            "gamemode=creative",
+            "difficulty=hard",
+            "max-players=12",
+            "pvp=false",
+            "view-distance=16",
+            "spawn-protection=0",
+            "level-type=flat",
+            "unknown-key=stay",
+        ] {
+            assert!(text.contains(kept), "{kept:?} must survive the toggle");
+        }
+        assert!(text.contains("online-mode=false"));
+        assert!(!text.contains("online-mode=true"), "only the flag flipped");
+
+        // …and flipping it back restores the original file byte for byte.
+        props.online_mode = true;
+        save_properties(tmp.path(), &props).unwrap();
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("server.properties")).unwrap(),
+            original,
+            "a no-op toggle must be byte-identical"
+        );
+    }
+
+    #[test]
     fn text_files_are_whitelisted() {
         let tmp = TempDir::new().unwrap();
         assert_eq!(
