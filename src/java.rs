@@ -9,7 +9,7 @@ use crate::config::Config;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -61,7 +61,7 @@ pub async fn download_jdk(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(1800))
-        .user_agent("mc-supervisor (+local)")
+        .user_agent("MC-Supervisor (+local)")
         .build()
         .context("failed to build HTTP client")?;
 
@@ -345,7 +345,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Mirrors `validation.rs::probe_java`'s pattern: java prints on stderr,
 /// and a hang counts as missing.
 pub fn probe_major(java_exe: &Path) -> Option<u32> {
-    let child = Command::new(java_exe)
+    let child = crate::cmd::hidden_command(java_exe)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

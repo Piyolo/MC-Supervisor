@@ -649,7 +649,7 @@ async fn download_to(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
-        .user_agent("mc-supervisor (+local)")
+        .user_agent("MC-Supervisor (+local)")
         .build()
         .context("failed to build HTTP client")?;
     let mut resp = client
@@ -744,7 +744,7 @@ impl PaperSource {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
-            .user_agent("mc-supervisor (+local)")
+            .user_agent("MC-Supervisor (+local)")
             .build()
             .context("failed to build HTTP client")?;
         Ok(Self {

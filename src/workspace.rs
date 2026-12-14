@@ -68,18 +68,18 @@ pub fn book_path(config_dir: &Path) -> PathBuf {
     config_dir.join(BOOK_FILE)
 }
 
-/// Default root for a fresh install: `%USERPROFILE%\mc-supervisor` when the
+/// Default root for a fresh install: `%USERPROFILE%\MC-Supervisor` when the
 /// config lives in the app's own folder, `<config_dir>/workspace` otherwise
 /// (keeps tests and portable installs self-contained).
 pub fn default_root(config_dir: &Path) -> PathBuf {
     let own_folder = config_dir
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|n| n.eq_ignore_ascii_case("mc-supervisor"))
+        .map(|n| n.eq_ignore_ascii_case("MC-Supervisor"))
         .unwrap_or(false);
     if own_folder {
         if let Some(home) = home_dir() {
-            return home.join("mc-supervisor");
+            return home.join("MC-Supervisor");
         }
     }
     config_dir.join("workspace")
@@ -221,8 +221,11 @@ pub struct ServerEntry {
     pub port: u16,
     #[serde(default)]
     pub playit: bool,
-    /// Operator-supplied Join Address (a `*.joinmc.link` hostname) that
-    /// overrides whatever the tunnel agent reports. GUI-written, so it is
+    /// Join Address saved for this server: an operator-supplied hostname
+    /// (a `*.joinmc.link` domain) or — once a run has resolved one — the
+    /// public endpoint the tunnel agent published, remembered by
+    /// [`WorkspaceIndex::remember_playit_domain`] so the badge keeps
+    /// showing it while the server is `OFFLINE`. GUI-written, so it is
     /// optional and defaults to `None` for older `workspace.json` files.
     #[serde(default)]
     pub playit_domain: Option<String>,
@@ -314,6 +317,48 @@ impl WorkspaceIndex {
 
     pub fn entry_mut(&mut self, slug: &str) -> Option<&mut ServerEntry> {
         self.servers.iter_mut().find(|e| e.slug == slug)
+    }
+
+    /// Remember the public endpoint the tunnel agent resolved for `slug`
+    /// (a `*.joinmc.link` / `*.ply.gg` hostname or the raw `ip:port`
+    /// connect endpoint) — but only while no domain is saved yet: the
+    /// first write wins, so a hostname the operator set by hand (or an
+    /// earlier run's address) is never overwritten by a later one.
+    /// The `api.playit.gg` control-plane host is never remembered.
+    /// Returns `true` when the index changed; the caller persists it with
+    /// [`Self::save`].
+    pub fn remember_playit_domain(&mut self, slug: &str, address: &str) -> bool {
+        let address = address.trim();
+        if address.is_empty() || crate::tunnel::is_api_playit_host(address) {
+            return false;
+        }
+        let Some(entry) = self.entry_mut(slug) else {
+            return false;
+        };
+        if entry.playit_domain.is_some() {
+            return false;
+        }
+        entry.playit_domain = Some(address.to_string());
+        true
+    }
+
+    /// Drop previously auto-saved `api.playit.gg` join addresses: the API
+    /// host is not a player endpoint (an older parser stored it because it
+    /// ends in `.playit.gg`). Returns `true` when the index changed; the
+    /// caller persists it with [`Self::save`].
+    pub fn purge_api_playit_domains(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.servers {
+            if entry
+                .playit_domain
+                .as_deref()
+                .is_some_and(crate::tunnel::is_api_playit_host)
+            {
+                entry.playit_domain = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Insert or replace by slug.
@@ -699,6 +744,68 @@ fn find_playit_binary(path: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The user's Downloads folder — where browsers land the playit.gg agent.
+pub fn downloads_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Downloads"))
+}
+
+/// playit.gg ships several Windows exes; MC-Supervisor needs the console
+/// agent (the one that runs hidden with `--stdout`). The desktop app
+/// (`playit-gui-*`), the Windows service and tray (`playitd-*`) and installer
+/// wrappers are lookalikes that must never be imported as the agent.
+fn is_playit_lookalike_exe(file_name: &str) -> bool {
+    let name = file_name.to_ascii_lowercase();
+    name.starts_with("playit-gui")
+        || name.starts_with("playitd")
+        || name.contains("setup")
+        || name.contains("installer")
+        || name.contains("tray")
+}
+
+/// Newest `playit*.exe` in `dir` accepted by `keep`, if any.
+fn newest_playit_exe(dir: &Path, keep: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_candidate = name.starts_with("playit")
+            && keep(&name)
+            && path
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"));
+        if !is_candidate {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let newer = match &best {
+            Some((best_modified, _)) => modified > *best_modified,
+            None => true,
+        };
+        if newer {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Newest playit console agent in `dir`, if any — GUI/service lookalikes are
+/// skipped even when they are the most recent download.
+fn scan_playit_downloads(dir: &Path) -> Option<PathBuf> {
+    newest_playit_exe(dir, |name| !is_playit_lookalike_exe(name))
+}
+
+/// Newest GUI/service lookalike in `dir`, if any — only used to explain a
+/// failed agent scan ("you downloaded the desktop app").
+fn scan_playit_lookalike(dir: &Path) -> Option<PathBuf> {
+    newest_playit_exe(dir, is_playit_lookalike_exe)
+}
+
 fn eula_accepted(path: &Path) -> bool {
     std::fs::read_to_string(path.join("eula.txt"))
         .map(|t| {
@@ -905,6 +1012,70 @@ impl Workspace {
     /// The shared playit agent in `tools/`, if one is present.
     pub fn shared_playit(&self) -> Option<PathBuf> {
         find_playit_binary(&self.tools_dir())
+    }
+
+    /// Guided setup: land the playit.gg agent in `<workspace>/tools/` and
+    /// return where it landed. `src` is a picked file; `None` scans the user's
+    /// Downloads folder for `playit*.exe`. The destination name is fixed
+    /// (`playit.exe`), overwritten on purpose — an explicit user import wins.
+    /// A scan with nothing new to import still succeeds when `tools/` already
+    /// holds the agent, so "Scan & Import" doubles as a verify step instead of
+    /// contradicting the "Agent Ready" pill.
+    pub fn import_playit(&self, src: Option<&Path>) -> Result<PathBuf, String> {
+        self.import_playit_with(src, downloads_dir().as_deref())
+    }
+
+    /// `import_playit` with the Downloads folder injected (tests); `None`
+    /// stands for "no Downloads folder to scan".
+    fn import_playit_with(
+        &self,
+        src: Option<&Path>,
+        downloads: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let src = match src {
+            Some(path) if path.is_file() => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if is_playit_lookalike_exe(&name) {
+                    return Err(format!(
+                        "{name} is the Playit desktop app or service, not the console \
+                         agent — get playit-windows-x86_64.exe with 'Download playit \
+                         Agent (exe)' instead"
+                    ));
+                }
+                path.to_path_buf()
+            }
+            Some(path) => return Err(format!("no file at {}", path.display())),
+            None => match downloads.and_then(scan_playit_downloads) {
+                Some(found) => found,
+                // Nothing new in Downloads: an agent already in tools/ is the
+                // success state the user is asking to verify.
+                None => {
+                    return self.shared_playit().ok_or_else(|| {
+                        match downloads.and_then(scan_playit_lookalike) {
+                            Some(fake) => format!(
+                                "{} is the Playit desktop app or service, not the \
+                                 console agent — click 'Download playit Agent (exe)' \
+                                 for playit-windows-x86_64.exe",
+                                fake.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            None => "no playit console agent found in your Downloads \
+                                     folder — click 'Download playit Agent (exe)' first"
+                                .to_string(),
+                        }
+                    });
+                }
+            },
+        };
+        let tools = self.tools_dir();
+        std::fs::create_dir_all(&tools).map_err(|e| format!("could not create tools/: {e}"))?;
+        let dest = tools.join(if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        });
+        std::fs::copy(&src, &dest)
+            .map(|_| dest)
+            .map_err(|e| format!("could not copy {}: {e}", src.display()))
     }
 
     /// Create the shared layout (idempotent).
@@ -1324,6 +1495,99 @@ mod tests {
         let patched = text.replace("\"version\": 1", "\"version\": 1, \"future\": true");
         fs::write(WorkspaceIndex::path(&root), patched).unwrap();
         assert_eq!(WorkspaceIndex::load(&root).servers.len(), 1);
+    }
+
+    #[test]
+    fn a_resolved_tunnel_address_is_remembered_once_and_never_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("alpha", "Alpha"));
+        index.upsert(ServerEntry::managed("beta", "Beta"));
+        // A hostname the operator set by hand wins over any later resolve.
+        index.entry_mut("beta").unwrap().playit_domain = Some("mine.joinmc.link".into());
+
+        assert!(
+            index.remember_playit_domain("alpha", " alpha-1.joinmc.link "),
+            "the first resolved endpoint is written"
+        );
+        assert!(
+            !index.remember_playit_domain("alpha", "other.joinmc.link"),
+            "a later resolve must not replace the saved one"
+        );
+        assert!(
+            !index.remember_playit_domain("beta", "beta-2.ply.gg"),
+            "an operator-supplied hostname is never overwritten"
+        );
+        assert!(
+            !index.remember_playit_domain("alpha", "   "),
+            "blank endpoints are ignored"
+        );
+        assert!(
+            !index.remember_playit_domain("ghost", "x.joinmc.link"),
+            "unknown slugs are ignored"
+        );
+        assert_eq!(
+            index.entry("alpha").unwrap().playit_domain.as_deref(),
+            Some("alpha-1.joinmc.link"),
+            "trimmed before it is stored"
+        );
+
+        index.save(&root).unwrap();
+        assert_eq!(
+            WorkspaceIndex::load(&root)
+                .entry("alpha")
+                .unwrap()
+                .playit_domain
+                .as_deref(),
+            Some("alpha-1.joinmc.link"),
+            "persisted in workspace.json"
+        );
+    }
+
+    #[test]
+    fn api_playit_gg_never_becomes_a_saved_join_address() {
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("alpha", "Alpha"));
+        assert!(
+            !index.remember_playit_domain("alpha", "api.playit.gg:25565"),
+            "the API control-plane host is not a player endpoint"
+        );
+        assert!(
+            !index.remember_playit_domain("alpha", "x.api.playit.gg"),
+            "*.api.playit.gg subdomains are the same control plane"
+        );
+        assert!(index.entry("alpha").unwrap().playit_domain.is_none());
+    }
+
+    #[test]
+    fn purge_clears_previously_auto_saved_api_playit_domains() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("alpha", "Alpha"));
+        // What the old parser auto-saved from an `api.playit.gg` log line.
+        index.entry_mut("alpha").unwrap().playit_domain = Some("api.playit.gg:25565".to_string());
+        index.upsert(ServerEntry::managed("beta", "Beta"));
+        index.entry_mut("beta").unwrap().playit_domain = Some("mine.joinmc.link".into());
+        index.save(&root).unwrap();
+
+        let mut loaded = WorkspaceIndex::load(&root);
+        assert!(loaded.purge_api_playit_domains(), "the junk value goes");
+        assert!(loaded.entry("alpha").unwrap().playit_domain.is_none());
+        assert_eq!(
+            loaded.entry("beta").unwrap().playit_domain.as_deref(),
+            Some("mine.joinmc.link"),
+            "real tunnel domains are untouched"
+        );
+        assert!(
+            !loaded.purge_api_playit_domains(),
+            "purging twice changes nothing"
+        );
     }
 
     #[test]
@@ -2040,5 +2304,127 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("is not a folder"), "{err}");
+    }
+
+    #[test]
+    fn scan_playit_downloads_picks_the_newest_agent_exe() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("notes.txt"), b"x").unwrap();
+        fs::write(dir.join("playit-installer.msi"), b"x").unwrap();
+        // Desktop-app/service lookalikes are never the agent, no matter how
+        // recent their download is. Distinct future mtimes keep "newest"
+        // deterministic; the setup wrapper lands on top.
+        let lookalike = dir.join("playit-gui-windows-x86_64.exe");
+        let service = dir.join("playitd-tray.exe");
+        let setup = dir.join("playit-setup.exe");
+        for (i, p) in [&lookalike, &service, &setup].into_iter().enumerate() {
+            fs::write(p, b"fake").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(60 + i as u64),
+                )
+                .unwrap();
+        }
+        let older = dir.join("playit-agent.exe");
+        let newest = dir.join("playit.exe");
+        fs::write(&older, b"old").unwrap();
+        fs::write(&newest, b"new").unwrap();
+        // Deterministic ordering: pin the loser's mtime to the epoch.
+        fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(scan_playit_downloads(dir), Some(newest));
+
+        // A sub-folder that happens to end in .exe is not a download.
+        fs::create_dir(dir.join("playit-dir.exe")).unwrap();
+        fs::remove_file(dir.join("playit.exe")).unwrap();
+        assert_eq!(scan_playit_downloads(dir), Some(older.clone()));
+
+        // Removing the agents leaves only lookalikes: the agent scan finds
+        // nothing, but the lookalike scan names the newest impostor.
+        fs::remove_file(&older).unwrap();
+        assert_eq!(scan_playit_downloads(dir), None);
+        assert_eq!(scan_playit_lookalike(dir), Some(setup));
+
+        let empty = TempDir::new().unwrap();
+        assert_eq!(scan_playit_downloads(empty.path()), None);
+        assert_eq!(scan_playit_lookalike(empty.path()), None);
+    }
+
+    #[test]
+    fn import_playit_copies_the_picked_agent_into_tools() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        let src = tmp.path().join("playit-download.exe");
+        fs::write(&src, b"agent").unwrap();
+
+        let dest = ws.import_playit(Some(&src)).unwrap();
+        let expected = ws.tools_dir().join(if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        });
+        assert_eq!(dest, expected);
+        assert_eq!(fs::read(&dest).unwrap(), b"agent");
+        assert!(ws.shared_playit().is_some());
+
+        // A re-import overwrites: the explicit user pick wins.
+        fs::write(&src, b"v2").unwrap();
+        ws.import_playit(Some(&src)).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"v2");
+
+        let err = ws
+            .import_playit(Some(&tmp.path().join("missing.exe")))
+            .unwrap_err();
+        assert!(err.contains("no file at"), "{err}");
+
+        // Picking the desktop app is refused with a pointer at the agent.
+        let gui = tmp.path().join("playit-gui-windows-x86_64.exe");
+        fs::write(&gui, b"gui").unwrap();
+        let err = ws.import_playit(Some(&gui)).unwrap_err();
+        assert!(err.contains("not the console agent"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"v2", "nothing was copied");
+    }
+
+    #[test]
+    fn scan_import_verifies_the_installed_agent() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        let downloads = tmp.path().join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+
+        // Nothing to import anywhere: a plain miss.
+        let err = ws.import_playit_with(None, Some(&downloads)).unwrap_err();
+        assert!(err.contains("no playit console agent"), "{err}");
+
+        // The desktop app alone in Downloads is not an importable agent.
+        fs::write(downloads.join("playit-gui-windows-x86_64.exe"), b"gui").unwrap();
+        let err = ws.import_playit_with(None, Some(&downloads)).unwrap_err();
+        assert!(err.contains("not the console agent"), "{err}");
+
+        // With the agent already in tools/, the same scan is a verify step:
+        // success instead of a "not found" error that contradicts the pill.
+        let dest = ws.tools_dir().join(if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        });
+        fs::create_dir_all(ws.tools_dir()).unwrap();
+        fs::write(&dest, b"agent").unwrap();
+        let got = ws.import_playit_with(None, Some(&downloads)).unwrap();
+        assert_eq!(got, dest, "reports the installed agent");
+
+        // A real agent in Downloads still wins and updates tools/.
+        fs::write(downloads.join("playit-windows-x86_64.exe"), b"v2").unwrap();
+        let got = ws.import_playit_with(None, Some(&downloads)).unwrap();
+        assert_eq!(got, dest);
+        assert_eq!(fs::read(&dest).unwrap(), b"v2");
     }
 }

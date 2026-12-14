@@ -110,7 +110,7 @@ pub fn backups_tab(
         .id_salt("backups-tab")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            theme::card().show(ui, |ui| {
+            theme::card_full(ui, |ui| {
                 ui.label(RichText::new("Backups").size(18.0).strong());
                 ui.add_space(4.0);
                 ui.label(

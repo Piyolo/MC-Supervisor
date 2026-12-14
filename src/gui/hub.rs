@@ -64,10 +64,6 @@ pub const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
 /// footer buttons land inside the border at the app's theme metrics.
 const CARD_HEIGHT: f32 = 320.0;
 
-/// How long the Workspace Backups Refresh button shows its spinner while the
-/// snapshots are re-scanned (the scan itself is synchronous and instant).
-const REFRESH_FEEDBACK: std::time::Duration = std::time::Duration::from_millis(450);
-
 // ---------------------------------------------------------------------------
 // Tabs
 // ---------------------------------------------------------------------------
@@ -301,6 +297,15 @@ pub enum Action {
     RemoveJdk(u32),
     /// Playit Tunnels: toggle one server's agent on its next start.
     SetPlayit(String, bool),
+    /// Playit Tunnels setup: scan Downloads and import `playit*.exe` into
+    /// `<workspace>/tools/`.
+    ScanImportPlayit,
+    /// Playit Tunnels setup: import a user-picked agent into `tools/`.
+    ImportPlayit(String),
+    /// Playit Tunnels setup: run the agent once to get the account-claim URL.
+    ClaimPlayit,
+    /// Open a playit.gg page (download, tunnels, claim) in the browser.
+    OpenUrl(String),
     /// App Settings: re-point the active workspace at another folder.
     RelocateWorkspace(String),
     /// Re-walk `<workspace>/backups/` (Workspace Backups pane).
@@ -547,6 +552,9 @@ impl MigrationPanel {
 pub struct RuntimesPane {
     /// Catalog rows, fed from [`Workspace::jdk_rows`].
     pub rows: Vec<JdkRow>,
+    /// The catalog is being recomputed on the worker (a recursive size
+    /// walk); the pane shows a spinner instead of blocking the UI thread.
+    pub loading: bool,
     /// A JDK download is in flight for this major.
     pub busy_major: Option<u32>,
     pub progress: (u64, Option<u64>),
@@ -558,6 +566,19 @@ pub struct RuntimesPane {
 pub struct SettingsPane {
     /// The "Active Workspace Root" editor (prefilled when the pane opens).
     pub root_edit: String,
+    pub error: String,
+}
+
+/// State of the guided Playit setup card (Tunnels pane).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayitSetup {
+    /// The one-click claim helper is running.
+    pub claiming: bool,
+    /// The `https://playit.gg/claim/…` URL the agent printed, if any.
+    pub claim_url: Option<String>,
+    /// The agent reported the account linked and connected.
+    pub linked: bool,
+    /// Last import/claim error, shown under the card.
     pub error: String,
 }
 
@@ -583,14 +604,17 @@ pub struct HubState {
     pub runtimes: RuntimesPane,
     /// Workspace snapshot rows (`None` until the pane is first opened).
     pub backups: Option<Vec<BackupRow>>,
-    /// Deadline for the Backups pane's Refresh spinner (set on click).
-    pub backups_refresh_until: Option<std::time::Instant>,
+    /// The snapshot index is being re-walked on the worker; the pane shows
+    /// a spinner instead of blocking the UI thread.
+    pub backups_loading: bool,
     /// The App Settings pane.
     pub settings: SettingsPane,
     /// Edition limits; the free build caps the workspace at one server.
     pub limits: PlanLimits,
     /// The shared playit agent binary exists in `tools/` (Tunnels pane).
     pub playit_installed: bool,
+    /// Guided Playit setup card progress (Tunnels pane).
+    pub playit: PlayitSetup,
     /// Slug the engine is currently focused on (highlighted card).
     pub focused: Option<String>,
     /// The workspace switcher popup is open.
@@ -618,10 +642,11 @@ impl Default for HubState {
             migration: MigrationPanel::default(),
             runtimes: RuntimesPane::default(),
             backups: None,
-            backups_refresh_until: None,
+            backups_loading: false,
             settings: SettingsPane::default(),
             limits: PlanLimits::free(),
             playit_installed: false,
+            playit: PlayitSetup::default(),
             focused: None,
             ws_menu_open: false,
             new_workspace: String::new(),
@@ -773,7 +798,7 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
         .inner_margin(Margin::symmetric(12, 0))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("mc-supervisor")
+                RichText::new("MC-Supervisor")
                     .size(15.0)
                     .strong()
                     .color(TEXT),
@@ -968,11 +993,6 @@ pub fn projects(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
             let _ = filter_row(ui, state);
             ui.add_space(16.0);
 
-            if let Some(pending) = state.pending.clone() {
-                confirm_card(ui, &pending, state, &mut actions);
-                ui.add_space(14.0);
-            }
-
             if state.create.open {
                 create_panel(ui, state, &mut actions);
                 ui.add_space(14.0);
@@ -981,6 +1001,12 @@ pub fn projects(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
             grid(ui, state, &mut actions);
             ui.add_space(16.0);
         });
+
+    // The Unlink/Delete confirmation is a true modal: it floats over the
+    // pane with its own scrim, so the card grid never shifts for it.
+    if let Some(pending) = state.pending.clone() {
+        confirm_modal(ui.ctx(), &pending, state, &mut actions);
+    }
 
     toast_ui(ui, state);
     actions
@@ -1316,59 +1342,73 @@ fn filter_row(ui: &mut egui::Ui, state: &mut HubState) -> (egui::Response, egui:
     .inner
 }
 
-/// Yes/no confirmation for Unlink / Delete, shown above the grid.
-fn confirm_card(
-    ui: &mut egui::Ui,
+/// Yes/no confirmation for Unlink / Delete as a true centered modal
+/// pop-up: a subtle dark scrim dims the pane and blocks input to the grid
+/// behind it, so the card flow never shifts down for it. `Esc`, a backdrop
+/// click or Cancel dismiss it; the destructive action is right-aligned.
+fn confirm_modal(
+    ctx: &egui::Context,
     pending: &Pending,
     state: &mut HubState,
     actions: &mut Vec<Action>,
 ) {
+    let slug = match pending {
+        Pending::Unlink(slug) | Pending::Delete(slug) => slug.clone(),
+    };
+    let card = state.cards.iter().find(|c| c.slug == slug);
+    let name = card.map(|c| c.name.clone()).unwrap_or_else(|| slug.clone());
+
     let (title, body, confirm_label) = match pending {
-        Pending::Unlink(slug) => (
-            "Unlink this folder?",
+        Pending::Unlink(_) => (
+            format!("Unlink \"{name}\"?"),
             format!(
                 "'{slug}' stops being tracked by this workspace. \
                  Its files are untouched and it can be linked again later."
             ),
             "Unlink",
         ),
-        Pending::Delete(slug) => {
+        Pending::Delete(_) => {
             // Deleting a *linked* folder only unlinks it — its files live
             // outside the workspace and are never touched.
-            let linked = state
-                .cards
-                .iter()
-                .find(|c| &c.slug == slug)
-                .is_some_and(|c| !c.managed());
+            let linked = card.is_some_and(|c| !c.managed());
             let body = if linked {
-                format!(
-                    "'{slug}' is a linked external folder, so its files are kept: \
-                     deleting here only unlinks it from the workspace."
-                )
+                "This removes the server from your workspace. \
+                 Your external folder on disk will not be deleted."
             } else {
-                format!(
-                    "The '{slug}' entry and its managed folder are removed from the \
-                     workspace. This cannot be undone."
-                )
+                "This will permanently delete the server entry and its folder \
+                 on disk. This cannot be undone."
             };
-            ("Delete this server?", body, "Delete")
+            (
+                format!("Delete \"{name}\"?"),
+                body.to_string(),
+                "Delete Server",
+            )
         }
     };
 
     let mut confirmed = false;
-    let mut cancelled = false;
+    let mut dismissed = false;
 
-    Frame::new()
-        .fill(CARD.gamma_multiply(1.1))
-        .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
-            ui.add_space(4.0);
-            ui.label(RichText::new(body).size(12.5).color(TEXT_MUTED));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+    // Spec: a fixed 420 px box with a 1 px `#3A2528` border and 16 px of
+    // padding inside it (so the content column is 420 − 2×16 wide).
+    const WIDTH: f32 = 420.0;
+    const PADDING: i8 = 16;
+    let response = egui::Modal::new(egui::Id::unique("hub-confirm"))
+        .backdrop_color(Color32::from_black_alpha(120))
+        .frame(
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x3A, 0x25, 0x28)))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(PADDING)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(WIDTH - 2.0 * PADDING as f32);
+            ui.label(RichText::new(&title).size(15.0).strong().color(TEXT));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(&body).size(12.5).color(TEXT_MUTED)).wrap());
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
                         egui::Button::new(RichText::new(confirm_label).size(12.5).strong())
@@ -1379,6 +1419,7 @@ fn confirm_card(
                 {
                     confirmed = true;
                 }
+                ui.add_space(8.0);
                 if ui
                     .add(
                         egui::Button::new(RichText::new("Cancel").size(12.5))
@@ -1387,7 +1428,7 @@ fn confirm_card(
                     )
                     .clicked()
                 {
-                    cancelled = true;
+                    dismissed = true;
                 }
             });
         });
@@ -1398,7 +1439,7 @@ fn confirm_card(
             Pending::Delete(slug) => actions.push(Action::Delete(slug.clone())),
         }
         state.pending = None;
-    } else if cancelled {
+    } else if dismissed || response.should_close() {
         state.pending = None;
     }
 }
@@ -1580,6 +1621,13 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                         )
                     };
                     ui.horizontal(|ui| {
+                        if !state.create.runtimes_scanned {
+                            // The JDK probe runs on the worker; keep the
+                            // badge honest with a spinner while it lands.
+                            ui.spinner();
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(16));
+                        }
                         ui.label(
                             RichText::new(format!("Java {required}"))
                                 .size(12.0)
@@ -1658,44 +1706,29 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     ui.end_row();
                 });
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(
-                    !busy,
-                    egui::Checkbox::new(
-                        &mut state.create.online_mode,
-                        RichText::new("Online Mode (Mojang Auth)").size(12.0),
-                    ),
-                );
-                ui.add_space(16.0);
-                ui.add_enabled(
-                    !busy,
-                    egui::Checkbox::new(
-                        &mut state.create.playit,
-                        RichText::new("Auto-Link Playit.gg Tunnel").size(12.0),
-                    ),
-                );
-            });
-            ui.label(
-                RichText::new(
-                    "Disable this if you or your friends are playing on a cracked / offline \
-                     Minecraft launcher (also required for AuthMe / offline accounts). Playit \
-                     uses the shared <workspace>\\tools\\playit.exe.",
-                )
-                .size(11.0)
-                .color(TEXT_DIM),
-            );
-            ui.add_space(4.0);
-            ui.add_enabled(
+            ui.add_space(8.0);
+            option_row(
+                ui,
                 !busy,
-                egui::Checkbox::new(
-                    &mut state.create.eula,
-                    RichText::new(
-                        "I agree to the Minecraft EULA (aka.ms/MinecraftEULA) and \
-                         authorize eula=true generation.",
-                    )
-                    .size(12.0),
-                ),
+                &mut state.create.online_mode,
+                "Online Mode (Mojang Auth)",
+                "Disable this if you or your friends are playing on a cracked / offline \
+                 Minecraft launcher.",
+            );
+            option_row(
+                ui,
+                !busy,
+                &mut state.create.playit,
+                "Auto-Link Playit.gg Tunnel",
+                "Automatically starts the shared <workspace>\\tools\\playit.exe tunnel so \
+                 friends can join over the internet.",
+            );
+            option_row(
+                ui,
+                !busy,
+                &mut state.create.eula,
+                "I agree to the Minecraft EULA (aka.ms/MinecraftEULA)",
+                "Required to generate eula=true and boot the PaperMC server.",
             );
 
             if !state.create.error.is_empty() {
@@ -1717,6 +1750,9 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     None => ("Provisioning…".to_string(), 0.0),
                 };
                 ui.add(egui::ProgressBar::new(fraction).animate(true).text(text));
+                // Keep the pulse animating for the whole job.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
             }
 
             ui.add_space(10.0);
@@ -1745,13 +1781,6 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     }
                 });
             });
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                chip(ui, "Auto-Java 8-25");
-                chip(ui, "Direct Playit.gg Setup");
-                chip(ui, "1–4 GB heap");
-            });
         });
 
     if let Some(mc) = fetch_builds {
@@ -1772,6 +1801,25 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
         state.create.open = false;
         actions.push(Action::Refresh);
     }
+}
+
+/// One stacked option row of the create form: the checkbox with its title,
+/// and a concise one-line description directly underneath (indented to sit
+/// under the title, past the checkbox box). Replaces the old cramped
+/// horizontal checkbox row with its single combined wall of helper text.
+fn option_row(ui: &mut egui::Ui, enabled: bool, value: &mut bool, title: &str, description: &str) {
+    ui.vertical(|ui| {
+        ui.add_enabled(
+            enabled,
+            egui::Checkbox::new(value, RichText::new(title).size(12.5)),
+        );
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.add(egui::Label::new(RichText::new(description).size(11.0).color(TEXT_DIM)).wrap());
+        });
+    });
+    ui.add_space(8.0);
 }
 
 /// The card grid: the dashed create tile first, then every matching card.
@@ -2690,6 +2738,9 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                 "Migrating…"
                             },
                         ));
+                        // Keep the pulse animating for the whole job.
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
                     }
 
                     ui.add_space(10.0);
@@ -2779,6 +2830,27 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             pane_title(ui, HubTab::Runtimes);
+
+            // The catalog is sized on the worker (a recursive walk over
+            // every JDK tree): a spinner replaces the old synchronous
+            // freeze on pane open.
+            if state.runtimes.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(if state.runtimes.rows.is_empty() {
+                            "Scanning installed JDKs…"
+                        } else {
+                            "Refreshing catalog…"
+                        })
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+            }
 
             // Every runtime card shares one width — the full pane width —
             // so the cards read as one uniform stack stretching across the
@@ -2915,6 +2987,11 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                                 .animate(true)
                                                 .desired_width(160.0),
                                         );
+                                        // Keep the pulse animating while
+                                        // the download runs.
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(16),
+                                        );
                                     } else if row.installed {
                                         if ui
                                             .add(
@@ -2999,29 +3076,20 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                         );
                     } else {
                         pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
-                        ui.label(
-                            RichText::new("Drop playit.exe into the workspace tools/ folder.")
-                                .size(11.5)
-                                .color(TEXT_DIM),
-                        );
-                        // Open the exact folder the agent needs to land in.
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Open tools folder").size(11.5))
-                                    .fill(CARD_HOVER)
-                                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                                    .corner_radius(CornerRadius::same(8)),
-                            )
-                            .clicked()
-                        {
-                            let tools =
-                                win_path(&state.workspace.tools_dir().display().to_string());
-                            actions.push(Action::RevealPath(tools));
-                        }
                     }
                 },
             );
             ui.add_space(14.0);
+
+            // Until the agent is in tools/ *and* the account is linked, a
+            // guided 3-step card replaces the bare "drop it in tools/"
+            // guesswork. A card already publishing a tunnel hostname proves
+            // the link across sessions; `playit.linked` keeps the card up
+            // through its own "✓ Agent Linked & Connected" confirmation.
+            let linked = state.playit.linked || state.cards.iter().any(|c| !c.tunnel.is_empty());
+            if !state.playit_installed || !linked || state.playit.linked {
+                playit_setup_card(ui, card_w, state, &mut actions);
+            }
 
             for card in &state.cards {
                 Frame::new()
@@ -3091,6 +3159,146 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
     actions
 }
 
+/// The guided 3-step Playit setup card: get `playit.exe`, link the account
+/// (one-click claim), then create the tunnel and paste the join address.
+fn playit_setup_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    state: &mut HubState,
+    actions: &mut Vec<Action>,
+) {
+    let button = |text: &str| {
+        egui::Button::new(RichText::new(text).size(11.5))
+            .fill(CARD_HOVER)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(CornerRadius::same(8))
+    };
+    section(ui, width, "Set up Playit.gg tunnels", |ui| {
+        // Step 1 — Get playit.exe (Windows x64)
+        ui.label(
+            RichText::new("Step 1 — Get playit.exe (Windows x64)")
+                .size(12.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Playit.gg lets friends join your server over the internet \
+                 without router port forwarding. Download the console agent \
+                 (playit.exe) below — not the Playit desktop app or the .msi \
+                 installer — then import it here.",
+            )
+            .size(11.5)
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(button("Download playit Agent (exe)")).clicked() {
+                actions.push(Action::OpenUrl(
+                    "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64.exe"
+                        .to_string(),
+                ));
+            }
+            if ui.add(button("Scan & Import playit.exe")).clicked() {
+                actions.push(Action::ScanImportPlayit);
+            }
+            if ui.add(button("Browse for playit.exe...")).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("playit agent", &["exe"])
+                    .pick_file()
+                {
+                    actions.push(Action::ImportPlayit(path.display().to_string()));
+                }
+            }
+            if ui.add(button("Open tools folder")).clicked() {
+                let tools = win_path(&state.workspace.tools_dir().display().to_string());
+                actions.push(Action::RevealPath(tools));
+            }
+        });
+        if !state.playit.error.is_empty() {
+            ui.add_space(6.0);
+            error_box(ui, &state.playit.error);
+        }
+
+        ui.add_space(12.0);
+
+        // Step 2 — Link Your Playit Account (One-Click Claim)
+        ui.label(
+            RichText::new("Step 2 — Link Your Playit Account (One-Click Claim)")
+                .size(12.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(state.playit_installed, button("Link Playit Account"))
+                .clicked()
+            {
+                actions.push(Action::ClaimPlayit);
+            }
+            if state.playit.linked {
+                pill(
+                    ui,
+                    "✓ Agent Linked & Connected",
+                    EMERALD,
+                    Color32::from_rgb(6, 46, 34),
+                    Color32::from_rgb(16, 110, 78),
+                );
+            } else if state.playit.claiming {
+                pill(
+                    ui,
+                    "Waiting for browser claim...",
+                    AMBER,
+                    AMBER.gamma_multiply(0.12),
+                    AMBER.gamma_multiply(0.30),
+                );
+            }
+            if let Some(url) = state.playit.claim_url.clone() {
+                if ui.add(button("Open Claim URL in Browser")).clicked() {
+                    actions.push(Action::OpenUrl(url));
+                }
+            }
+        });
+        if let Some(url) = &state.playit.claim_url {
+            ui.add_space(4.0);
+            ui.label(RichText::new(url).size(11.0).color(TEXT_DIM));
+        }
+
+        ui.add_space(12.0);
+
+        // Step 3 — Create Tunnel & Paste Your Join Address
+        ui.label(
+            RichText::new("Step 3 — Create Tunnel & Paste Your Join Address")
+                .size(12.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("In the Playit dashboard: Add Tunnel → Minecraft Java → 127.0.0.1:25565")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+        if ui.add(button("Open Playit Tunnels Page")).clicked() {
+            actions.push(Action::OpenUrl(
+                "https://playit.gg/account/tunnels".to_string(),
+            ));
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Paste your .ply.gg / .joinmc.link address using the ✎ button \
+                 on your server's Overview page.",
+            )
+            .size(11.5)
+            .color(TEXT_DIM),
+        );
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Workspace Backups
 // ---------------------------------------------------------------------------
@@ -3106,16 +3314,10 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
             pane_title(ui, HubTab::Backups);
             let card_w = ui.available_width();
 
-            // The Refresh spinner runs for a short, fixed window so a click
-            // visibly confirms the snapshots were re-scanned.
-            let now = std::time::Instant::now();
-            if state
-                .backups_refresh_until
-                .is_some_and(|until| now >= until)
-            {
-                state.backups_refresh_until = None;
-            }
-            let refreshing = state.backups_refresh_until.is_some();
+            // The spinner tracks the real worker round-trip: it turns from
+            // the click until the re-walked rows arrive, instead of running
+            // a fixed window over a synchronous scan.
+            let loading = state.backups_loading;
             // Bounded 32px toolbar row: `horizontal_centered` allocates the
             // full remaining pane height and pushes the snapshot list into a
             // giant black gap below.
@@ -3130,13 +3332,12 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                         )
                         .clicked()
                     {
-                        state.backups_refresh_until = Some(now + REFRESH_FEEDBACK);
                         actions.push(Action::RescanBackups);
                     }
-                    if refreshing {
+                    if loading {
                         ui.spinner();
                         ui.label(RichText::new("Refreshing…").size(11.5).color(TEXT_MUTED));
-                        // Keep the spinner turning for the whole window.
+                        // Keep the spinner turning for the whole walk.
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(16));
                     }
@@ -3157,21 +3358,36 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                         ui.set_min_height(160.0);
                         ui.vertical_centered(|ui| {
                             ui.add_space(36.0);
-                            ui.label(
-                                RichText::new("No snapshots yet")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "World snapshots taken before version switches and \
-                                     restores land here, one folder per server.",
-                                )
-                                .size(12.5)
-                                .color(TEXT_MUTED),
-                            );
+                            if loading {
+                                // First open: the walk is still on the
+                                // worker — a spinner, not an instant
+                                // "nothing here" flash.
+                                ui.spinner();
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Loading snapshots…")
+                                        .size(14.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(16));
+                            } else {
+                                ui.label(
+                                    RichText::new("No snapshots yet")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(TEXT),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "World snapshots taken before version switches and \
+                                         restores land here, one folder per server.",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
                         });
                     });
                 return;
@@ -3719,6 +3935,234 @@ mod tests {
         card.playit = true;
         card.tunnel = "cool.playit.gg:25565".to_string();
         assert_eq!(card.network_line(), "Tunnel: cool.playit.gg:25565");
+    }
+
+    /// The Tunnels pane guides a fresh install through all three Playit
+    /// setup steps instead of the bare "drop it in tools/" hint.
+    #[test]
+    fn tunnels_show_the_guided_setup_card_with_every_step() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
+        let render = |state: &mut HubState| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = tunnels(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+                .iter()
+                .map(|(_, _, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let joined = render(&mut HubState::default());
+        for expected in [
+            "Step 1 — Get playit.exe (Windows x64)",
+            "Playit.gg lets friends join your server over the internet",
+            "not the Playit desktop app",
+            "Download playit Agent (exe)",
+            "Scan & Import playit.exe",
+            "Browse for playit.exe...",
+            "Step 2 — Link Your Playit Account (One-Click Claim)",
+            "Link Playit Account",
+            "Step 3 — Create Tunnel & Paste Your Join Address",
+            "Add Tunnel → Minecraft Java → 127.0.0.1:25565",
+            "Open Playit Tunnels Page",
+            "✎ button",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in:\n{joined}"
+            );
+        }
+
+        // Claim in flight: the live status and the claim link are up.
+        let mut state = HubState {
+            playit_installed: true,
+            ..HubState::default()
+        };
+        state.playit.claiming = true;
+        state.playit.claim_url = Some("https://playit.gg/claim/AbC123".to_string());
+        let joined = render(&mut state);
+        assert!(
+            joined.contains("Waiting for browser claim..."),
+            "waiting pill missing in:\n{joined}"
+        );
+        assert!(
+            joined.contains("Open Claim URL in Browser"),
+            "claim button missing in:\n{joined}"
+        );
+        assert!(
+            joined.contains("https://playit.gg/claim/AbC123"),
+            "claim URL missing in:\n{joined}"
+        );
+
+        // Account linked: the confirmation stays visible.
+        state.playit.claiming = false;
+        state.playit.linked = true;
+        let joined = render(&mut state);
+        assert!(
+            joined.contains("✓ Agent Linked & Connected"),
+            "linked pill missing in:\n{joined}"
+        );
+    }
+
+    /// The setup card stands down once the agent is installed and a card
+    /// already publishes a tunnel hostname — the account is linked.
+    #[test]
+    fn the_guided_setup_card_stands_down_once_linked() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.playit_installed = true;
+        state.cards[0].tunnel = "cool-name.joinmc.link".to_string();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = tunnels(ui, &mut state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        let joined = texts
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("Step 1"),
+            "the card stands down once linked:\n{joined}"
+        );
+        assert!(!joined.contains("Scan & Import playit.exe"));
+        assert!(
+            joined.contains("cool-name.joinmc.link"),
+            "the per-server card still shows the tunnel:\n{joined}"
+        );
+    }
+
+    /// The setup buttons commit exactly the actions the app wires to the
+    /// worker (import, claim) and the browser (download, tunnels, claim URL).
+    #[test]
+    fn the_setup_buttons_commit_their_actions() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
+        let mut state = HubState {
+            playit_installed: true,
+            ..HubState::default()
+        };
+        let render = |state: &mut HubState| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = tunnels(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let click = |state: &mut HubState, at: egui::Pos2| -> Vec<Action> {
+            let mut actions = Vec::new();
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            actions = tunnels(ui, state);
+                        });
+                    },
+                );
+                output.drop_without_applying_deltas();
+            }
+            actions
+        };
+        let button_at = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
+            let (pos, size) = texts
+                .iter()
+                .find(|(_, _, t)| t.as_str() == needle)
+                .map(|(p, s, _)| (*p, *s))
+                .unwrap_or_else(|| panic!("button label not painted: {needle:?}"));
+            pos + size * 0.5
+        };
+
+        let texts = render(&mut state);
+        let out = click(&mut state, button_at(&texts, "Scan & Import playit.exe"));
+        assert_eq!(out, vec![Action::ScanImportPlayit], "scan button wiring");
+
+        let out = click(&mut state, button_at(&texts, "Link Playit Account"));
+        assert_eq!(out, vec![Action::ClaimPlayit], "claim button wiring");
+
+        let out = click(&mut state, button_at(&texts, "Download playit Agent (exe)"));
+        assert_eq!(
+            out,
+            vec![Action::OpenUrl(
+                "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64.exe"
+                    .to_string()
+            )],
+            "console agent download wiring"
+        );
+
+        let out = click(&mut state, button_at(&texts, "Open Playit Tunnels Page"));
+        assert_eq!(
+            out,
+            vec![Action::OpenUrl(
+                "https://playit.gg/account/tunnels".to_string()
+            )],
+            "tunnels page wiring"
+        );
     }
 
     #[test]
@@ -4291,6 +4735,70 @@ mod tests {
         );
     }
 
+    /// The disk-derived panes must spin while their walks run on the
+    /// worker — never flash an instant empty state over what used to be a
+    /// synchronous UI-thread freeze.
+    #[test]
+    fn disk_derived_panes_spin_while_the_worker_walks() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let render = |state: &mut HubState,
+                      pane: fn(&mut egui::Ui, &mut HubState) -> Vec<Action>| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = pane(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+
+        // Runtimes: opening the pane kicks the recursive JDK-tree walk to
+        // the worker, and the pane says so instead of blocking.
+        let mut state = HubState::default();
+        state.runtimes.loading = true;
+        let texts = render(&mut state, runtimes);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("Scanning installed JDKs")),
+            "the runtimes pane spins while the catalog is walked, got {:?}",
+            texts.iter().map(|t| &t.2).collect::<Vec<_>>()
+        );
+
+        // Backups: the first open must not flash "No snapshots yet"
+        // before the worker's reply lands.
+        let mut state = HubState {
+            backups_loading: true,
+            ..Default::default()
+        };
+        let texts = render(&mut state, backups);
+        assert!(
+            texts.iter().any(|t| t.2.contains("Loading snapshots")),
+            "the backups pane spins while the snapshots are walked, got {:?}",
+            texts.iter().map(|t| &t.2).collect::<Vec<_>>()
+        );
+        assert!(
+            !texts.iter().any(|t| t.2.contains("No snapshots yet")),
+            "an empty state must not flash while the walk is in flight"
+        );
+
+        // …and once the reply lands, the honest empty state returns.
+        state.backups_loading = false;
+        let texts = render(&mut state, backups);
+        assert!(
+            texts.iter().any(|t| t.2.contains("No snapshots yet")),
+            "the empty state returns once the walk finishes"
+        );
+    }
+
     /// Free Edition allows one active server: once the workspace is full the
     /// Migration Assistant's commit buttons must stand down entirely — no
     /// action, and no half-enabled button that trips validation instead.
@@ -4593,6 +5101,261 @@ mod tests {
         );
         output.drop_without_applying_deltas();
         assert!(actions.is_empty(), "rendering alone submits nothing");
+    }
+
+    #[test]
+    fn the_delete_confirmation_is_a_centered_modal_that_never_shifts_the_grid() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut state = HubState::default();
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha SMP", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Offline, 0)],
+        ));
+
+        let render = |state: &mut HubState| -> Vec<(egui::Pos2, egui::Vec2, String)> {
+            // egui's `Area` (which `Modal` wraps) runs a sizing pass on the
+            // frame it first appears, measuring content without painting it —
+            // so render two frames and read the second one, exactly what the
+            // real app's continuous repaint loop does.
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = projects(ui, state);
+                        });
+                    },
+                );
+                texts = painted_texts(&output);
+                output.drop_without_applying_deltas();
+            }
+            texts
+        };
+
+        // Baseline: the card's natural spot with no confirmation open.
+        let plain = render(&mut state);
+        let card_y = plain
+            .iter()
+            .find(|t| t.2 == "Alpha SMP")
+            .expect("the card paints its name")
+            .0
+            .y;
+
+        state.pending = Some(Pending::Delete("alpha".to_string()));
+        let modal = render(&mut state);
+
+        // The dialog names the server and states exactly what happens.
+        let title = modal
+            .iter()
+            .find(|t| t.2.contains("Delete \"Alpha SMP\"?"))
+            .expect("the modal title names the server");
+        assert!(
+            modal
+                .iter()
+                .any(|t| t.2.contains("permanently delete the server entry")),
+            "the managed body spells out the on-disk delete"
+        );
+        assert!(
+            modal.iter().any(|t| t.2 == "Delete Server"),
+            "the destructive action is labelled"
+        );
+        assert!(modal.iter().any(|t| t.2 == "Cancel"), "a way out");
+        assert!(
+            !modal.iter().any(|t| t.2.contains("Delete this server?")),
+            "the old inline amber box is gone"
+        );
+
+        // Centered on the pane…
+        let center_x = title.0.x + title.1.x / 2.0;
+        assert!(
+            (center_x - screen.center().x).abs() < 140.0,
+            "the modal sits horizontally centered, got x={center_x:.0}"
+        );
+        // …and the grid behind it did not move a pixel.
+        let card_y_modal = modal
+            .iter()
+            .find(|t| t.2 == "Alpha SMP")
+            .expect("the card still paints behind the scrim")
+            .0
+            .y;
+        assert!(
+            (card_y_modal - card_y).abs() < 1.0,
+            "the modal must not push the card grid down ({card_y} → {card_y_modal})"
+        );
+    }
+
+    #[test]
+    fn the_create_form_stacks_every_option_with_its_own_description() {
+        let ctx = egui::Context::default();
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut actions = Vec::new();
+                    create_panel(ui, &mut state, &mut actions);
+                    assert!(actions.is_empty(), "rendering alone submits nothing");
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+
+        // Each option is its own row: title…
+        for title in [
+            "Online Mode (Mojang Auth)",
+            "Auto-Link Playit.gg Tunnel",
+            "I agree to the Minecraft EULA (aka.ms/MinecraftEULA)",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.2 == title),
+                "missing stacked option {title:?}"
+            );
+        }
+        // …with a concise description directly underneath.
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("cracked / offline Minecraft launcher")),
+            "the online-mode description is its own line"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("tools\\playit.exe tunnel so friends can join")),
+            "the playit description is its own line"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("Required to generate eula=true")),
+            "the eula description is its own line"
+        );
+
+        // The footer stays clean: no capability pills under the buttons.
+        for pill in ["Auto-Java 8-25", "Direct Playit.gg Setup", "1–4 GB heap"] {
+            assert!(
+                !texts.iter().any(|t| t.2 == pill),
+                "the footer pill {pill:?} must be gone"
+            );
+        }
+    }
+
+    /// Regression: the stacked options must be *live* while the form is
+    /// idle — an earlier build passed `busy` (rather than `!busy`) as the
+    /// `enabled` flag, so every checkbox rendered but never responded.
+    #[test]
+    fn every_create_option_toggles_when_clicked() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+        assert!(!state.create.busy, "the form starts idle");
+
+        let run = |state: &mut HubState, events: Vec<egui::Event>| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut actions = Vec::new();
+                        create_panel(ui, state, &mut actions);
+                        assert!(actions.is_empty(), "rendering alone submits nothing");
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let click = |state: &mut HubState, at: egui::Pos2| {
+            run(
+                state,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run(
+                state,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+        let title_at = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
+            let (pos, size) = texts
+                .iter()
+                .find(|(_, _, t)| t.as_str() == needle)
+                .map(|(p, s, _)| (*p, *s))
+                .unwrap_or_else(|| panic!("option title not painted: {needle:?}"));
+            pos + size * 0.5
+        };
+
+        let texts = run(&mut state, vec![]);
+        let online = title_at(&texts, "Online Mode (Mojang Auth)");
+        let playit = title_at(&texts, "Auto-Link Playit.gg Tunnel");
+        let eula = title_at(
+            &texts,
+            "I agree to the Minecraft EULA (aka.ms/MinecraftEULA)",
+        );
+
+        assert!(state.create.online_mode, "online mode defaults to on");
+        click(&mut state, online);
+        assert!(
+            !state.create.online_mode,
+            "Online Mode must toggle off when clicked"
+        );
+
+        assert!(!state.create.playit, "playit defaults to off");
+        click(&mut state, playit);
+        assert!(
+            state.create.playit,
+            "Auto-Link Playit.gg Tunnel must toggle on when clicked"
+        );
+
+        assert!(!state.create.eula, "eula defaults to off");
+        click(&mut state, eula);
+        assert!(
+            state.create.eula,
+            "the EULA checkbox must toggle on when clicked"
+        );
     }
 
     fn scan(path: &str) -> ScanReport {

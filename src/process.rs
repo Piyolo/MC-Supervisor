@@ -487,7 +487,7 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        hide_console_window(&mut cmd);
+        crate::cmd::hide_console_window(&mut cmd);
 
         match cmd.spawn() {
             Ok(mut child) => {
@@ -688,22 +688,18 @@ fn fmt_uptime(d: Duration) -> String {
     }
 }
 
-/// Windows: keep a console child from opening its own console window. The
-/// GUI is a windows-subsystem binary, so without this every `java` (and
-/// playit) child pops a floating terminal — and closing that window kills the
-/// process. Output still reaches us through the piped stdout/stderr.
-#[cfg(windows)]
-fn hide_console_window(cmd: &mut Command) {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn hide_console_window(_cmd: &mut Command) {}
-
 /// Windows `ERROR_LOCK_VIOLATION`: `fs2` surfaces lock contention as a raw
 /// OS error rather than `ErrorKind::WouldBlock`.
 const WINDOWS_LOCK_VIOLATION: i32 = 33;
+
+/// True when a lock error means "another holder" (as opposed to a real I/O
+/// failure): `fs2` reports contention as `WouldBlock` or a raw
+/// `ERROR_LOCK_VIOLATION` / `EAGAIN`.
+pub(crate) fn lock_held_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
+        || e.raw_os_error() == Some(WINDOWS_LOCK_VIOLATION)
+        || e.raw_os_error() == Some(11) // EAGAIN (Unix)
+}
 
 /// True when another process holds `<server_dir>/world/session.lock`.
 ///
@@ -725,11 +721,7 @@ fn world_lock_held(server_dir: &Path) -> bool {
             let _ = fs2::FileExt::unlock(&file);
             false
         }
-        Err(e) => {
-            e.kind() == std::io::ErrorKind::WouldBlock
-                || e.raw_os_error() == Some(WINDOWS_LOCK_VIOLATION)
-                || e.raw_os_error() == Some(11) // EAGAIN (Unix)
-        }
+        Err(e) => lock_held_error(&e),
     };
     drop(file);
     held
@@ -786,7 +778,7 @@ impl Supervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        hide_console_window(&mut cmd);
+        crate::cmd::hide_console_window(&mut cmd);
 
         let mut child = cmd
             .spawn()

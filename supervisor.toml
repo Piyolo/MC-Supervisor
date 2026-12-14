@@ -1,9 +1,9 @@
 # ---------------------------------------------------------------------------
-# mc-supervisor configuration
+# MC-Supervisor configuration
 #
 # Everything server-specific lives HERE — the Rust binary contains no
 # server-specific branding, commands, or messages. Copy this file next to the
-# mc-supervisor executable (or point at it with: mc-supervisor --config <path>)
+# MC-Supervisor executable (or point at it with: MC-Supervisor --config <path>)
 # and adjust it for your own Minecraft server.
 # ---------------------------------------------------------------------------
 

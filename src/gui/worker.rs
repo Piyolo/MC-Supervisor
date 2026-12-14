@@ -36,6 +36,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::{broadcast, watch};
 
 // ---------------------------------------------------------------------------
@@ -131,6 +132,17 @@ pub enum EngineCmd {
     HubBuilds {
         mc: String,
     },
+    /// Recompute the Runtimes pane's catalog rows — a recursive directory
+    /// walk that must never run on the UI thread; answered with
+    /// [`WorkerMsg::JdkRows`].
+    HubJdkRows,
+    /// Re-walk every server's snapshot folders for the Workspace Backups
+    /// pane (another recursive walk + sidecar reads); answered with
+    /// [`WorkerMsg::HubBackups`].
+    HubBackups {
+        /// (slug, display name) pairs, as the hub's cards render them.
+        servers: Vec<(String, String)>,
+    },
     /// Provision a fresh managed server and install its jar; answered with
     /// [`WorkerMsg::Create`] progress/outcome events.
     CreateServer {
@@ -159,6 +171,16 @@ pub enum EngineCmd {
     SetPlayitDomain {
         domain: Option<String>,
     },
+    /// Guided Playit setup: land the agent in `<workspace>/tools/` — `src`
+    /// is a picked file, `None` scans the user's Downloads folder for
+    /// `playit*.exe`. Answered with [`WorkerMsg::PlayitSetup`].
+    PlayitImport {
+        src: Option<PathBuf>,
+    },
+    /// Guided Playit setup: run the agent once (hidden console) until it
+    /// prints its account-claim URL and reports the link; answered with
+    /// [`WorkerMsg::PlayitSetup`].
+    PlayitClaim,
     /// Set the focused server's heap (MB) for its next start; clamped to the
     /// plan window and persisted in `workspace.json`.
     SetRam {
@@ -253,10 +275,19 @@ pub enum WorkerMsg {
     /// Focus changed: the GUI swaps its live receivers to this server.
     Attached {
         slug: String,
+        /// `ServerEntry.name` from `workspace.json` — the hero card's title.
+        name: String,
+        /// `ServerEntry.icon` preset key (`grass`, `diamond`, … or `custom`)
+        /// for the hero card's 64×64 tile.
+        icon: String,
         /// The server's persisted heap pick (MB) for the Settings slider.
         ram_mb: u64,
         /// The server's persisted custom Join Address hostname, if any.
         playit_domain: Option<String>,
+        /// The server's tunnel-agent status (availability, lifecycle and
+        /// any endpoint it has published) — the dashboard's JOIN ADDRESS
+        /// badge and PLAYIT chip read it instead of the base config's.
+        playit: PlayitInfo,
         state: watch::Receiver<ServerState>,
         telemetry: watch::Receiver<Telemetry>,
         logs: broadcast::Receiver<LogLine>,
@@ -276,10 +307,22 @@ pub enum WorkerMsg {
         mc: String,
         builds: Vec<Build>,
     },
+    /// Runtimes pane catalog rows: the recursive size walk ran on the
+    /// worker, so opening the pane never blocks the UI thread.
+    JdkRows {
+        rows: Vec<crate::workspace::JdkRow>,
+    },
+    /// Workspace Backups pane rows: every snapshot folder walked (and each
+    /// `snapshot.json` read) on the worker, never on the UI thread.
+    HubBackups {
+        rows: Vec<crate::workspace::BackupRow>,
+    },
     /// Create Server job progress and outcome.
     Create(CreateEvent),
     /// Migration Assistant: scan results and import outcomes.
     Migration(MigrationEvent),
+    /// Guided Playit setup (Tunnels pane): import and account-link outcomes.
+    PlayitSetup(PlayitEvent),
     /// Backups-tab snapshot index and job outcomes.
     Backups(BackupsEvent),
     /// Content-tab plugin index and operation outcomes.
@@ -429,6 +472,21 @@ pub enum MigrationEvent {
     },
     /// A scan or import failed; the workspace is unchanged.
     Failed(String),
+}
+
+/// Guided Playit setup outcomes for the Tunnels pane's setup card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayitEvent {
+    /// The agent landed in `tools/` at `path`.
+    Imported { path: PathBuf },
+    /// Import failed (nothing in Downloads, copy error…); nothing changed.
+    ImportFailed { reason: String },
+    /// The agent printed its account-claim URL — open it in a browser.
+    ClaimUrl { url: String },
+    /// The agent reported the account linked: the claim is complete.
+    ClaimLinked,
+    /// The claim run failed (spawn error, agent exited before linking…).
+    ClaimFailed { reason: String },
 }
 
 /// Backups-tab jobs. Snapshot/restore copy whole world folders and are
@@ -599,6 +657,11 @@ pub fn spawn(cfg: Config, ctx: egui::Context) -> WorkerHandles {
 /// How often the hub-mode ticker refreshes every card's state.
 const HUB_TICK: Duration = Duration::from_millis(500);
 
+/// Minimum gap between console repaints while a log flood streams in (boot
+/// diagnostics, worldgen). One repaint per line pegs the CPU on full-frame
+/// redraws nobody can read; 10 fps still reads as instant.
+const LOG_REPAINT_GAP: Duration = Duration::from_millis(100);
+
 /// Body of the worker thread: open the workspace registry, publish the
 /// focused server's receivers, then serve commands until the GUI drops the
 /// sender. The 500 ms receive timeout doubles as the hub ticker — snapshots
@@ -621,6 +684,10 @@ fn run(
     // then `runtime` and the registry drop and the thread exits. Dropping the
     // runtime aborts every watcher and, with the supervisors, their children.
     loop {
+        // Fold any endpoint the tunnel agent resolved since the last pass
+        // into `workspace.json` (first write wins) before the next snapshot
+        // or focus carries it to the GUI.
+        reg.persist_resolved_playit();
         match cmd_rx.recv_timeout(HUB_TICK) {
             Ok(cmd) => {
                 if let Some(msg) = handle(&runtime, &mut reg, cmd, &ctx, &msg_tx) {
@@ -773,6 +840,15 @@ fn handle(
             start_create_job(runtime, reg, request, ctx, msg_tx);
             None
         }
+        // Disk walks for the hub panes: `jdk_rows` sizes every runtime
+        // tree and `backup_rows` walks every snapshot folder — seconds of
+        // stat calls that belong here, never on the UI thread.
+        EngineCmd::HubJdkRows => Some(WorkerMsg::JdkRows {
+            rows: reg.ws.jdk_rows(),
+        }),
+        EngineCmd::HubBackups { servers } => Some(WorkerMsg::HubBackups {
+            rows: workspace::backup_rows(&reg.ws, &servers),
+        }),
 
         // -- Migration Assistant (hub level, no focused server) -------------
         EngineCmd::ScanFolder { path } => match workspace::scan_folder(&path) {
@@ -813,6 +889,33 @@ fn handle(
         EngineCmd::SetPlayitDomain { domain } => match reg.set_playit_domain(domain) {
             Ok(note) => Some(WorkerMsg::Info(note)),
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        // Guided Playit setup (Tunnels pane): land the agent in tools/, then
+        // run it once hidden for the account-claim URL.
+        EngineCmd::PlayitImport { src } => match reg.ws.import_playit(src.as_deref()) {
+            Ok(path) => {
+                reg.refresh_usage();
+                push_hub(msg_tx, ctx, reg);
+                Some(WorkerMsg::PlayitSetup(PlayitEvent::Imported { path }))
+            }
+            Err(reason) => Some(WorkerMsg::PlayitSetup(PlayitEvent::ImportFailed { reason })),
+        },
+        EngineCmd::PlayitClaim => match reg.ws.shared_playit() {
+            Some(exe) => {
+                // One claim helper at a time: a repeat click replaces the run.
+                if let Some(prev) = reg.playit_claim.take() {
+                    prev.abort();
+                }
+                let tx = msg_tx.clone();
+                let ctx = ctx.clone();
+                reg.playit_claim = Some(runtime.spawn(async move {
+                    playit_claim_run(exe, &tx, &ctx).await;
+                }));
+                None
+            }
+            None => Some(WorkerMsg::PlayitSetup(PlayitEvent::ClaimFailed {
+                reason: "playit.exe is not installed yet".to_string(),
+            })),
         },
         EngineCmd::RelocateWorkspace { path } => match reg.relocate_workspace(&path) {
             Ok(note) => {
@@ -1197,12 +1300,14 @@ async fn lifecycle(sup: &Arc<Supervisor>, l: Lifecycle) -> anyhow::Result<()> {
     }
 }
 
-/// Drain the log broadcast and poke the GUI once per batch.
+/// Drain the log broadcast and poke the GUI, coalescing floods.
 ///
 /// Waits on `recv().await` (no busy loop), then empties the queue with
 /// `try_recv`. `Lagged` means we dropped lines to overflow — skip them and
-/// keep draining; `Closed` means the `Supervisor` is gone — stop.
+/// keep draining; `Closed` means the `Supervisor` is gone — stop. Repaints
+/// are spaced [`LOG_REPAINT_GAP`] apart while lines keep arriving.
 async fn forward_logs(mut logs: broadcast::Receiver<LogLine>, ctx: egui::Context) {
+    let mut next_repaint = Instant::now();
     loop {
         match logs.recv().await {
             Ok(_) => {}
@@ -1217,7 +1322,14 @@ async fn forward_logs(mut logs: broadcast::Receiver<LogLine>, ctx: egui::Context
                 Err(broadcast::error::TryRecvError::Closed) => return,
             }
         }
-        ctx.request_repaint();
+        let now = Instant::now();
+        if now >= next_repaint {
+            next_repaint = now + LOG_REPAINT_GAP;
+            ctx.request_repaint();
+        } else {
+            // The tail of the flood must still land on screen.
+            ctx.request_repaint_after(next_repaint - now);
+        }
     }
 }
 
@@ -1254,6 +1366,9 @@ struct Registry {
     base_slug: String,
     jobs: Arc<JobGuard>,
     java: Arc<JavaState>,
+    /// The guided-setup claim helper, if one is running. Held only to abort
+    /// it when a new claim run replaces it.
+    playit_claim: Option<tokio::task::JoinHandle<()>>,
     /// Cached workspace usage. Recomputed only when the workspace structure
     /// changes, so the 500 ms hub ticker never walks the tree.
     usage: WorkspaceUsage,
@@ -1279,22 +1394,37 @@ impl Registry {
         let mut index = WorkspaceIndex::load(&ws.path);
 
         let mut dirty = workspace::auto_link_once(&config_dir, &mut book, &mut index);
+        // Drop `api.playit.gg` join addresses an older parser auto-saved —
+        // the API host is not a player endpoint (see `tunnel::is_api_playit_host`).
+        if index.purge_api_playit_domains() {
+            dirty = true;
+        }
 
         // The GUI's own config always has an entry, so a respawn or a first
-        // run without `workspaces.toml` still has something to focus.
-        let base_slug = match find_by_dir(&index, &ws, &cfg.server_dir) {
-            Some(entry) => entry.slug.clone(),
-            None => {
-                let entry = legacy_entry(&index, cfg);
-                let slug = entry.slug.clone();
-                index.upsert(entry);
-                dirty = true;
-                slug
+        // run without `workspaces.toml` still has something to focus. An
+        // unconfigured `server_dir` (fresh install, no server picked yet) is
+        // the "no server selected yet" placeholder — never invent a phantom
+        // card for it; the Projects Hub (Create Server / Import Existing
+        // Folder) is the entry point there.
+        let base_slug = if cfg.is_unconfigured() {
+            String::new()
+        } else {
+            match find_by_dir(&index, &ws, &cfg.server_dir) {
+                Some(entry) => entry.slug.clone(),
+                None => {
+                    let entry = legacy_entry(&index, cfg);
+                    let slug = entry.slug.clone();
+                    index.upsert(entry);
+                    dirty = true;
+                    slug
+                }
             }
         };
         // Sidecars from the pre-workspace layout (`<config_dir>/updates`)
         // move into the workspace state dir so Versions stays truthful.
-        let _ = workspace::adopt_state(&cfg.updates_dir, &ws, &base_slug);
+        if !base_slug.is_empty() {
+            let _ = workspace::adopt_state(&cfg.updates_dir, &ws, &base_slug);
+        }
         if dirty {
             let _ = index.save(&ws.path);
         }
@@ -1314,11 +1444,15 @@ impl Registry {
             base_slug,
             jobs: Arc::new(JobGuard::default()),
             java: Arc::new(JavaState::default()),
+            playit_claim: None,
         };
         // Unreachable in practice (the entry above always exists); surface a
-        // failure instead of starting with no server attached.
-        if let Err(e) = reg.focus(&reg.base_slug.clone(), runtime, ctx, tx) {
-            let _ = tx.send(WorkerMsg::Error(e.to_string()));
+        // failure instead of starting with no server attached. A fresh install
+        // with no server selected has no entry to focus — the Hub is home.
+        if !reg.base_slug.is_empty() {
+            if let Err(e) = reg.focus(&reg.base_slug.clone(), runtime, ctx, tx) {
+                let _ = tx.send(WorkerMsg::Error(e.to_string()));
+            }
         }
         reg
     }
@@ -1372,12 +1506,25 @@ impl Registry {
         let previous = self.focused.replace(slug.to_string());
         let _ = self.focus_tx.send(Some(slug.to_string()));
         self.touch_last_active(slug);
-        let (sup, ram_mb, playit_domain, state, telemetry, logs) = {
+        let (sup, name, icon, ram_mb, playit_domain, playit, state, telemetry, logs) = {
             let r = self.runtimes.get(slug).expect("runtime just ensured");
+            // The agent's availability follows the entry's PLAYIT flag and
+            // the shared `tools/playit.exe`, both of which can change after
+            // the runtime was built — re-resolve it on every visit so the
+            // dashboard chip never reports a stale "not configured".
+            let mut playit = r.playit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            playit.configured = self
+                .index
+                .entry(slug)
+                .is_some_and(|e| self.runtime_config(e).resolved_playit_command().is_some());
+            let entry = self.index.entry(slug);
             (
                 Arc::clone(&r.sup),
-                self.index.entry(slug).map(|e| e.ram_mb).unwrap_or(2048),
-                self.index.entry(slug).and_then(|e| e.playit_domain.clone()),
+                entry.map(|e| e.name.clone()).unwrap_or_default(),
+                entry.map(|e| e.icon.clone()).unwrap_or_default(),
+                entry.map(|e| e.ram_mb).unwrap_or(2048),
+                entry.and_then(|e| e.playit_domain.clone()),
+                playit,
                 r.sup.state_watch(),
                 r.sup.telemetry_watch(),
                 r.sup.subscribe_logs(),
@@ -1385,8 +1532,11 @@ impl Registry {
         };
         let _ = tx.send(WorkerMsg::Attached {
             slug: slug.to_string(),
+            name,
+            icon,
             ram_mb,
             playit_domain,
+            playit,
             state,
             telemetry,
             logs,
@@ -1706,6 +1856,30 @@ impl Registry {
         })
     }
 
+    /// Persist whatever public endpoint a live tunnel agent has resolved —
+    /// a `*.joinmc.link` / `*.ply.gg` hostname or the raw `ip:port`
+    /// connect endpoint — into `workspace.json`. First write wins (see
+    /// [`WorkspaceIndex::remember_playit_domain`]), so a domain the
+    /// operator saved by hand is never overwritten; once stored, the JOIN
+    /// ADDRESS badge keeps showing it after the server stops. Called from
+    /// the worker's tick loop, never mid-command.
+    fn persist_resolved_playit(&mut self) {
+        let resolved: Vec<(String, String)> = self
+            .runtimes
+            .iter()
+            .filter_map(|(slug, rt)| {
+                let info = rt.playit.lock().unwrap_or_else(|e| e.into_inner());
+                info.best_address()
+                    .map(|address| (slug.clone(), address.to_string()))
+            })
+            .collect();
+        for (slug, address) in resolved {
+            if self.index.remember_playit_domain(&slug, &address) {
+                let _ = self.index.save(&self.ws.path);
+            }
+        }
+    }
+
     /// Re-point the active workspace at `path`. Refused while any server
     /// runs: every runtime resolves its folders through the workspace root,
     /// so a swap under live children would detach them (same rule as a
@@ -1742,7 +1916,9 @@ impl Registry {
     }
 }
 
-/// Fold `[playit]` console lines into the runtime's tunnel status.
+/// Fold `[playit]` console lines into the runtime's tunnel status. Ordinary
+/// game lines are ignored outright — during a log flood they must not poke
+/// the GUI once per line.
 async fn watch_playit(
     mut logs: broadcast::Receiver<LogLine>,
     info: Arc<Mutex<PlayitInfo>>,
@@ -1751,15 +1927,101 @@ async fn watch_playit(
     loop {
         match logs.recv().await {
             Ok(line) => {
-                info.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe(&line.text);
-                ctx.request_repaint();
+                if crate::tunnel::is_playit(&line.text) {
+                    info.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(&line.text);
+                    ctx.request_repaint();
+                }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
+}
+
+/// Guided setup: run the agent once (`--stdout`, hidden console) until it
+/// reports the account linked, streaming its claim URL and link progress to
+/// the GUI. The helper is killed once linked — the engine spawns its own
+/// agent per server run, and two agents would fight over the tunnels.
+async fn playit_claim_run(exe: PathBuf, tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context) {
+    fn send(event: PlayitEvent, tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context) {
+        let _ = tx.send(WorkerMsg::PlayitSetup(event));
+        ctx.request_repaint();
+    }
+
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.arg("--stdout")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::cmd::hide_console_window(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            send(
+                PlayitEvent::ClaimFailed {
+                    reason: format!("could not start {}: {e}", exe.display()),
+                },
+                tx,
+                ctx,
+            );
+            return;
+        }
+    };
+
+    // Both streams carry agent output; fold every line into one status.
+    fn forward_lines(
+        pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+        line_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) {
+        let Some(pipe) = pipe else { return };
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    forward_lines(child.stdout.take(), line_tx.clone());
+    forward_lines(child.stderr.take(), line_tx.clone());
+    drop(line_tx);
+
+    let mut info = PlayitInfo::default();
+    while let Some(raw) = line_rx.recv().await {
+        let line = crate::ansi::strip_ansi(&raw);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let before_url = info.claim_url.clone();
+        let was_connected = info.connected;
+        info.observe(&format!("[playit] {line}"));
+        if info.claim_url != before_url {
+            if let Some(url) = info.claim_url.clone() {
+                send(PlayitEvent::ClaimUrl { url }, tx, ctx);
+            }
+        }
+        if info.connected && !was_connected {
+            send(PlayitEvent::ClaimLinked, tx, ctx);
+            let _ = child.start_kill();
+            return;
+        }
+    }
+    // The agent went quiet before reporting a link.
+    send(
+        PlayitEvent::ClaimFailed {
+            reason: info
+                .error
+                .unwrap_or_else(|| "the agent exited before the account was linked".to_string()),
+        },
+        tx,
+        ctx,
+    );
 }
 
 /// Re-send Targets from disk whenever the focused server changes state, so
@@ -2645,6 +2907,7 @@ mod tests {
             base_slug: "alpha".to_string(),
             jobs: Arc::new(JobGuard::default()),
             java: Arc::new(JavaState::default()),
+            playit_claim: None,
         }
     }
 
@@ -2787,6 +3050,72 @@ mod tests {
         assert!(matches!(reply, Some(WorkerMsg::Info(_))));
         assert_eq!(reg.index.entry("alpha").unwrap().playit_domain, None);
         assert_eq!(fresh.join_address(), "localhost:25565");
+    }
+
+    #[test]
+    fn a_resolved_tunnel_address_persists_and_never_replaces_a_saved_domain() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+
+        // The agent publishes its public hostname mid-run.
+        {
+            let alpha = reg.runtimes.get("alpha").expect("runtime");
+            let mut info = alpha.playit.lock().unwrap_or_else(|e| e.into_inner());
+            info.observe("[playit] Tunnel running on alpha.joinmc.link:25565");
+        }
+        reg.persist_resolved_playit();
+        assert_eq!(
+            reg.index.entry("alpha").unwrap().playit_domain.as_deref(),
+            Some("alpha.joinmc.link:25565"),
+            "captured from the run"
+        );
+        assert_eq!(
+            WorkspaceIndex::load(&reg.ws.path)
+                .entry("alpha")
+                .unwrap()
+                .playit_domain
+                .as_deref(),
+            Some("alpha.joinmc.link:25565"),
+            "persisted in workspace.json so OFFLINE keeps the address"
+        );
+
+        // A different endpoint on a later run never replaces the first one…
+        {
+            let alpha = reg.runtimes.get("alpha").expect("runtime");
+            let mut info = alpha.playit.lock().unwrap_or_else(|e| e.into_inner());
+            info.observe("[playit] Tunnel running on other.joinmc.link:25565");
+        }
+        reg.persist_resolved_playit();
+        assert_eq!(
+            reg.index.entry("alpha").unwrap().playit_domain.as_deref(),
+            Some("alpha.joinmc.link:25565"),
+            "first write wins"
+        );
+
+        // …and neither does a hostname the operator saves by hand.
+        let _ = handle(
+            &rt,
+            &mut reg,
+            EngineCmd::SetPlayitDomain {
+                domain: Some("mine.joinmc.link".into()),
+            },
+            &ctx,
+            &tx,
+        );
+        reg.persist_resolved_playit();
+        assert_eq!(
+            reg.index.entry("alpha").unwrap().playit_domain.as_deref(),
+            Some("mine.joinmc.link"),
+            "the operator's domain is never overwritten"
+        );
+
+        // A runtime-less entry (never visited) is left alone.
+        reg.persist_resolved_playit();
+        assert_eq!(reg.index.entry("beta").unwrap().playit_domain, None);
     }
 
     #[test]

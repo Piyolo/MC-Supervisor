@@ -1,9 +1,9 @@
-//! Dashboard screen: status strip, control bar with confirm dialogs, live
-//! console, command box, and the close-while-running flow.
+//! Dashboard screen: Overview hero/control center, dedicated console tab,
+//! sidebar navigation, confirm dialogs, and the close-while-running flow.
 //!
-//! Like the onboarding wizard, [`show`] is a pure function of
-//! [`DashboardState`] plus the worker handles: it renders, returns the
-//! occasional [`Action`], and lets [`super::app`] own every side effect
+//! [`overview_tab`] and [`console_tab`] are pure functions of
+//! [`DashboardState`] plus the engine snapshot: they render, return the
+//! occasional [`Action`], and let [`super::app`] own every side effect
 //! (dispatching engine commands, routing screens). Everything that doesn't
 //! need a window — the confirm-kind mapping, the command-box key logic, the
 //! close-flow state machine, uptime formatting, log draining — lives here as
@@ -19,6 +19,7 @@ pub use super::content::content_tab;
 use super::content::ContentState;
 pub use super::files::files_tab;
 use super::files::FilesState;
+use super::icons;
 use super::theme;
 use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
@@ -26,11 +27,12 @@ use super::ui_state::{
 };
 pub use super::versions::versions_tab;
 use super::versions::VersionsState;
-use super::worker::{EngineCmd, Lifecycle, WorkerHandles};
+use super::worker::{EngineCmd, Lifecycle};
 pub use super::worlds::worlds_tab;
 use super::worlds::WorldsState;
 use crate::process::{LogLine, ServerState, Telemetry};
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -100,11 +102,14 @@ pub struct ListsState {
     pub banned: Vec<String>,
 }
 
-/// Sidebar tabs.
+/// Sidebar tabs: a dedicated Overview (hero + power controls + info cards)
+/// and a dedicated Console (full-viewport terminal) on top of the existing
+/// management tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
     Overview,
+    Console,
     Players,
     Versions,
     Content,
@@ -115,8 +120,9 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Overview,
+        Tab::Console,
         Tab::Players,
         Tab::Versions,
         Tab::Content,
@@ -126,9 +132,20 @@ impl Tab {
         Tab::Settings,
     ];
 
+    /// The sidebar's grouped sections, in order: `(header, tabs)`.
+    pub const GROUPS: [(&str, &[Tab]); 3] = [
+        ("OPERATE", &[Tab::Overview, Tab::Console, Tab::Players]),
+        (
+            "CONFIGURE",
+            &[Tab::Versions, Tab::Content, Tab::Worlds, Tab::Files],
+        ),
+        ("SYSTEM", &[Tab::Backups, Tab::Settings]),
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Overview => "Console & Overview",
+            Tab::Overview => "Overview",
+            Tab::Console => "Console",
             Tab::Players => "Players & Access",
             Tab::Versions => "Versions",
             Tab::Content => "Content",
@@ -136,6 +153,21 @@ impl Tab {
             Tab::Files => "Files",
             Tab::Backups => "Backups",
             Tab::Settings => "Settings",
+        }
+    }
+
+    /// The 14×14 sidebar glyph for the tab.
+    pub fn icon(self) -> icons::NavIcon {
+        match self {
+            Tab::Overview => icons::NavIcon::Grid,
+            Tab::Console => icons::NavIcon::Terminal,
+            Tab::Players => icons::NavIcon::Shield,
+            Tab::Versions => icons::NavIcon::Layers,
+            Tab::Content => icons::NavIcon::Package,
+            Tab::Worlds => icons::NavIcon::Globe,
+            Tab::Files => icons::NavIcon::Folder,
+            Tab::Backups => icons::NavIcon::SnapshotClock,
+            Tab::Settings => icons::NavIcon::Sliders,
         }
     }
 }
@@ -165,7 +197,7 @@ pub struct DashboardState {
     pub playit: PlayitInfo,
     /// Operator override for the Join Address, carried by `Attached`.
     pub playit_domain: Option<String>,
-    /// Frame time of the last header copy; drives the "Copied!" badge.
+    /// Frame time of the last copy; drives the "✓ Copied" indicator.
     pub join_copied_at: Option<f64>,
     /// The inline Join Address editor is open.
     pub join_editing: bool,
@@ -175,9 +207,22 @@ pub struct DashboardState {
     pub join_edit_input: String,
     /// Header card metadata (filled by the shell).
     pub server_name: String,
+    /// `ServerEntry.icon` preset key for the hero card's 64×64 tile.
+    pub server_icon: String,
     pub server_dir: String,
     pub max_players: u32,
     pub minecraft_version: String,
+    /// Java runtime label for the hero info card ("Java 21 (auto)", …).
+    pub java_label: String,
+    /// Allocated heap (MB) for the hero info card.
+    pub ram_mb: u64,
+    /// `online-mode` from server.properties (cracked-aware).
+    pub online_mode: bool,
+    /// Per-server console buffers kept across Hub navigation, keyed by
+    /// workspace slug ([`DashboardState::switch_console`]).
+    pub consoles: HashMap<String, LogBuffer>,
+    /// Slug that owns [`Self::console`]; `None` before the first attach.
+    pub console_slug: Option<String>,
     /// Versions tab state (selection, targets, gating).
     pub versions: VersionsState,
     /// Backups tab state (snapshot index, two-step delete, toasts).
@@ -190,6 +235,28 @@ pub struct DashboardState {
     pub files: FilesState,
     /// App logo texture for the nav rail (loaded once by the shell).
     pub logo: Option<egui::TextureHandle>,
+}
+
+impl DashboardState {
+    /// Move the console to `slug`'s buffer. Switching away stashes the
+    /// current history under its own slug; switching back restores it, so
+    /// `← Home & Projects` → re-open never loses output. Re-attaching the
+    /// same slug is a no-op, and the pre-attach scratch buffer becomes the
+    /// first owner's history (its lines were already drained into it).
+    pub fn switch_console(&mut self, slug: &str) {
+        if self.console_slug.as_deref() == Some(slug) {
+            return;
+        }
+        if let Some(previous) = self.console_slug.take() {
+            let next = self
+                .consoles
+                .remove(slug)
+                .unwrap_or_else(|| LogBuffer::new(CONSOLE_CAP));
+            let stashed = std::mem::replace(&mut self.console, next);
+            self.consoles.insert(previous, stashed);
+        }
+        self.console_slug = Some(slug.to_string());
+    }
 }
 
 impl Default for DashboardState {
@@ -214,9 +281,15 @@ impl Default for DashboardState {
             join_edit_focus: false,
             join_edit_input: String::new(),
             server_name: String::new(),
+            server_icon: String::new(),
             server_dir: String::new(),
             max_players: 20,
             minecraft_version: String::new(),
+            java_label: String::new(),
+            ram_mb: crate::workspace::default_ram_mb(),
+            online_mode: true,
+            consoles: HashMap::new(),
+            console_slug: None,
             versions: VersionsState::default(),
             backups: BackupsState::default(),
             content: ContentState::default(),
@@ -232,8 +305,8 @@ impl Default for DashboardState {
 pub enum Action {
     /// Dispatch an engine command (lifecycle or raw console line).
     Send(EngineCmd),
-    /// Back to the onboarding wizard (the shell prefills the path).
-    ChangeServer,
+    /// Reveal the focused server's folder in the OS file manager.
+    OpenFolder,
     /// Persist (or clear, with `None`) the focused server's custom Join
     /// Address hostname in `workspace.json`.
     SetPlayitDomain { domain: Option<String> },
@@ -243,36 +316,71 @@ pub enum Action {
 // View
 // ---------------------------------------------------------------------------
 
-/// Draw the dashboard; returns the action the shell must perform, if any.
+/// Overview tab: the Aternos-style control center — hero card (identity,
+/// Join Address, telemetry chips), the primary action bar, and the two
+/// info cards. No log terminal here; that is [`console_tab`]'s job.
 ///
 /// `suppress_confirm` hides the Stop/Restart/Drain confirm modal while the
 /// close-while-running dialog (or its stopping wait) is active, so the two
-/// modals can never stack (review fix). Log draining happens in the shell
-/// every frame (see [`drain_logs`]) so lines logged on other screens aren't
-/// lost.
-pub fn show(
+/// modals can never stack (review fix).
+pub fn overview_tab(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
     last_info: Option<&str>,
-    handles: &mut WorkerHandles,
+    engine_state: ServerState,
+    tel: &Telemetry,
+    action: &mut Option<Action>,
     suppress_confirm: bool,
-) -> Option<Action> {
-    let mut action = None;
+) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            header_card(ui, state, engine_state, tel, action);
+            ui.add_space(8.0);
+            control_bar(ui, state, engine_state, action);
 
-    // Non-blocking watch read: `borrow_and_update` marks the value seen,
-    // draining whatever changed this frame — no channel, no poll command.
-    let engine_state = *handles.state.borrow_and_update();
+            // Last `WorkerMsg::Info`, kept until replaced (ruling 6 — no
+            // timer), rendered as a small status line under the controls.
+            if let Some(info) = last_info {
+                ui.label(RichText::new(info).small().weak());
+            }
 
-    control_bar(ui, state, engine_state, &mut action);
-
-    // Last `WorkerMsg::Info`, kept until replaced (ruling 6 — no timer),
-    // rendered as a small status line under the control bar.
-    if let Some(info) = last_info {
-        ui.label(RichText::new(info).small().weak());
-    }
+            ui.add_space(10.0);
+            overview_info_cards(ui, state, action);
+        });
 
     if !suppress_confirm {
-        confirm_modal(ui, state, &mut action);
+        confirm_modal(ui, state, action);
+    }
+}
+
+/// Console tab: a compact single-line top bar (identity, status, Join
+/// Address, quick Start/Restart/Stop), then a full-height log terminal
+/// with its filter bar and the bottom command box.
+pub fn console_tab(
+    ui: &mut egui::Ui,
+    state: &mut DashboardState,
+    engine_state: ServerState,
+    action: &mut Option<Action>,
+    suppress_confirm: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let name = if state.server_name.trim().is_empty() {
+            "Minecraft Server"
+        } else {
+            state.server_name.as_str()
+        };
+        ui.label(RichText::new(name).size(15.0).strong());
+        status_pill(ui, engine_state);
+        join_address_row(ui, state, action);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            compact_controls(ui, state, engine_state, action);
+        });
+    });
+    ui.add_space(8.0);
+
+    if !suppress_confirm {
+        confirm_modal(ui, state, action);
     }
 
     // Pin the command bar to the bottom edge of the tab first, then hand the
@@ -280,7 +388,7 @@ pub fn show(
     // overflow by its own frame margin, pushing the command bar past the
     // window edge.
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        command_box(ui, state, &mut action);
+        command_box(ui, state, action);
         ui.add_space(8.0);
 
         let body_rect = ui.available_rect_before_wrap();
@@ -291,22 +399,22 @@ pub fn show(
         );
         console_panel(&mut body, state);
     });
-
-    action
 }
 
-/// Top status header card: server identity, folder badge, status pill, the
-/// clickable Join Address, metric chips and the playit tunnel chip (spec:
-/// structured header bar).
-pub fn header_card(
+/// Hero card: 64×64 server icon, the workspace's `ServerEntry.name`, the
+/// status pill, the folder path, the Join Address row (badge + copy + ✎)
+/// and the telemetry chips.
+fn header_card(
     ui: &mut egui::Ui,
     state: &mut DashboardState,
     engine_state: ServerState,
     tel: &Telemetry,
     action: &mut Option<Action>,
 ) {
-    theme::card().show(ui, |ui| {
+    theme::card_full(ui, |ui| {
         ui.horizontal(|ui| {
+            icons::tile(ui, &state.server_icon, 64.0);
+            ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     let name = if state.server_name.trim().is_empty() {
@@ -329,16 +437,6 @@ pub fn header_card(
                         .size(11.0)
                         .color(theme::MUTED),
                 );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_change = engine_state == ServerState::Offline;
-                let response = ui.add_enabled(can_change, egui::Button::new("Change server…"));
-                if response
-                    .on_disabled_hover_text("Stop the server before switching directories")
-                    .clicked()
-                {
-                    *action = Some(Action::ChangeServer);
-                }
             });
         });
 
@@ -407,6 +505,17 @@ fn status_pill(ui: &mut egui::Ui, state: ServerState) {
         });
 }
 
+/// The LAN endpoint the server listens on — the join address of last
+/// resort, and the secondary line shown while a tunnel is pending.
+fn lan_address(state: &DashboardState) -> String {
+    let port = if state.server_dir.is_empty() {
+        25565
+    } else {
+        crate::server_files::port(std::path::Path::new(&state.server_dir)).unwrap_or(25565)
+    };
+    format!("localhost:{port}")
+}
+
 /// The Join Address shown in the header: the operator's custom hostname,
 /// else the tunnel's best endpoint (domain preferred, raw connect endpoint
 /// as fallback), else the local endpoint the server listens on.
@@ -422,21 +531,48 @@ fn join_address(state: &DashboardState) -> String {
     if let Some(best) = state.playit.best_address() {
         return best.to_string();
     }
-    let port = if state.server_dir.is_empty() {
-        25565
-    } else {
-        crate::server_files::port(std::path::Path::new(&state.server_dir)).unwrap_or(25565)
-    };
-    format!("localhost:{port}")
+    lan_address(state)
 }
 
-/// How long the "Copied!" badge stays up after a click.
+/// True while Playit is on for this server (the agent resolves — the
+/// PLAYIT flag and `tools/playit.exe` are both in place) but no public
+/// endpoint has been captured yet: no saved domain, nothing the agent has
+/// printed. The badge then previews what the next boot publishes instead
+/// of presenting `localhost:25565` as if it were the public address.
+fn playit_pending(state: &DashboardState) -> bool {
+    state.playit.configured
+        && state
+            .playit_domain
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        && state.playit.best_address().is_none()
+}
+
+/// Copy for the pending-tunnel chip. Before the agent reports the tunnel up
+/// it previews the next boot; once connected without a captured address it
+/// asks for the playit.gg address via ✎ — the agent's logs never print it,
+/// so pasting is the only way the badge can learn it.
+fn pending_copy(state: &DashboardState) -> (&'static str, &'static str) {
+    if state.playit.connected {
+        (
+            "Set tunnel domain (click ✎)",
+            "Tunnel connected — click ✎ and paste the public address from playit.gg",
+        )
+    } else {
+        (
+            "Playit tunnel (starts on boot)",
+            "The public join address appears here once the tunnel connects",
+        )
+    }
+}
+
+/// How long the "✓ Copied" indicator stays up after a copy click.
 const COPIED_SECS: f64 = 2.0;
 
-/// Join Address row of the header card. Clicking the address copies it (and
-/// flashes a green "Copied!" badge); the ✎ button opens a one-line editor
-/// for a custom `*.joinmc.link` hostname. The `[SUPERVISOR]` console line
-/// points users at exactly this row.
+/// Join Address row: the badge (or the pending-tunnel chip), a copy icon
+/// button and the ✎ editor toggle. The badge itself is display-only —
+/// copying is the copy button's one job.
 fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
     ui.horizontal(|ui| {
         ui.label(
@@ -482,56 +618,110 @@ fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut 
 
         let address = join_address(state);
         let now = ui.ctx().input(|i| i.time);
-        let copied = state.join_copied_at.is_some_and(|t| now - t < COPIED_SECS);
-        let tint = if copied { theme::GREEN } else { theme::ACCENT };
-        let resp = egui::Frame::new()
-            .fill(tint.gamma_multiply(0.10))
-            .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.45)))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(&address)
-                        .monospace()
-                        .size(12.0)
-                        .color(theme::TEXT),
-                )
-            })
-            .response;
-        let resp = resp.on_hover_text("Click to copy the join address");
-        if resp.clicked() {
-            ui.ctx().copy_text(address.clone());
-            state.join_copied_at = Some(now);
-        }
-        if copied {
-            theme::badge(ui, "Copied!", theme::GREEN);
+        if playit_pending(state) {
+            // No public endpoint yet: preview the tunnel instead of
+            // presenting the LAN endpoint as the public join address.
+            let (label, hover) = pending_copy(state);
+            egui::Frame::new()
+                .fill(theme::AMBER.gamma_multiply(0.10))
+                .stroke(egui::Stroke::new(1.0, theme::AMBER.gamma_multiply(0.45)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(label).size(12.0).color(theme::TEXT));
+                })
+                .response
+                .on_hover_text(hover);
+            ui.label(
+                RichText::new(format!("LAN {address}"))
+                    .monospace()
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        } else {
+            let copied = state.join_copied_at.is_some_and(|t| now - t < COPIED_SECS);
+            let tint = if copied { theme::GREEN } else { theme::ACCENT };
+            egui::Frame::new()
+                .fill(tint.gamma_multiply(0.10))
+                .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.45)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&address)
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::TEXT),
+                    )
+                });
+            if copied {
+                theme::badge(ui, "✓ Copied", theme::GREEN);
+                // Self-schedule the expiry so the indicator clears even when
+                // the rolling ticker is parked (server OFFLINE).
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            // The one place a join address gets copied.
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+            let icon_tint = if response.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            };
+            icons::copy_squares(ui.painter(), rect.shrink(4.0), icon_tint);
+            let response = response.on_hover_text("Copy join address");
+            if response.clicked() {
+                ui.ctx().copy_text(address.clone());
+                state.join_copied_at = Some(now);
+            }
         }
         if ui
             .small_button("✎")
-            .on_hover_text("Set a custom join address (e.g. your-name.joinmc.link)")
+            .on_hover_text("Set custom .ply.gg / .joinmc.link domain")
             .clicked()
         {
             state.join_editing = true;
             state.join_edit_focus = true;
-            state.join_edit_input = address;
+            // A pending tunnel prefills blank: `localhost` is not what the
+            // operator is about to type.
+            state.join_edit_input = if playit_pending(state) {
+                String::new()
+            } else {
+                address
+            };
         }
     });
 }
 
-/// Tunnel status chip: dot + PLAYIT + address/state.
-fn playit_chip(ui: &mut egui::Ui, playit: &PlayitInfo) {
-    let (color, full) = if playit.error.is_some() {
+/// Tunnel status as `(colour, text)`: shared by the PLAYIT chip and the
+/// Network info card so the two can never disagree.
+fn playit_status(playit: &PlayitInfo) -> (Color32, String) {
+    if playit.error.is_some() {
         (theme::RED, "error".to_string())
     } else if playit.running {
         (
             theme::GREEN,
-            playit.address.clone().unwrap_or_else(|| "connected".into()),
+            playit.address.clone().unwrap_or_else(|| {
+                if playit.connected {
+                    "connected".into()
+                } else {
+                    "connecting".into()
+                }
+            }),
         )
     } else if playit.configured {
-        (theme::MUTED, "off".to_string())
+        (theme::MUTED, "ready".to_string())
     } else {
         (theme::MUTED, "not configured".to_string())
-    };
+    }
+}
+
+/// Tunnel status chip: dot + PLAYIT + address/state. Configured but not
+/// yet connected reads `ready` — the agent resolves (PLAYIT on + the
+/// shared `tools/playit.exe`) and starts with the next boot.
+fn playit_chip(ui: &mut egui::Ui, playit: &PlayitInfo) {
+    let (color, full) = playit_status(playit);
     // Long tunnel addresses must not push the chip past the card edge.
     let value = if full.chars().count() > 34 {
         format!("{}…", full.chars().take(33).collect::<String>())
@@ -634,6 +824,103 @@ fn controls_table(state: ServerState) -> [(&'static str, bool, ControlClick); 6]
     ]
 }
 
+/// Console top bar's quick trio — Start, Restart, Stop — from the same
+/// [`controls_table`] the full action bar uses (ruling 3 holds here too).
+fn compact_controls(
+    ui: &mut egui::Ui,
+    state: &mut DashboardState,
+    engine_state: ServerState,
+    action: &mut Option<Action>,
+) {
+    let table = controls_table(engine_state);
+    for index in [0usize, 2, 1] {
+        let (label, enabled, click) = table[index];
+        if ui.add_enabled(enabled, styled_control(label)).clicked() {
+            match click {
+                ControlClick::Lifecycle(l) => {
+                    *action = Some(Action::Send(EngineCmd::Lifecycle(l)));
+                }
+                ControlClick::Confirm(kind) => state.pending_confirm = Some(kind),
+            }
+        }
+    }
+}
+
+/// The Overview tab's two info cards, stacked full width so neither stops
+/// at the window's midway line: Software & Runtime, then Network & Quick
+/// Actions.
+fn overview_info_cards(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
+    theme::card_full(ui, |ui| {
+        ui.label(RichText::new("Software & Runtime").size(13.0).strong());
+        ui.add_space(8.0);
+        info_row(ui, "Server software", &software_line(state));
+        info_row(ui, "Java runtime", &state.java_label);
+        info_row(ui, "Allocated RAM", &format!("{} MB", state.ram_mb));
+        info_row(
+            ui,
+            "Online Mode",
+            if state.online_mode {
+                "Enabled"
+            } else {
+                "Offline (Cracked)"
+            },
+        );
+    });
+    ui.add_space(8.0);
+    theme::card_full(ui, |ui| {
+        ui.label(RichText::new("Network & Quick Actions").size(13.0).strong());
+        ui.add_space(8.0);
+        let (color, tunnel) = playit_status(&state.playit);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Playit tunnel")
+                    .size(11.5)
+                    .color(theme::MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(tunnel).size(12.0).monospace().color(color));
+            });
+        });
+        let port = if state.server_dir.is_empty() {
+            25565
+        } else {
+            crate::server_files::port(std::path::Path::new(&state.server_dir)).unwrap_or(25565)
+        };
+        info_row(ui, "Server port", &port.to_string());
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open Server Folder").clicked() {
+                *action = Some(Action::OpenFolder);
+            }
+            if ui.button("Open Console →").clicked() {
+                state.tab = Tab::Console;
+            }
+        });
+    });
+}
+
+/// Label / value row of an info card: label left in muted, value right.
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(theme::MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).size(12.0).color(theme::TEXT));
+        });
+    });
+}
+
+/// The active server software line: the installed target when the Versions
+/// tab knows one, else the configured Minecraft version.
+fn software_line(state: &DashboardState) -> String {
+    if let Some(target) = &state.versions.installed {
+        format!("{} {} (build {})", target.project, target.mc, target.build)
+    } else if !state.minecraft_version.trim().is_empty() {
+        format!("Minecraft {}", state.minecraft_version)
+    } else {
+        "—".to_string()
+    }
+}
+
 /// The confirm modal for Stop / Restart / Drain-restart (ruling 2): a small
 /// centered [`egui::Modal`] with Confirm/Cancel; backdrop click or Esc
 /// cancels. Pause/Resume/Start never reach here.
@@ -715,14 +1002,13 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
         ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(30.0, 30.0)));
         ui.add_space(6.0);
     }
-    ui.label(RichText::new("mc-supervisor").size(15.0).strong());
     ui.label(
         RichText::new("SERVER CONTROL")
-            .size(9.0)
+            .size(17.0)
             .strong()
-            .color(theme::MUTED),
+            .color(theme::TEXT),
     );
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 
     // ← Home & Projects: the rail's way back to the hub. Servers keep
     // running while the dashboard is away — this only moves the focus.
@@ -755,49 +1041,61 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
     }
     ui.add_space(10.0);
 
-    for tab in Tab::ALL {
-        let selected = state.tab == tab;
-        let label = tab.label();
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 31.0), egui::Sense::click());
-        // These rows are painted by hand, so declare the widget for
-        // accessibility tools (and UI automation) explicitly.
-        response
-            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    // Grouped tab sections, each with a small header and icon rows.
+    for (header, tabs) in Tab::GROUPS {
+        ui.add_space(6.0);
+        ui.label(RichText::new(header).size(9.5).strong().color(theme::MUTED));
+        ui.add_space(3.0);
+        for tab in tabs.iter().copied() {
+            let selected = state.tab == tab;
+            let label = tab.label();
+            let (rect, response) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 31.0), egui::Sense::click());
+            // These rows are painted by hand, so declare the widget for
+            // accessibility tools (and UI automation) explicitly.
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
+            });
 
-        if selected || response.hovered() {
-            let fill = if selected {
-                theme::ACCENT.gamma_multiply(0.14)
-            } else {
-                theme::SURFACE.gamma_multiply(0.45)
-            };
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(7), fill);
-        }
-        if selected {
-            let bar = egui::Rect::from_min_size(
-                rect.left_top() + egui::vec2(0.0, 6.0),
-                egui::vec2(3.0, rect.height() - 12.0),
+            if selected || response.hovered() {
+                let fill = if selected {
+                    theme::ACCENT.gamma_multiply(0.14)
+                } else {
+                    theme::SURFACE.gamma_multiply(0.45)
+                };
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(7), fill);
+            }
+            if selected {
+                let bar = egui::Rect::from_min_size(
+                    rect.left_top() + egui::vec2(0.0, 6.0),
+                    egui::vec2(3.0, rect.height() - 12.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+            }
+
+            let color = if selected { theme::TEXT } else { theme::MUTED };
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
+                egui::vec2(14.0, 14.0),
             );
-            ui.painter()
-                .rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+            icons::nav(ui.painter(), icon_rect, tab.icon(), color);
+            ui.painter().text(
+                rect.left_center() + egui::vec2(34.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(12.5),
+                color,
+            );
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                state.tab = tab;
+            }
+            ui.add_space(1.0);
         }
-
-        let color = if selected { theme::TEXT } else { theme::MUTED };
-        ui.painter().text(
-            rect.left_center() + egui::vec2(12.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            tab.label(),
-            egui::FontId::proportional(12.5),
-            color,
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if response.clicked() {
-            state.tab = tab;
-        }
-        ui.add_space(1.0);
     }
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -826,10 +1124,9 @@ pub fn players_tab(
         .show(ui, |ui| {
             super::rail::players_card(ui, state, engine_state, players, commands);
             ui.add_space(10.0);
-            ui.columns(2, |cols| {
-                super::rail::whitelist_card(&mut cols[0], state, enabled, commands);
-                super::rail::bans_card(&mut cols[1], state, enabled, commands);
-            });
+            super::rail::whitelist_card(ui, state, enabled, commands);
+            ui.add_space(10.0);
+            super::rail::bans_card(ui, state, enabled, commands);
         });
 }
 
@@ -1309,8 +1606,6 @@ pub fn stopping_dialog(ctx: &egui::Context) -> Option<StoppingChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use crate::gui::worker;
 
     fn line(text: &str, from_stderr: bool) -> LogLine {
         LogLine {
@@ -1340,6 +1635,82 @@ mod tests {
             state.console.iter().next().map(|l| l.text.as_str()),
             Some("#50"),
             "oldest lines dropped first"
+        );
+    }
+
+    // -- Join Address (smart Playit display) ------------------------------
+
+    /// A dashboard whose Playit agent resolves (PLAYIT on + the shared
+    /// binary) but has not published an endpoint yet.
+    fn pending_playit() -> DashboardState {
+        let mut state = DashboardState::default();
+        state.playit.configured = true;
+        state
+    }
+
+    #[test]
+    fn the_join_address_prefers_saved_then_resolved_then_lan() {
+        let mut state = DashboardState::default();
+        assert_eq!(join_address(&state), "localhost:25565", "LAN last resort");
+
+        state
+            .playit
+            .observe("[playit] Tunnel running on alpha.joinmc.link:25565");
+        assert_eq!(
+            join_address(&state),
+            "alpha.joinmc.link:25565",
+            "a resolved endpoint shows even while OFFLINE"
+        );
+
+        state.playit_domain = Some("mine.joinmc.link".into());
+        assert_eq!(
+            join_address(&state),
+            "mine.joinmc.link",
+            "the saved domain wins"
+        );
+    }
+
+    #[test]
+    fn a_pending_tunnel_previews_itself_instead_of_the_lan_endpoint() {
+        let mut state = pending_playit();
+        assert!(playit_pending(&state), "agent ready, nothing captured yet");
+        assert_eq!(join_address(&state), "localhost:25565", "the LAN line");
+
+        // Captured during a run → the real address, no longer pending.
+        state
+            .playit
+            .observe("[playit] Tunnel running on alpha.joinmc.link:25565");
+        assert!(!playit_pending(&state));
+        assert_eq!(join_address(&state), "alpha.joinmc.link:25565");
+
+        // Saved by hand → also not pending.
+        let mut saved = pending_playit();
+        saved.playit_domain = Some("mine.joinmc.link".into());
+        assert!(!playit_pending(&saved));
+        assert_eq!(join_address(&saved), "mine.joinmc.link");
+
+        // Playit off (agent does not resolve) → nothing to preview.
+        assert!(!playit_pending(&DashboardState::default()));
+    }
+
+    #[test]
+    fn a_connected_tunnel_prompts_for_the_pasted_address() {
+        let mut state = pending_playit();
+        assert_eq!(pending_copy(&state).0, "Playit tunnel (starts on boot)");
+
+        state
+            .playit
+            .observe("[playit] playit connected; tunnels loaded tunnel_count=1");
+        assert!(playit_pending(&state), "still pending: no address known");
+        assert_eq!(
+            pending_copy(&state).0,
+            "Set tunnel domain (click ✎)",
+            "connected but unnamed: prompt for the playit.gg domain"
+        );
+        assert_eq!(
+            join_address(&state),
+            "localhost:25565",
+            "the LAN line stays available for local play"
         );
     }
 
@@ -1655,30 +2026,110 @@ mod tests {
         );
     }
 
+    // -- Overview / Console split + per-server console history -------------
+
+    #[test]
+    fn overview_and_console_are_separate_tabs() {
+        assert_eq!(
+            Tab::default(),
+            Tab::Overview,
+            "hero card is the landing tab"
+        );
+        assert_eq!(Tab::ALL.len(), 9);
+        assert!(Tab::ALL.contains(&Tab::Console), "a dedicated console tab");
+        for (i, a) in Tab::ALL.iter().enumerate() {
+            for b in Tab::ALL.iter().skip(i + 1) {
+                assert_ne!(a.label(), b.label(), "tab labels must be distinct");
+            }
+        }
+        assert_eq!(
+            Tab::GROUPS
+                .iter()
+                .map(|(header, _)| *header)
+                .collect::<Vec<_>>(),
+            ["OPERATE", "CONFIGURE", "SYSTEM"],
+            "grouped sidebar sections"
+        );
+        let grouped: Vec<Tab> = Tab::GROUPS
+            .iter()
+            .flat_map(|(_, tabs)| tabs.iter().copied())
+            .collect();
+        assert_eq!(grouped.len(), Tab::ALL.len(), "every tab has a group slot");
+        for tab in Tab::ALL {
+            assert!(grouped.contains(&tab), "{tab:?} missing from GROUPS");
+        }
+    }
+
+    #[test]
+    fn console_logs_survive_hub_navigation_per_server() {
+        let mut state = DashboardState::default();
+        // Lines drained before the first attach belong to the first server.
+        state.console.push(line("alpha one", false));
+        state.switch_console("alpha");
+        assert_eq!(
+            state.console.len(),
+            1,
+            "the pre-attach scratch buffer becomes alpha's history"
+        );
+        state.console.push(line("alpha two", false));
+
+        // ← Home & Projects → open beta: beta starts with its own buffer.
+        state.switch_console("beta");
+        assert_eq!(state.console.len(), 0, "beta starts clean");
+        state.console.push(line("beta one", false));
+
+        // Re-attaching the same server must not reset its buffer.
+        state.switch_console("beta");
+        assert_eq!(state.console.len(), 1, "same slug is a no-op");
+
+        // Back to alpha: both of its lines are still there.
+        state.switch_console("alpha");
+        let texts: Vec<&str> = state.console.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["alpha one", "alpha two"], "alpha history restored");
+
+        // And beta's history survived the swap too.
+        state.switch_console("beta");
+        let texts: Vec<&str> = state.console.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["beta one"], "beta history restored");
+    }
+
     // -- Headless render smoke (no window, no live server) -----------------
 
     #[test]
-    fn dashboard_and_close_dialog_render_headless() {
-        // Real render pass through egui's test harness: status strip,
-        // control bar, console, command box, the confirm modal, and the
-        // close dialog — no eframe window, no server process.
-        let tmp = tempfile::tempdir().expect("temp dir");
-        std::fs::write(tmp.path().join("server.jar"), "").expect("jar");
-        std::fs::write(tmp.path().join("eula.txt"), "eula=true\n").expect("eula");
-        let cfg = Config::with_defaults(tmp.path().to_path_buf(), "server.jar".to_string());
-
+    fn overview_and_console_tabs_render_headless() {
+        // Real render pass through egui's test harness: hero card, action
+        // bar, info cards on Overview; top bar, console, command box and the
+        // confirm modal on Console — no eframe window, no server process.
         let ctx = egui::Context::default();
         let mut state = DashboardState {
             pending_confirm: Some(ConfirmKind::Stop), // exercise the modal
             input: "list".to_string(),
+            server_name: "Creative".to_string(),
+            server_dir: "C:/servers/creative".to_string(),
             ..DashboardState::default()
         };
         state.console.push(line("hello console", false));
         state.console.push(line("boom", true));
-        let mut handles = worker::spawn(cfg, ctx.clone());
+        let tel = Telemetry::default();
 
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let action = show(ui, &mut state, Some("state refreshed"), &mut handles, false);
+            let mut action = None;
+            overview_tab(
+                ui,
+                &mut state,
+                Some("state refreshed"),
+                ServerState::Offline,
+                &tel,
+                &mut action,
+                false,
+            );
+            assert!(action.is_none(), "no clicks → no action");
+        });
+        output.drop_without_applying_deltas();
+
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut action = None;
+            console_tab(ui, &mut state, ServerState::Offline, &mut action, false);
             assert!(action.is_none(), "no clicks → no action");
             // Close dialog renders too (no click → no choice).
             assert_eq!(close_dialog(ui.ctx()), None);
@@ -1689,8 +2140,6 @@ mod tests {
         // cleared by a decision — still pending here.
         assert_eq!(state.pending_confirm, Some(ConfirmKind::Stop));
         assert_eq!(state.console.len(), 2, "console untouched by rendering");
-
-        drop(handles); // worker thread exits
     }
 
     // -- Overdue escape + retry (review fix) --------------------------------
@@ -1746,11 +2195,11 @@ mod tests {
 
     // -- Command box keyboard wiring (review fix) ---------------------------
 
-    /// One headless frame of the real dashboard with the command box focused.
+    /// One headless frame of the real console tab with the command box
+    /// focused.
     fn command_frame(
         ctx: &egui::Context,
         state: &mut DashboardState,
-        handles: &mut WorkerHandles,
         key: egui::Key,
     ) -> Option<Action> {
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique("command-input")));
@@ -1767,7 +2216,7 @@ mod tests {
         };
         let mut action = None;
         let output = ctx.run_ui(input, |ui| {
-            action = show(ui, state, None, handles, false);
+            console_tab(ui, state, ServerState::Offline, &mut action, false);
         });
         output.drop_without_applying_deltas();
         action
@@ -1775,19 +2224,14 @@ mod tests {
 
     #[test]
     fn enter_sends_the_typed_command_and_up_recalls_history() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        std::fs::write(tmp.path().join("server.jar"), "").expect("jar");
-        std::fs::write(tmp.path().join("eula.txt"), "eula=true\n").expect("eula");
-        let cfg = Config::with_defaults(tmp.path().to_path_buf(), "server.jar".to_string());
         let ctx = egui::Context::default();
-        let mut handles = worker::spawn(cfg, ctx.clone());
         let mut state = DashboardState {
             input: "say hi".to_string(),
             ..DashboardState::default()
         };
 
         // Frame 1: Enter with focus → send + push history + clear input.
-        let action = command_frame(&ctx, &mut state, &mut handles, egui::Key::Enter);
+        let action = command_frame(&ctx, &mut state, egui::Key::Enter);
         assert_eq!(
             action,
             Some(Action::Send(EngineCmd::Raw("say hi".to_string())))
@@ -1795,10 +2239,8 @@ mod tests {
         assert!(state.input.is_empty(), "input cleared after send");
 
         // Frame 2: Up with focus → recall the sent command.
-        let action = command_frame(&ctx, &mut state, &mut handles, egui::Key::ArrowUp);
+        let action = command_frame(&ctx, &mut state, egui::Key::ArrowUp);
         assert!(action.is_none(), "recall never dispatches");
         assert_eq!(state.input, "say hi");
-
-        drop(handles);
     }
 }

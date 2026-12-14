@@ -82,6 +82,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut Onboarding) -> Option<Action> {
             ui.spinner();
             ui.label("Validating…");
         });
+        // Keep the spinner turning for the whole validation.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
     }
 
     if let Some(report) = &state.report {

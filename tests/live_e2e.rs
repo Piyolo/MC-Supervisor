@@ -96,12 +96,15 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::WorkspaceChanged { .. }
             | WorkerMsg::HubVersions { .. }
             | WorkerMsg::HubBuilds { .. }
+            | WorkerMsg::JdkRows { .. }
+            | WorkerMsg::HubBackups { .. }
             | WorkerMsg::Create(_)
             | WorkerMsg::Migration(_)
             | WorkerMsg::Backups(_)
             | WorkerMsg::Content(_)
             | WorkerMsg::Worlds(_)
-            | WorkerMsg::Files(_) => continue,
+            | WorkerMsg::Files(_)
+            | WorkerMsg::PlayitSetup(_) => continue,
         }
     };
     assert!(
@@ -137,12 +140,15 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::WorkspaceChanged { .. }
             | WorkerMsg::HubVersions { .. }
             | WorkerMsg::HubBuilds { .. }
+            | WorkerMsg::JdkRows { .. }
+            | WorkerMsg::HubBackups { .. }
             | WorkerMsg::Create(_)
             | WorkerMsg::Migration(_)
             | WorkerMsg::Backups(_)
             | WorkerMsg::Content(_)
             | WorkerMsg::Worlds(_)
-            | WorkerMsg::Files(_) => continue,
+            | WorkerMsg::Files(_)
+            | WorkerMsg::PlayitSetup(_) => continue,
         }
     };
     println!(
@@ -186,12 +192,15 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::WorkspaceChanged { .. }
             | WorkerMsg::HubVersions { .. }
             | WorkerMsg::HubBuilds { .. }
+            | WorkerMsg::JdkRows { .. }
+            | WorkerMsg::HubBackups { .. }
             | WorkerMsg::Create(_)
             | WorkerMsg::Migration(_)
             | WorkerMsg::Backups(_)
             | WorkerMsg::Content(_)
             | WorkerMsg::Worlds(_)
-            | WorkerMsg::Files(_) => continue,
+            | WorkerMsg::Files(_)
+            | WorkerMsg::PlayitSetup(_) => continue,
         }
     };
     assert!(

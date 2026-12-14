@@ -83,7 +83,7 @@ pub fn players_card(
     commands: &mut Vec<EngineCmd>,
 ) {
     let enabled = controls_for(engine_state).moderation;
-    theme::card().show(ui, |ui| {
+    theme::card_full(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Online Players").size(15.0).strong());
             theme::badge(ui, &players.len().to_string(), theme::GREEN);
@@ -192,7 +192,7 @@ pub fn whitelist_card(
     enabled: bool,
     commands: &mut Vec<EngineCmd>,
 ) {
-    theme::card().show(ui, |ui| {
+    theme::card_full(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Whitelist").size(15.0).strong());
             let (text, color) = match state.lists.on {
@@ -258,7 +258,7 @@ pub fn bans_card(
     enabled: bool,
     commands: &mut Vec<EngineCmd>,
 ) {
-    theme::card().show(ui, |ui| {
+    theme::card_full(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Bans").size(15.0).strong());
             theme::badge(ui, &state.lists.banned.len().to_string(), theme::RED);

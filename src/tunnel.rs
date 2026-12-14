@@ -21,11 +21,19 @@ pub fn playit_body(text: &str) -> &str {
 pub struct PlayitInfo {
     pub configured: bool,
     pub running: bool,
+    /// True once the agent reported the tunnel up: a `playit connected` line
+    /// or a `tunnel_count=N` summary with N ≥ 1. Latched like `address` —
+    /// the tunnel exists on the playit.gg account across agent stops.
+    pub connected: bool,
     /// Public tunnel hostname (or, rarely, a bare endpoint) the agent printed.
     pub address: Option<String>,
     /// Raw `ip:port` connect endpoint, kept separately as the Join Address
     /// fallback when no hostname was ever printed.
     pub connect_addr: Option<String>,
+    /// Agent account-claim URL (`https://playit.gg/claim/…`) an unclaimed
+    /// agent prints. Latched like `address` — once seen, the claim link stays
+    /// available until the account is linked.
+    pub claim_url: Option<String>,
     pub error: Option<String>,
 }
 
@@ -45,11 +53,18 @@ impl PlayitInfo {
             self.running = false;
             self.error = Some(body.to_string());
         }
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("playit connected") || tunnel_count_ge_one(&lower) {
+            self.connected = true;
+        }
         if let Some(addr) = extract_playit_address(body) {
             self.address = Some(addr);
         }
         if let Some(addr) = extract_connect_addr(body) {
             self.connect_addr = Some(addr);
+        }
+        if let Some(url) = extract_claim_url(body) {
+            self.claim_url = Some(url);
         }
     }
 
@@ -120,11 +135,25 @@ fn tidy(token: &str) -> String {
     token.trim_end_matches(['.', ',', ';', ':']).to_string()
 }
 
+/// True for the playit.gg **API** host — `api.playit.gg` or any
+/// `*.api.playit.gg` subdomain, with or without a `:port`. The agent prints
+/// it in control-plane URLs; it is never a player tunnel endpoint, so the
+/// Join Address must ignore it (it used to be captured and auto-saved as
+/// the tunnel hostname because it ends in `.playit.gg`).
+pub fn is_api_playit_host(host_or_addr: &str) -> bool {
+    let host = host_of(host_or_addr);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "api.playit.gg" || host.ends_with(".api.playit.gg")
+}
+
 /// True for the host half of a playit-hosted tunnel hostname: the joinmc.link
 /// vanity domains, `*.playit.gg`, and the `*.ply.gg` family (which includes
-/// `*.at.ply.gg`).
+/// `*.at.ply.gg` and `*.tun.ply.gg`). The playit.gg API host is excluded.
 fn is_tunnel_domain(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_api_playit_host(&host) {
+        return false;
+    }
     const SUFFIXES: [&str; 3] = [".joinmc.link", ".playit.gg", ".ply.gg"];
     SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
         || host == "joinmc.link"
@@ -165,17 +194,51 @@ fn looks_like_endpoint(token: &str) -> bool {
     !(host.starts_with(|c: char| c.is_ascii_digit()) && host.contains('-'))
 }
 
+/// True for a token that is the agent's account-claim URL
+/// (`https://playit.gg/claim/…`). The claim page lives on the bare
+/// `playit.gg` host, so without this gate a claim line would latch the claim
+/// link as the tunnel hostname.
+fn is_claim_token(token: &str) -> bool {
+    token.to_ascii_lowercase().contains("playit.gg/claim/")
+}
+
+/// The agent's account-claim URL (`https://playit.gg/claim/…`) from an output
+/// line — the one-click link an unclaimed agent prints. Trailing sentence
+/// punctuation is trimmed; the scheme is required (the agent prints a full
+/// URL).
+pub fn extract_claim_url(text: &str) -> Option<String> {
+    let is_break =
+        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>');
+    for raw in text.split(is_break) {
+        let token = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("https://playit.gg/claim/")
+            || lower.starts_with("http://playit.gg/claim/")
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
 /// Best-effort tunnel address from a playit output line: a playit-hosted
 /// hostname (`*.joinmc.link`, `*.playit.gg`, `*.ply.gg`) when present — no
 /// keyword gate, a vanity domain is always the answer — else the endpoint
-/// after an "address"/"tunnel" word.
+/// after an "address"/"tunnel" word. The `api.playit.gg` control-plane host
+/// is never an answer.
 pub fn extract_playit_address(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let wants_endpoint = lower.contains("address") || lower.contains("tunnel");
     let mut fallback = None;
 
     for token in split_tokens(text) {
+        if is_claim_token(token) {
+            continue;
+        }
         let value = strip_key(strip_scheme_path(token));
+        if is_api_playit_host(value) {
+            continue;
+        }
         if is_tunnel_domain(host_of(value)) {
             return Some(tidy(value));
         }
@@ -196,7 +259,13 @@ pub fn extract_connect_addr(text: &str) -> Option<String> {
     let mut fallback = None;
 
     for token in split_tokens(text) {
+        if is_claim_token(token) {
+            continue;
+        }
         let value = strip_key(strip_scheme_path(token));
+        if is_api_playit_host(value) {
+            continue;
+        }
         if is_connect_field(token) && looks_like_endpoint(value) {
             return Some(tidy(value));
         }
@@ -224,6 +293,20 @@ fn strip_scheme_path(token: &str) -> &str {
 fn is_connect_field(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     lower.starts_with("connect_addr=") || lower.starts_with("connect_addr:")
+}
+
+/// True when the agent's `tunnel_count=N` summary reports at least one
+/// loaded tunnel — the signal that a public endpoint exists to join on.
+fn tunnel_count_ge_one(lower: &str) -> bool {
+    let Some(idx) = lower.find("tunnel_count=") else {
+        return false;
+    };
+    lower[idx + "tunnel_count=".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse::<u32>()
+        .is_ok_and(|n| n >= 1)
 }
 
 #[cfg(test)]
@@ -262,6 +345,31 @@ mod tests {
         info.observe("[playit] could not start 'playit.exe': not found");
         assert!(!info.running);
         assert!(info.error.is_some());
+    }
+
+    #[test]
+    fn connected_latches_from_the_agent_tunnel_report() {
+        let mut info = PlayitInfo::default();
+        info.observe("[playit] agent started (C:/tools/playit.exe)");
+        assert!(!info.connected, "spawned is not connected");
+
+        // The real `playit --stdout` line: ISO timestamp, both signals.
+        info.observe(
+            "[playit] 2026-12-08T12:26:57.877117821Z  INFO playitd::daemon: \
+             playit connected; tunnels loaded tunnel_count=1",
+        );
+        assert!(info.connected);
+
+        info.observe("[playit] agent stopped");
+        assert!(info.connected, "like the address, survives a stop");
+
+        let mut counted = PlayitInfo::default();
+        counted.observe("[playit] tunnels loaded tunnel_count=2");
+        assert!(counted.connected, "tunnel_count >= 1 is the live signal");
+
+        let mut none = PlayitInfo::default();
+        none.observe("[playit] tunnels loaded tunnel_count=0");
+        assert!(!none.connected, "no tunnel, nothing to join on");
     }
 
     #[test]
@@ -312,6 +420,45 @@ mod tests {
     }
 
     #[test]
+    fn api_playit_gg_is_never_a_join_address() {
+        // The agent prints `api.playit.gg` in control-plane URLs and API
+        // replies. It used to be captured as the tunnel hostname (it ends
+        // in `.playit.gg`) and auto-saved as the Join Address.
+        assert_eq!(
+            extract_playit_address("Tunnel address: api.playit.gg:25565"),
+            None
+        );
+        assert_eq!(
+            extract_playit_address("[playit] GET https://api.playit.gg/tunnels"),
+            None
+        );
+        assert_eq!(
+            extract_playit_address("[playit] tunnel up via api.playit.gg:443"),
+            None
+        );
+        assert_eq!(
+            extract_playit_address("[playit] x.api.playit.gg tunnel ready"),
+            None,
+            "*.api.playit.gg subdomains are the same control plane"
+        );
+        assert!(!is_tunnel_hostname("api.playit.gg:25565"));
+        assert!(!is_tunnel_hostname("foo.api.playit.gg"));
+        assert!(is_api_playit_host("api.playit.gg"));
+        assert!(is_api_playit_host("api.playit.gg:25565"));
+        assert!(is_api_playit_host("EDGE.API.PLAYIT.GG"));
+        assert!(!is_api_playit_host("cool-name.playit.gg"));
+        // No connect endpoint either: the API host is not an `ip:port`.
+        assert_eq!(extract_connect_addr("connect_addr=api.playit.gg:443"), None);
+        // A real tunnel on the same line still wins.
+        assert_eq!(
+            extract_playit_address(
+                "[playit] GET api.playit.gg/tunnels -> cool-name.joinmc.link:25565"
+            ),
+            Some("cool-name.joinmc.link:25565".to_string())
+        );
+    }
+
+    #[test]
     fn connect_addr_is_captured_separately_from_the_hostname() {
         let mut info = PlayitInfo::default();
         info.observe("[playit] tunnel up connect_addr=203.0.113.7:25565");
@@ -353,5 +500,51 @@ mod tests {
             extract_connect_addr("Tunnel address: my-host.net:25565"),
             None
         );
+    }
+
+    #[test]
+    fn claim_urls_are_captured_but_never_a_join_address() {
+        assert_eq!(
+            extract_claim_url("visit https://playit.gg/claim/AbC123 to claim this agent"),
+            Some("https://playit.gg/claim/AbC123".to_string())
+        );
+        assert_eq!(
+            extract_claim_url("claim: (https://playit.gg/claim/xy9)."),
+            Some("https://playit.gg/claim/xy9".to_string()),
+            "sentence punctuation around the URL is trimmed"
+        );
+        assert_eq!(
+            extract_claim_url("no url here"),
+            None,
+            "a line without a claim link yields nothing"
+        );
+        assert_eq!(
+            extract_claim_url("playit.gg/claim/AbC123"),
+            None,
+            "the agent prints a full URL; bare hosts are not claim links"
+        );
+
+        // A claim line must not latch `playit.gg` as the tunnel hostname.
+        assert_eq!(
+            extract_playit_address("visit https://playit.gg/claim/AbC123 to claim"),
+            None
+        );
+        assert_eq!(
+            extract_playit_address("claim your tunnel at https://playit.gg/claim/AbC123"),
+            None,
+            "even a line that also says 'tunnel'"
+        );
+        assert_eq!(
+            extract_connect_addr("claim https://playit.gg/claim/x"),
+            None
+        );
+
+        let mut info = PlayitInfo::default();
+        info.observe("[playit] visit https://playit.gg/claim/AbC123 to claim this agent");
+        assert_eq!(
+            info.claim_url.as_deref(),
+            Some("https://playit.gg/claim/AbC123")
+        );
+        assert_eq!(info.address, None, "the claim link is not an address");
     }
 }

@@ -1,4 +1,4 @@
-//! mc-supervisor — a server-agnostic Minecraft server control plane.
+//! MC-Supervisor — a server-agnostic Minecraft server control plane.
 //!
 //! Interactive terminal REPL that manages an existing Minecraft server folder:
 //! lifecycle (start/stop/restart/pause/resume/drain-restart), live console
@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const USAGE: &str = "usage: mc-supervisor [--config <path>]  (add --help for commands)";
+const USAGE: &str = "usage: MC-Supervisor [--config <path>]  (add --help for commands)";
 
 fn parse_args() -> Result<Option<PathBuf>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,11 +26,13 @@ fn parse_args() -> Result<Option<PathBuf>> {
         match args[i].as_str() {
             "--config" | "-c" => {
                 i += 1;
-                let p = args.get(i).context(format!("missing value for --config\n{USAGE}"))?;
+                let p = args
+                    .get(i)
+                    .context(format!("missing value for --config\n{USAGE}"))?;
                 config_path = Some(PathBuf::from(p));
             }
             "--help" | "-h" => {
-                println!("mc-supervisor — server-agnostic Minecraft server control plane\n");
+                println!("MC-Supervisor — server-agnostic Minecraft server control plane\n");
                 println!("{USAGE}\n");
                 println!("{HELP}");
                 std::process::exit(0);
@@ -67,10 +69,13 @@ async fn main() -> Result<()> {
     let cfg = Config::load(config_path.as_deref())?;
     cfg.validate()?;
 
-    println!("mc-supervisor v{}", env!("CARGO_PKG_VERSION"));
+    println!("MC-Supervisor v{}", env!("CARGO_PKG_VERSION"));
     println!("server   : {}", cfg.server_name);
     println!("path     : {}", cfg.server_dir.display());
-    println!("jar      : {}  |  java: {} {:?}", cfg.jar_name, cfg.java_bin, cfg.java_args);
+    println!(
+        "jar      : {}  |  java: {} {:?}",
+        cfg.jar_name, cfg.java_bin, cfg.java_args
+    );
     println!("config   : {}", cfg.config_dir.display());
     println!("type 'help' for commands, 'start' to boot, 'status' for details\n");
 

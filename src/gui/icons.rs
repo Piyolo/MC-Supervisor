@@ -314,21 +314,30 @@ fn gold(x: usize, y: usize, n: u32) -> Color32 {
 // Sidebar navigation glyphs
 // ---------------------------------------------------------------------------
 
-/// The six destinations on the hub's left rail, one vector glyph each.
+/// The destinations on the hub's and the server-control sidebar's left rail,
+/// one vector glyph each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
-    /// Home & Projects: a 2×2 dashboard of squares.
+    /// Home & Projects / Overview: a 2×2 dashboard of squares.
     Grid,
-    /// Migration Assistant: a folder with an import arrow.
+    /// Migration Assistant / Files: a folder (with an import arrow).
     ImportFolder,
-    /// Global Java Runtimes: a terminal window.
+    /// Global Java Runtimes / Console: a terminal window.
     Terminal,
-    /// Playit Tunnels: a globe with a meridian.
+    /// Playit Tunnels / Worlds: a globe with a meridian.
     Globe,
     /// Workspace Backups: a clock (snapshot time).
     SnapshotClock,
     /// App Settings: three sliders.
     Sliders,
+    /// Players & Access: a shield.
+    Shield,
+    /// Versions: a stack of layers.
+    Layers,
+    /// Content: a package box.
+    Package,
+    /// Files: a plain folder.
+    Folder,
 }
 
 /// Paint a 14×14 monochrome glyph in `color`, filling `rect`. All geometry
@@ -369,6 +378,19 @@ pub fn nav(painter: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
                 egui::Stroke::NONE,
             ));
         }
+        NavIcon::Folder => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(1.0, 3.0),
+                    p(5.0, 3.0),
+                    p(6.5, 4.5),
+                    p(13.0, 4.5),
+                    p(13.0, 12.0),
+                    p(1.0, 12.0),
+                ],
+                stroke,
+            ));
+        }
         NavIcon::Terminal => {
             painter.rect_stroke(
                 Rect::from_min_size(p(1.0, 2.2), egui::vec2(12.0 * u, 9.6 * u)),
@@ -405,7 +427,70 @@ pub fn nav(painter: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
                 painter.circle_filled(p(knob, y), 1.9 * u, color);
             }
         }
+        NavIcon::Shield => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(7.0, 1.3),
+                    p(12.2, 3.4),
+                    p(12.2, 7.2),
+                    p(7.0, 12.7),
+                    p(1.8, 7.2),
+                    p(1.8, 3.4),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(4.6, 6.9), p(6.4, 8.8), p(9.6, 5.2)],
+                stroke,
+            ));
+        }
+        NavIcon::Layers => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(7.0, 1.4), p(12.6, 4.2), p(7.0, 7.0), p(1.4, 4.2)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(1.4, 7.4), p(7.0, 10.2), p(12.6, 7.4)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(1.4, 10.2), p(7.0, 13.0), p(12.6, 10.2)],
+                stroke,
+            ));
+        }
+        NavIcon::Package => {
+            painter.rect_stroke(
+                Rect::from_min_size(p(1.2, 2.6), egui::vec2(11.6 * u, 8.8 * u)),
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(1.2, 5.6), p(12.8, 5.6)], stroke);
+            painter.line_segment([p(5.2, 2.6), p(5.2, 5.6)], stroke);
+            painter.line_segment([p(8.8, 5.6), p(8.8, 11.4)], stroke);
+        }
     }
+}
+
+/// The copy-squares glyph (two overlapping rounded squares) for the Join
+/// Address copy button, painted like [`nav`] on a 14-unit grid.
+pub fn copy_squares(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stroke = egui::Stroke::new(1.3, color);
+    let u = rect.width() / 14.0;
+    let p = |x: f32, y: f32| rect.min + egui::vec2(x * u, y * u);
+    let radius = egui::CornerRadius::same((1.5 * u).round().clamp(1.0, 8.0) as u8);
+    painter.rect_stroke(
+        Rect::from_min_size(p(5.0, 1.6), egui::vec2(7.4 * u, 7.4 * u)),
+        radius,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        Rect::from_min_size(p(1.6, 5.0), egui::vec2(7.4 * u, 7.4 * u)),
+        radius,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 }
 
 #[cfg(test)]
@@ -422,16 +507,22 @@ mod tests {
             NavIcon::Globe,
             NavIcon::SnapshotClock,
             NavIcon::Sliders,
+            NavIcon::Shield,
+            NavIcon::Layers,
+            NavIcon::Package,
+            NavIcon::Folder,
         ];
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in icons {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
                 nav(ui.painter(), rect, icon, Color32::WHITE);
             }
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+            copy_squares(ui.painter(), rect, Color32::WHITE);
         });
         assert!(
             !output.shapes.is_empty(),
-            "the six glyphs emit shapes in a real frame"
+            "the glyphs emit shapes in a real frame"
         );
         output.drop_without_applying_deltas();
     }

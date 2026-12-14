@@ -117,7 +117,7 @@ pub fn content_tab(
         .id_salt("content-tab")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            theme::card().show(ui, |ui| {
+            theme::card_full(ui, |ui| {
                 ui.label(RichText::new("Content").size(18.0).strong());
                 ui.add_space(4.0);
                 ui.label(

@@ -1,6 +1,6 @@
 [package]
 name = "mc-supervisor"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Server-agnostic Minecraft server supervisor: lifecycle control, live console, moderation pass-through, and safe staged updates."
 # Intentionally no license/repository fields yet — this project is local-only while under construction.
@@ -35,6 +35,12 @@ sysinfo = "0.40"
 tokio = { version = "1", features = ["full"] }
 toml = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Win32 window APIs for the single-instance guard (raise the running window
+# instead of opening a second one). Pure FFI bindings — no C toolchain.
+# 0.61 matches the copy eframe/winit already pull in.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [[bin]]
 name = "mc-supervisor-gui"

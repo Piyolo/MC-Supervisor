@@ -137,7 +137,9 @@ impl Config {
     }
 
     fn resolve_paths(&mut self, base_dir: &Path) {
-        if self.server_dir.is_relative() {
+        // An empty `server_dir` is the installer's "no server selected yet"
+        // placeholder - joining it onto base_dir would fake a valid folder.
+        if !self.server_dir.as_os_str().is_empty() && self.server_dir.is_relative() {
             self.server_dir = base_dir.join(&self.server_dir);
         }
         if self.updates_dir.is_relative() {
@@ -145,9 +147,22 @@ impl Config {
         }
     }
 
+    /// True when `server_dir` is the empty placeholder ("no server selected
+    /// yet" - the GUI shows the Projects Hub's Create Server / Import
+    /// Existing Folder flow instead of a phantom server).
+    pub fn is_unconfigured(&self) -> bool {
+        self.server_dir.as_os_str().is_empty()
+    }
+
     /// Validate that the pointed-at server actually exists. Clear errors only —
     /// never creates or modifies a server.
     pub fn validate(&self) -> Result<()> {
+        if self.is_unconfigured() {
+            bail!(
+                "no server selected yet - use Create Server / Import Existing Folder \
+                 in the Projects Hub"
+            );
+        }
         if !self.server_dir.is_dir() {
             bail!(
                 "server_dir does not exist or is not a directory: {}",
@@ -266,7 +281,7 @@ impl Config {
             "playit"
         };
         let candidate = self.server_dir.join(name);
-        if candidate.is_file() {
+        if !self.is_unconfigured() && candidate.is_file() {
             return Some(candidate);
         }
         // Workspace-managed servers share one deduplicated binary.
@@ -333,21 +348,21 @@ fn find_config() -> Result<PathBuf> {
     }
     bail!(
         "supervisor.toml not found (searched the current directory, the executable's \
-         directory, its parent directories, and %APPDATA%\\mc-supervisor). Create one \
+         directory, its parent directories, and %APPDATA%\\MC-Supervisor). Create one \
          next to the binary or pass --config <path>."
     );
 }
 
 /// `%APPDATA%` — the per-user folder the Windows installer keeps the config
 /// in, so an install under Program Files still has a writable home.
-fn appdata_dir() -> Option<PathBuf> {
+pub(crate) fn appdata_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
 /// Search order: `<cwd>/supervisor.toml`, then `<exe_dir>/supervisor.toml`,
-/// then each ancestor of `exe_dir`, then `%APPDATA%\mc-supervisor\`. The
+/// then each ancestor of `exe_dir`, then `%APPDATA%\MC-Supervisor\`. The
 /// ancestor walk is what makes a double-clicked
 /// `target/release/mc-supervisor-gui.exe` find the project root's config (the
 /// shell's working directory is the exe's folder); the `%APPDATA%` fallback
@@ -372,7 +387,7 @@ fn find_config_in(
         }
         dir = d.parent();
     }
-    let candidate = appdata?.join("mc-supervisor").join("supervisor.toml");
+    let candidate = appdata?.join("MC-Supervisor").join("supervisor.toml");
     candidate.is_file().then_some(candidate)
 }
 
@@ -420,6 +435,57 @@ mod tests {
     #[test]
     fn missing_required_field_fails() {
         assert!(Config::parse_toml("server_name = \"x\"", Path::new(".")).is_err());
+    }
+
+    // -- Installer placeholder: server_dir = "" means "no server yet" -------
+
+    #[test]
+    fn empty_server_dir_is_the_no_server_selected_placeholder() {
+        let cfg = Config::parse_toml(
+            "server_dir = \"\"\njar_name = \"server.jar\"\n",
+            Path::new("C:/cfg"),
+        )
+        .unwrap();
+        assert!(cfg.is_unconfigured());
+        // The empty placeholder must not resolve into the config dir.
+        assert_eq!(cfg.server_dir, PathBuf::from(""));
+        assert!(
+            cfg.validate().is_err(),
+            "an unconfigured config never validates"
+        );
+        let msg = cfg.validate().unwrap_err().to_string();
+        assert!(
+            msg.contains("no server selected"),
+            "clear guidance instead of a bogus path: {msg}"
+        );
+    }
+
+    #[test]
+    fn unconfigured_config_still_resolves_the_workspace_tools_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let tools = ws.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let name = if cfg!(windows) {
+            "playit.exe"
+        } else {
+            "playit"
+        };
+        let shared = tools.join(name);
+
+        let mut cfg =
+            Config::parse_toml("server_dir = \"\"\njar_name = \"server.jar\"\n", tmp.path())
+                .unwrap();
+        cfg.workspace_root = Some(ws);
+        assert!(cfg.is_unconfigured());
+        assert_eq!(cfg.resolved_playit_command(), None, "no tools agent yet");
+
+        std::fs::write(&shared, "").unwrap();
+        assert_eq!(
+            cfg.resolved_playit_command(),
+            Some(shared),
+            "the guided Playit setup works before any server exists"
+        );
     }
 
     // --- Task 4: app_settings.toml persistence + Config overlay ---
@@ -616,7 +682,7 @@ mod tests {
     fn config_search_falls_back_to_the_installed_appdata_home() {
         let empty = tempfile::tempdir().unwrap();
         let appdata = tempfile::tempdir().unwrap();
-        let home = appdata.path().join("mc-supervisor");
+        let home = appdata.path().join("MC-Supervisor");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("supervisor.toml"), "x = 1").unwrap();
 
@@ -632,7 +698,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("supervisor.toml"), "x = 1").unwrap();
         let appdata = tempfile::tempdir().unwrap();
-        let home = appdata.path().join("mc-supervisor");
+        let home = appdata.path().join("MC-Supervisor");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("supervisor.toml"), "x = 2").unwrap();
 

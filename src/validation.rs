@@ -8,7 +8,7 @@
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -338,7 +338,7 @@ fn check(id: CheckId, verdict: Verdict, detail: impl Into<String>) -> Check {
 /// Run `java -version`: java prints its version on stderr. A missing binary
 /// or a hang both map to `JavaProbe::Missing`.
 fn probe_java(java_bin: &str) -> JavaProbe {
-    let child = Command::new(java_bin)
+    let child = crate::cmd::hidden_command(java_bin)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -139,6 +139,20 @@ pub fn card() -> Frame {
         .inner_margin(Margin::same(14))
 }
 
+/// Full-width card: [`card`] pinned to the pane width. egui frames
+/// shrink-wrap their content by default, which leaves cards stopping
+/// midway across a wide window — the product rule is that every card
+/// spans its pane and the cards read as one uniform stack.
+pub fn card_full<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    })
+}
+
 /// The console well: darkest surface so monospace text reads like a terminal.
 pub fn console_frame() -> Frame {
     Frame::new()
@@ -240,6 +254,49 @@ mod tests {
         assert!(
             gutter >= 4.0,
             "the scroll bar reserves a gutter instead of overlaying content (gutter {gutter}px)"
+        );
+    }
+
+    /// The full-width card rule: even trivial content must not leave a card
+    /// stopping midway across the window. [`card_full`] pins the frame to
+    /// the pane; a bare [`card`] is the shrink-wrap control.
+    #[test]
+    fn full_width_cards_span_the_pane() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut widths = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let full = card_full(ui, |ui| {
+                        ui.label("tiny content");
+                    });
+                    ui.add_space(8.0);
+                    let wrapped = card().show(ui, |ui| {
+                        ui.label("tiny content");
+                    });
+                    widths.push(full.response.rect.width());
+                    widths.push(wrapped.response.rect.width());
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            widths[0] >= 580.0,
+            "the full-width card spans the pane (got {:.0}px)",
+            widths[0]
+        );
+        assert!(
+            widths[1] < 300.0,
+            "the bare card is the shrink-wrap control (got {:.0}px)",
+            widths[1]
         );
     }
 }

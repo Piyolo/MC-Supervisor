@@ -16,8 +16,8 @@ use super::hub;
 use super::onboarding::{self, Action, Onboarding};
 use super::theme;
 use super::worker::{
-    self, CreateEvent, EngineCmd, Lifecycle, MigrationEvent, VersionsCmd, VersionsEvent,
-    WorkerHandles, WorkerMsg,
+    self, CreateEvent, EngineCmd, Lifecycle, MigrationEvent, PlayitEvent, VersionsCmd,
+    VersionsEvent, WorkerHandles, WorkerMsg,
 };
 
 /// Which screen the shell is drawing.
@@ -59,8 +59,6 @@ pub struct App {
     /// Engine state last rendered, so `last_info` is cleared on transitions
     /// instead of showing a stale line (review fix).
     last_state: Option<ServerState>,
-    /// True while the settings-driven startup validation is in flight.
-    awaiting_startup_validation: bool,
     /// Slug of a freshly created server whose folder is being run through
     /// the onboarding wizard (validate → Continue → dashboard).
     awaiting_create: Option<String>,
@@ -88,9 +86,9 @@ pub struct App {
 }
 
 impl App {
-    /// Build the shell: overlay remembered settings onto the loaded config,
-    /// spawn the engine worker, and — when settings exist — kick off the
-    /// startup re-validation that decides the first screen (ruling 3).
+    /// Build the shell: overlay remembered settings onto the loaded config
+    /// and spawn the engine worker. The Hub is the first screen — startup
+    /// never runs the validation wizard (ruling 3).
     pub fn build(mut cfg: Config, ctx: egui::Context) -> App {
         let settings = load_settings(&settings_path(&cfg.config_dir));
         let java_override = settings.as_ref().and_then(|s| s.java_override);
@@ -100,7 +98,7 @@ impl App {
         let handles = worker::spawn(cfg.clone(), ctx.clone());
         let mut app = App {
             cfg,
-            screen: Screen::Onboarding,
+            screen: Screen::Hub,
             handles,
             alert: None,
             alert_deadline: None,
@@ -112,7 +110,6 @@ impl App {
             last_info: None,
             close_flow: CloseFlow::default(),
             last_state: None,
-            awaiting_startup_validation: false,
             awaiting_create: None,
             ctx,
             java_override,
@@ -137,13 +134,69 @@ impl App {
         {
             app.alert = Some("Engine worker is not running".to_string());
         }
-        if let Some(settings) = settings {
-            app.onboarding.path = settings.server_dir.to_string_lossy().into_owned();
-            app.onboarding.busy = true;
-            app.awaiting_startup_validation = true;
-            app.send_validate();
+        if settings.is_some() {
+            // The Hub is the landing screen: startup never runs the
+            // validation wizard. Prefetch the moderation lists the old
+            // validate → Hub hop used to dispatch, so the dashboard's rail
+            // is warm on first open.
+            if app.handles.cmds.send(EngineCmd::FetchLists).is_err() {
+                app.alert = Some("Engine worker is not running".to_string());
+            }
         }
         app
+    }
+
+    /// Apply `WorkerMsg::Attached`: swap the live receivers to the focused
+    /// server and reset everything that belonged to the previous one. The
+    /// console is the exception — its history is kept per server slug, so
+    /// `← Home & Projects` → re-open restores the output instead of losing
+    /// it ([`DashboardState::switch_console`]).
+    fn on_attached(&mut self, msg: WorkerMsg) {
+        let WorkerMsg::Attached {
+            slug,
+            name,
+            icon,
+            ram_mb,
+            playit_domain,
+            playit,
+            state,
+            telemetry,
+            logs,
+        } = msg
+        else {
+            return;
+        };
+        self.handles.state = state;
+        self.handles.telemetry = telemetry;
+        self.handles.logs = logs;
+        // The hero card shows the workspace's name and icon for the server.
+        self.dashboard.server_name = name;
+        self.dashboard.server_icon = icon;
+        // The Settings slider shows this server's heap pick.
+        self.ram_mb = ram_mb;
+        self.ram_applied = ram_mb;
+        // …and the header shows this server's Join Address.
+        self.dashboard.playit_domain = playit_domain;
+        // The tunnel status belongs to the newly focused server: agent
+        // availability, lifecycle and any endpoint it has published (never
+        // the previous server's).
+        self.dashboard.playit = playit;
+        self.dashboard.join_copied_at = None;
+        self.dashboard.join_editing = false;
+        self.dashboard.join_edit_input.clear();
+        // A different server means a different server.properties.
+        self.online_mode = None;
+        self.online_mode_restart_note = false;
+        self.settings_note = None;
+        // Per-server console history: swap buffers instead of clearing.
+        self.dashboard.switch_console(&slug);
+        // Snapshots and plugins belong to the previously focused server.
+        self.dashboard.backups = Default::default();
+        self.dashboard.content = Default::default();
+        self.dashboard.worlds = Default::default();
+        self.dashboard.files = Default::default();
+        self.last_info = None;
+        self.last_state = None;
     }
 
     /// Keep the header card and access cards in sync with the loaded config
@@ -161,8 +214,8 @@ impl App {
     }
 
     /// Send `EngineCmd::Validate` for the path in the box. `busy` is already
-    /// on (set by the button or by [`App::build`]); if the worker is gone,
-    /// surface that instead of spinning forever.
+    /// on (set by the button, the create flow, or the import flow); if the
+    /// worker is gone, surface that instead of spinning forever.
     fn send_validate(&mut self) {
         let cmd = EngineCmd::Validate {
             server_dir: PathBuf::from(self.onboarding.path.trim()),
@@ -232,40 +285,8 @@ impl App {
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
                 WorkerMsg::Error(err) => self.alert = Some(err),
                 // Focus moved: the dashboard's live channels now belong to
-                // the newly focused server. Its console starts clean.
-                WorkerMsg::Attached {
-                    ram_mb,
-                    playit_domain,
-                    state,
-                    telemetry,
-                    logs,
-                    ..
-                } => {
-                    self.handles.state = state;
-                    self.handles.telemetry = telemetry;
-                    self.handles.logs = logs;
-                    // The Settings slider shows this server's heap pick.
-                    self.ram_mb = ram_mb;
-                    self.ram_applied = ram_mb;
-                    // …and the header shows this server's Join Address.
-                    self.dashboard.playit_domain = playit_domain;
-                    self.dashboard.join_copied_at = None;
-                    self.dashboard.join_editing = false;
-                    self.dashboard.join_edit_input.clear();
-                    // A different server means a different server.properties.
-                    self.online_mode = None;
-                    self.online_mode_restart_note = false;
-                    self.settings_note = None;
-                    self.dashboard.console.clear();
-                    // Snapshots and plugins belong to the previously
-                    // focused server.
-                    self.dashboard.backups = Default::default();
-                    self.dashboard.content = Default::default();
-                    self.dashboard.worlds = Default::default();
-                    self.dashboard.files = Default::default();
-                    self.last_info = None;
-                    self.last_state = None;
-                }
+                // the newly focused server. Its console keeps its history.
+                msg @ WorkerMsg::Attached { .. } => self.on_attached(msg),
                 // The hub consumes its own frame: cards, workspace list and
                 // usage arrive as one unit. A workspace switch resets the
                 // view; the `Hub` message that follows carries the new one.
@@ -280,9 +301,10 @@ impl App {
                     self.hub.migration = hub::MigrationPanel::default();
                     self.hub.runtimes = hub::RuntimesPane::default();
                     self.hub.backups = None;
-                    self.hub.backups_refresh_until = None;
+                    self.hub.backups_loading = false;
                     self.hub.settings = hub::SettingsPane::default();
                     self.hub.playit_installed = false;
+                    self.hub.playit = hub::PlayitSetup::default();
                     // So did the dashboard's disk-derived state.
                     self.dashboard.backups = Default::default();
                     self.dashboard.content = Default::default();
@@ -298,8 +320,19 @@ impl App {
                     }
                 }
                 WorkerMsg::HubBuilds { mc, builds } => self.hub.create.on_builds(&mc, builds),
+                // Disk-derived pane catalogs, walked on the worker: the
+                // GUI only swaps the rows in and drops the spinner.
+                WorkerMsg::JdkRows { rows } => {
+                    self.hub.runtimes.rows = rows;
+                    self.hub.runtimes.loading = false;
+                }
+                WorkerMsg::HubBackups { rows } => {
+                    self.hub.backups = Some(rows);
+                    self.hub.backups_loading = false;
+                }
                 WorkerMsg::Create(ev) => self.on_create_event(ev),
                 WorkerMsg::Migration(ev) => self.on_migration_event(ev),
+                WorkerMsg::PlayitSetup(ev) => self.on_playit_event(ev),
                 WorkerMsg::Backups(ev) => self.dashboard.backups.on_event(ev),
                 WorkerMsg::Content(ev) => self.dashboard.content.on_event(ev),
                 WorkerMsg::Worlds(ev) => self.dashboard.worlds.on_event(ev),
@@ -352,20 +385,6 @@ impl App {
                 // The wizard shows the blocking report (Java, jar, …).
                 self.screen = Screen::Onboarding;
             }
-            return;
-        }
-        if self.awaiting_startup_validation {
-            self.awaiting_startup_validation = false;
-            if passes {
-                // The hub is the app's landing screen: pick a project card
-                // to reach its dashboard.
-                self.screen = Screen::Hub;
-                // Fresh worker: populate the rail's whitelist/bans lists.
-                if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
-                    self.alert = Some("Engine worker is not running".to_string());
-                }
-            }
-            // else: stay on onboarding — the path is already prefilled
         }
     }
 
@@ -418,7 +437,7 @@ impl App {
             VersionsEvent::Runtimes { entries } => {
                 self.hub.create.runtimes = entries.clone();
                 self.hub.create.runtimes_scanned = true;
-                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+                self.request_jdk_rows();
             }
             VersionsEvent::JdkStarted { major } => {
                 self.hub.runtimes.busy_major = Some(*major);
@@ -430,14 +449,14 @@ impl App {
             }
             VersionsEvent::JdkReady { .. } | VersionsEvent::JdkRemoved { .. } => {
                 self.hub.runtimes.busy_major = None;
-                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+                self.request_jdk_rows();
             }
             // Cancelled from the runtimes pane: drop the busy row and
             // rescan (the partial zip is already gone).
             VersionsEvent::JdkCancelled => {
                 self.hub.runtimes.busy_major = None;
                 self.hub.runtimes.progress = (0, None);
-                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
+                self.request_jdk_rows();
             }
             VersionsEvent::Failed(err) => {
                 // Only a JDK job's failure belongs here; jar install
@@ -447,6 +466,18 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Recompute the Runtimes pane's catalog on the worker: `jdk_rows`
+    /// sizes every runtime tree recursively — seconds of stat calls that
+    /// must never run on the UI thread. The pane spins until `JdkRows`
+    /// arrives.
+    fn request_jdk_rows(&mut self) {
+        self.hub.runtimes.loading = true;
+        if self.handles.cmds.send(EngineCmd::HubJdkRows).is_err() {
+            self.hub.runtimes.loading = false;
+            self.alert = Some("Engine worker is not running".to_string());
         }
     }
 
@@ -486,6 +517,32 @@ impl App {
                     self.hub.migration.scan = None;
                 }
                 self.hub.migration.error = error;
+            }
+        }
+    }
+
+    /// Guided Playit setup outcomes update the Tunnels pane's card.
+    fn on_playit_event(&mut self, ev: PlayitEvent) {
+        match ev {
+            PlayitEvent::Imported { path } => {
+                self.hub.playit.error.clear();
+                self.hub.playit_installed = self.hub.workspace.shared_playit().is_some();
+                self.hub
+                    .toast(format!("playit.exe ready at {}", path.display()));
+            }
+            PlayitEvent::ImportFailed { reason } => self.hub.playit.error = reason,
+            PlayitEvent::ClaimUrl { url } => {
+                self.hub.playit.claiming = true;
+                self.hub.playit.claim_url = Some(url);
+            }
+            PlayitEvent::ClaimLinked => {
+                self.hub.playit.claiming = false;
+                self.hub.playit.linked = true;
+                self.hub.playit.error.clear();
+            }
+            PlayitEvent::ClaimFailed { reason } => {
+                self.hub.playit.claiming = false;
+                self.hub.playit.error = reason;
             }
         }
     }
@@ -648,27 +705,18 @@ impl App {
         }
     }
 
-    /// Ruling 9: back to the wizard with the current folder prefilled and
-    /// the report/pick state reset. The worker is **not** respawned here —
-    /// no config changed; Continue does the respawn.
-    fn change_server(&mut self) {
-        // Belt and braces: the button is disabled while the engine is not
-        // OFFLINE, but the shell must never route away from a live server.
-        let engine_state = *self.handles.state.borrow();
-        if engine_state != ServerState::Offline {
-            self.alert = Some("Stop the server before switching directories".to_string());
-            return;
+    /// Read `online-mode` once per focused server (not per frame): `None` on
+    /// the first paint after a focus/config change.
+    fn ensure_online_mode(&mut self) {
+        if self.online_mode.is_none() {
+            self.online_mode =
+                Some(server_files::load_properties(&self.cfg.server_dir).online_mode);
         }
-        let path = self.cfg.server_dir.to_string_lossy().into_owned();
-        self.onboarding.path = path;
-        self.onboarding.report = None;
-        self.onboarding.picked_jar = None;
-        self.onboarding.busy = false;
-        self.screen = Screen::Onboarding;
     }
 
-    /// Dashboard: shared status header, then the selected sidebar tab.
-    /// Moderation is a server command, so its buttons follow
+    /// Dashboard: the selected sidebar tab. The hero card lives on Overview
+    /// only, so the secondary tabs get the full viewport height. Moderation
+    /// is a server command, so its buttons follow
     /// `controls_for(state).moderation`; the lists themselves render while
     /// offline because they are just files.
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
@@ -676,27 +724,51 @@ impl App {
         let engine_state = *self.handles.state.borrow();
         let telemetry = self.handles.telemetry.borrow().clone();
 
-        let mut action = None;
-        dashboard::header_card(
-            ui,
-            &mut self.dashboard,
-            engine_state,
-            &telemetry,
-            &mut action,
-        );
-        ui.add_space(10.0);
+        // Mirror the shell-owned metadata the hero and info cards show.
+        self.ensure_online_mode();
+        self.dashboard.ram_mb = self.ram_mb;
+        self.dashboard.online_mode = self.online_mode.unwrap_or(true);
+        self.dashboard.java_label = match self.java_override {
+            Some(m) => format!("Java {m} (override)"),
+            None => match self.dashboard.versions.java_required() {
+                Some(m) => format!("Java {m} (auto)"),
+                None => "Auto".to_string(),
+            },
+        };
 
+        let mut action = None;
         match self.dashboard.tab {
             dashboard::Tab::Overview => {
-                if let Some(asked) = dashboard::show(
+                // One-time startup commands so the Software card has a
+                // target to show (request-once inside the state).
+                for cmd in self.dashboard.versions.initial_commands() {
+                    if self.handles.cmds.send(EngineCmd::Versions(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                if let Some(cmd) = self.dashboard.versions.take_build_request() {
+                    if self.handles.cmds.send(EngineCmd::Versions(cmd)).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+                dashboard::overview_tab(
                     ui,
                     &mut self.dashboard,
                     self.last_info.as_deref(),
-                    &mut self.handles,
+                    engine_state,
+                    &telemetry,
+                    &mut action,
                     suppress_confirm,
-                ) {
-                    action = Some(asked);
-                }
+                );
+            }
+            dashboard::Tab::Console => {
+                dashboard::console_tab(
+                    ui,
+                    &mut self.dashboard,
+                    engine_state,
+                    &mut action,
+                    suppress_confirm,
+                );
             }
             dashboard::Tab::Players => {
                 let players = telemetry.players.clone();
@@ -868,7 +940,11 @@ impl App {
                     self.alert = Some("Engine worker is not running".to_string());
                 }
             }
-            Some(dashboard::Action::ChangeServer) => self.change_server(),
+            // Overview's "Open Server Folder" button.
+            Some(dashboard::Action::OpenFolder) => {
+                let dir = PathBuf::from(&self.dashboard.server_dir);
+                self.reveal_path(&dir);
+            }
             // The header's ✎ editor: mirror the new hostname locally so the
             // badge flips this frame, then persist it through the worker.
             Some(dashboard::Action::SetPlayitDomain { domain }) => {
@@ -890,13 +966,13 @@ impl App {
     /// `app_settings.toml` + `ConfigureJava`, and [`App::set_ram`] →
     /// `workspace.json` (via the worker) + `SetRam`.
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        theme::card().show(ui, |ui| {
+        theme::card_full(ui, |ui| {
             ui.label(egui::RichText::new("Settings").size(18.0).strong());
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Java runtime").strong());
             ui.label(
                 egui::RichText::new(
-                    "mc-supervisor picks the JDK matching the installed Minecraft version. \
+                    "MC-Supervisor picks the JDK matching the installed Minecraft version. \
                      Override it only if automatic selection picks wrong.",
                 )
                 .size(11.0)
@@ -961,10 +1037,7 @@ impl App {
             ui.label(egui::RichText::new("Authentication").strong());
             // Read once per focused server (not per frame); `None` on the
             // first paint after a focus/config change.
-            if self.online_mode.is_none() {
-                self.online_mode =
-                    Some(server_files::load_properties(&self.cfg.server_dir).online_mode);
-            }
+            self.ensure_online_mode();
             let online = self.online_mode.unwrap_or(true);
             let mut next = online;
             egui::Frame::new()
@@ -1137,6 +1210,16 @@ impl App {
                     }
                 }
             }
+            // The claim helper's live status belongs to the setup card.
+            hub::Action::ClaimPlayit => {
+                self.hub.playit.claiming = true;
+                self.hub.playit.error.clear();
+                if self.handles.cmds.send(EngineCmd::PlayitClaim).is_err() {
+                    self.hub.playit.claiming = false;
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+            }
+            hub::Action::OpenUrl(url) => self.open_url(&url),
             other => {
                 if let Some(cmd) = hub_command(&other) {
                     if self.handles.cmds.send(cmd).is_err() {
@@ -1152,9 +1235,7 @@ impl App {
     fn open_tab(&mut self, tab: hub::HubTab) {
         self.hub.tab = tab;
         match tab {
-            hub::HubTab::Runtimes => {
-                self.hub.runtimes.rows = self.hub.workspace.jdk_rows();
-            }
+            hub::HubTab::Runtimes => self.request_jdk_rows(),
             hub::HubTab::Tunnels => {
                 self.hub.playit_installed = self.hub.workspace.shared_playit().is_some();
             }
@@ -1166,7 +1247,10 @@ impl App {
         }
     }
 
-    /// Re-walk `<workspace>/backups/` for every card's snapshot folders.
+    /// Re-walk `<workspace>/backups/` for every card's snapshot folders —
+    /// on the worker. The recursive walk (plus every `snapshot.json` read)
+    /// used to run here, freezing the UI for the whole scan; the pane now
+    /// spins until `HubBackups` arrives.
     fn refresh_backups(&mut self) {
         let servers: Vec<(String, String)> = self
             .hub
@@ -1174,7 +1258,16 @@ impl App {
             .iter()
             .map(|card| (card.slug.clone(), card.name.clone()))
             .collect();
-        self.hub.backups = Some(crate::workspace::backup_rows(&self.hub.workspace, &servers));
+        self.hub.backups_loading = true;
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::HubBackups { servers })
+            .is_err()
+        {
+            self.hub.backups_loading = false;
+            self.alert = Some("Engine worker is not running".to_string());
+        }
     }
 
     /// Show a server's folder in the OS file manager (card `•••` menu).
@@ -1194,19 +1287,42 @@ impl App {
 
     /// Show `dir` in the OS file manager.
     fn reveal_path(&mut self, dir: &std::path::Path) {
+        // `hidden_command`: explorer is a console child on some systems and
+        // would flash a terminal over the app without CREATE_NO_WINDOW.
         let spawned = if cfg!(windows) {
-            std::process::Command::new("explorer")
+            crate::cmd::hidden_command("explorer")
                 .arg(dir)
                 .spawn()
                 .is_ok()
         } else {
-            std::process::Command::new("xdg-open")
+            crate::cmd::hidden_command("xdg-open")
                 .arg(dir)
                 .spawn()
                 .is_ok()
         };
         if !spawned {
             self.alert = Some(format!("Could not open {}", dir.display()));
+        }
+    }
+
+    /// Open `url` in the system browser (playit.gg download / tunnels / claim
+    /// pages). Same hidden-spawn idiom as [`Self::reveal_path`].
+    fn open_url(&mut self, url: &str) {
+        // `explorer <url>` hands the URL to the default browser on Windows;
+        // `xdg-open` does the same off it.
+        let spawned = if cfg!(windows) {
+            crate::cmd::hidden_command("explorer")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        } else {
+            crate::cmd::hidden_command("xdg-open")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        };
+        if !spawned {
+            self.alert = Some(format!("Could not open {url}"));
         }
     }
 
@@ -1242,7 +1358,7 @@ impl App {
     /// Ruling 8: veto a close while the engine isn't OFFLINE and offer the
     /// three-way dialog; the single-close guard lives in [`CloseFlow`].
     /// Runs every frame on both screens — the server can be running while
-    /// the wizard is open (Change server doesn't stop it).
+    /// the wizard is open (navigating never stops it).
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         let engine_state = self.close_engine_state();
@@ -1358,6 +1474,11 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
             slug: slug.clone(),
             on: *on,
         }),
+        // Guided Playit setup: a copy into `<workspace>/tools/` (worker side).
+        hub::Action::ScanImportPlayit => Some(EngineCmd::PlayitImport { src: None }),
+        hub::Action::ImportPlayit(path) => Some(EngineCmd::PlayitImport {
+            src: Some(PathBuf::from(path)),
+        }),
         hub::Action::RelocateWorkspace(path) => Some(EngineCmd::RelocateWorkspace {
             path: path.clone(),
         }),
@@ -1369,6 +1490,9 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         | hub::Action::SetTab(_)
         | hub::Action::OpenCreate
         | hub::Action::OpenImport
+        // Claim spawn + URL opening run locally in `dispatch_hub`.
+        | hub::Action::ClaimPlayit
+        | hub::Action::OpenUrl(_)
         // Handled locally in `dispatch_hub` (a plain disk rescan).
         | hub::Action::RescanBackups => None,
     }
@@ -1421,9 +1545,13 @@ impl eframe::App for App {
             self.last_info = None;
         }
         let ctx = ui.ctx().clone();
-        // Ruling 7: keep a rolling 500 ms repaint so uptime/telemetry
-        // advance even when nothing else is happening.
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // Ruling 7, refined: the rolling 500 ms repaint advances
+        // uptime/telemetry while the server runs; a fully idle app schedules
+        // no repaint and parks near 0 % CPU. Transient UI (toasts, the
+        // Copied! badge, spinners) schedules its own expiry/animation.
+        if engine_state != ServerState::Offline {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         // The hub ticker follows the screen: on while Home & Projects is
         // visible, off everywhere else. Once per transition, never per frame.
         self.sync_hub_mode();
@@ -1589,17 +1717,16 @@ mod tests {
     // -- Startup routing (plan Step 1 / ruling 3) --------------------------
 
     #[test]
-    fn no_settings_opens_onboarding_immediately() {
+    fn no_settings_lands_directly_on_the_hub() {
         let cfg_dir = tempfile::tempdir().expect("cfg dir");
         // No app_settings.toml anywhere near config_dir.
 
         let app = App::build(config_in(cfg_dir.path()), egui::Context::default());
 
-        assert_eq!(app.screen, Screen::Onboarding);
-        assert!(!app.onboarding.busy, "nothing to validate yet");
+        assert_eq!(app.screen, Screen::Hub, "first run opens the server menu");
+        assert!(!app.onboarding.busy, "startup never validates");
         assert!(app.onboarding.report.is_none());
         assert!(app.onboarding.path.is_empty());
-        assert!(!app.awaiting_startup_validation);
     }
 
     #[test]
@@ -1610,55 +1737,51 @@ mod tests {
         save_settings(&settings_path(&cfg.config_dir), &settings(folder.path()))
             .expect("write settings");
 
-        let mut app = App::build(cfg, egui::Context::default());
-        // The startup re-validation is shown as a brief pass first…
-        assert_eq!(app.screen, Screen::Onboarding);
-        assert!(app.onboarding.busy);
-        assert_eq!(
-            app.onboarding.path,
-            folder.path().to_string_lossy().into_owned(),
-            "path prefilled from settings"
-        );
-
-        pump(&mut app, |a| !a.onboarding.busy);
-
+        let app = App::build(cfg, egui::Context::default());
+        // Saved settings must never flash the validation wizard…
         assert_eq!(
             app.screen,
             Screen::Hub,
-            "a passing report must land on Home & Projects"
+            "saved settings land on Home & Projects"
         );
-        let report = app.onboarding.report.as_ref().expect("report arrives");
-        assert!(!report.has_blocking_failures());
-        assert!(onboarding::continue_enabled(Some(report)));
+        assert!(!app.onboarding.busy, "no startup validation runs");
+        assert!(app.onboarding.report.is_none());
+        assert!(
+            app.onboarding.path.is_empty(),
+            "the wizard's box is filled only when the wizard is opened"
+        );
+
+        // …and the moderation lists are prefetched instead (the old
+        // validate → Hub hop used to dispatch this), so the rail is warm
+        // on the first dashboard open.
+        let mut prefetched = false;
+        while let Ok(msg) = app.handles.msgs.recv_timeout(WAIT) {
+            if matches!(msg, WorkerMsg::Lists { .. }) {
+                prefetched = true;
+                break;
+            }
+        }
+        assert!(prefetched, "startup prefetches the moderation lists");
     }
 
     #[test]
-    fn failing_startup_settings_fall_back_to_prefilled_onboarding() {
+    fn failing_startup_settings_still_land_on_the_hub() {
         let cfg_dir = tempfile::tempdir().expect("cfg dir");
         let missing = cfg_dir.path().join("no-such-server");
         let cfg = config_in(cfg_dir.path());
         save_settings(&settings_path(&cfg.config_dir), &settings(&missing))
             .expect("write settings");
 
-        let mut app = App::build(cfg, egui::Context::default());
-        pump(&mut app, |a| !a.onboarding.busy);
+        let app = App::build(cfg, egui::Context::default());
 
         assert_eq!(
             app.screen,
-            Screen::Onboarding,
-            "failing checks → onboarding"
+            Screen::Hub,
+            "a stale folder must never trap startup in the wizard"
         );
-        assert_eq!(
-            app.onboarding.path,
-            missing.to_string_lossy().into_owned(),
-            "path prefilled from settings"
-        );
-        let report = app.onboarding.report.as_ref().expect("report arrives");
-        assert!(report.has_blocking_failures());
-        assert!(
-            !onboarding::continue_enabled(Some(report)),
-            "Continue must stay disabled on blocking failures"
-        );
+        assert!(!app.onboarding.busy, "startup never validates");
+        assert!(app.onboarding.report.is_none());
+        assert!(app.onboarding.path.is_empty());
     }
 
     // -- Alert line (ruling 6) ---------------------------------------------
@@ -1677,6 +1800,55 @@ mod tests {
 
         pump(&mut app, |a| a.alert.is_some());
         assert!(!app.alert.as_deref().unwrap_or_default().is_empty());
+    }
+
+    // -- Disk-derived pane catalogs (UI freeze fix) ------------------------
+
+    /// Opening the Runtimes pane must dispatch the recursive JDK-tree walk
+    /// to the worker — `jdk_rows` used to run here, on the UI thread,
+    /// freezing the app for the whole scan.
+    #[test]
+    fn the_runtimes_catalog_is_walked_on_the_worker() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+
+        app.open_tab(hub::HubTab::Runtimes);
+
+        assert!(
+            app.hub.runtimes.loading,
+            "opening the pane must ask the worker, not walk the disk here"
+        );
+        pump(&mut app, |a| !a.hub.runtimes.loading);
+        assert!(
+            !app.hub.runtimes.rows.is_empty(),
+            "the worker's catalog rows land in the pane"
+        );
+        assert!(
+            app.hub.runtimes.rows.iter().all(|r| !r.installed),
+            "a fresh temp workspace has no installed JDKs"
+        );
+    }
+
+    /// The same round trip for the Workspace Backups pane: the snapshot
+    /// walk (recursive sizes + `snapshot.json` reads) belongs to the
+    /// worker, and the pane's spinner tracks the real reply.
+    #[test]
+    fn the_backups_index_is_walked_on_the_worker() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.hub.backups = None;
+
+        app.open_tab(hub::HubTab::Backups);
+
+        assert!(
+            app.hub.backups_loading,
+            "opening the pane must ask the worker, not walk the disk here"
+        );
+        pump(&mut app, |a| a.hub.backups.is_some());
+        assert!(
+            !app.hub.backups_loading,
+            "the spinner stops when the worker's rows land"
+        );
     }
 
     // -- Worker repoint at Continue (review fix) ---------------------------
@@ -1839,63 +2011,74 @@ mod tests {
         );
     }
 
-    // -- Change server (ruling 9) ------------------------------------------
+    // -- Attached: name display + per-server console history ----------------
 
-    /// A report with nothing in it — enough to prove it gets reset.
-    fn empty_report(dir: &std::path::Path) -> Report {
-        Report {
-            server_dir: dir.to_path_buf(),
-            checks: Vec::new(),
-            jar: None,
-            jar_candidates: Vec::new(),
-            java_version: None,
-            port: 25565,
-            xmx_mb: None,
-        }
+    /// A fake `WorkerMsg::Attached` for `slug`, with detached channel ends.
+    fn attached_msg(
+        slug: &str,
+        name: &str,
+    ) -> (
+        WorkerMsg,
+        tokio::sync::watch::Sender<ServerState>,
+        tokio::sync::broadcast::Sender<crate::process::LogLine>,
+    ) {
+        let (state_tx, state_rx) = tokio::sync::watch::channel(ServerState::Offline);
+        let (_tel_tx, tel_rx) = tokio::sync::watch::channel(crate::process::Telemetry::default());
+        let (log_tx, log_rx) = tokio::sync::broadcast::channel(8);
+        let msg = WorkerMsg::Attached {
+            slug: slug.to_string(),
+            name: name.to_string(),
+            icon: "grass".to_string(),
+            ram_mb: 2048,
+            playit_domain: None,
+            playit: crate::tunnel::PlayitInfo::default(),
+            state: state_rx,
+            telemetry: tel_rx,
+            logs: log_rx,
+        };
+        (msg, state_tx, log_tx)
     }
 
     #[test]
-    fn change_server_prefills_the_wizard_and_does_not_respawn_the_worker() {
+    fn attached_shows_the_server_name_and_keeps_per_server_console_history() {
         let cfg_dir = tempfile::tempdir().expect("cfg dir");
         let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
-        // Consume the startup `Attached` so the next message is the reply to
-        // the probe below.
+        // Consume the startup `Attached`.
         app.poll_messages();
-        app.screen = Screen::Dashboard;
-        app.onboarding.path = "stale/path".to_string();
-        app.onboarding.busy = true;
-        app.onboarding.report = Some(empty_report(cfg_dir.path()));
-        app.onboarding.picked_jar = Some("stale.jar".to_string());
 
-        // A message in flight on the CURRENT worker: if change_server
-        // respawned (it must not), the reply would land on the dropped old
-        // receiver and this recv would time out.
-        app.handles
-            .cmds
-            .send(EngineCmd::RefreshState)
-            .expect("worker alive");
-
-        app.change_server();
-
-        assert_eq!(app.screen, Screen::Onboarding);
+        let (msg, _state_tx, _log_tx) = attached_msg("alpha", "Creative");
+        app.on_attached(msg);
         assert_eq!(
-            app.onboarding.path,
-            app.cfg.server_dir.to_string_lossy().into_owned(),
-            "path prefilled from cfg.server_dir"
+            app.dashboard.server_name, "Creative",
+            "the hero card shows ServerEntry.name, not the config fallback"
         );
-        assert!(app.onboarding.report.is_none(), "report reset");
-        assert!(app.onboarding.picked_jar.is_none(), "jar pick reset");
-        assert!(!app.onboarding.busy, "nothing validating");
+        assert_eq!(app.dashboard.server_icon, "grass");
+        app.dashboard.console.push(crate::process::LogLine {
+            from_stderr: false,
+            text: "alpha line".to_string(),
+        });
 
-        let msg = app
-            .handles
-            .msgs
-            .recv_timeout(WAIT)
-            .expect("the original worker still answers → no respawn");
-        match msg {
-            WorkerMsg::Info(s) => assert_eq!(s, "OFFLINE"),
-            other => panic!("expected Info from the original worker, got {other:?}"),
-        }
+        // ← Home & Projects → open beta: beta starts with a clean console…
+        let (msg, _state_tx, _log_tx) = attached_msg("beta", "Skyblock");
+        app.on_attached(msg);
+        assert_eq!(app.dashboard.server_name, "Skyblock");
+        assert_eq!(app.dashboard.console.len(), 0, "beta starts clean");
+
+        // …and alpha's history is still there when it is re-opened.
+        let (msg, _state_tx, _log_tx) = attached_msg("alpha", "Creative");
+        app.on_attached(msg);
+        assert_eq!(app.dashboard.server_name, "Creative");
+        let texts: Vec<&str> = app
+            .dashboard
+            .console
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["alpha line"],
+            "console history survives Hub navigation, per server"
+        );
     }
 
     // -- Info → status line (ruling 6) -------------------------------------
@@ -2117,6 +2300,23 @@ mod tests {
                 path: "D:\\ws".to_string()
             })
         );
+        // Guided Playit setup: import reaches the worker, claim and URL
+        // opening stay on the shell side.
+        assert_eq!(
+            hub_command(&hub::Action::ScanImportPlayit),
+            Some(EngineCmd::PlayitImport { src: None })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::ImportPlayit("C:\\DL\\playit.exe".to_string())),
+            Some(EngineCmd::PlayitImport {
+                src: Some(PathBuf::from("C:\\DL\\playit.exe"))
+            })
+        );
+        assert_eq!(hub_command(&hub::Action::ClaimPlayit), None);
+        assert_eq!(
+            hub_command(&hub::Action::OpenUrl("https://playit.gg".to_string())),
+            None
+        );
         // A plain disk rescan stays on the shell side.
         assert_eq!(hub_command(&hub::Action::RescanBackups), None);
     }
@@ -2218,7 +2418,14 @@ mod tests {
     fn the_runtimes_pane_follows_shared_jdk_jobs() {
         let cfg_dir = tempfile::tempdir().expect("cfg dir");
         let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
-        app.poll_messages();
+        // Land the worker's real workspace path in the hub (the snapshot
+        // the live UI applies on startup) so the fake JDK below sits
+        // exactly where the worker's catalog walk looks.
+        app.handles
+            .cmds
+            .send(EngineCmd::RefreshHub)
+            .expect("worker alive");
+        pump(&mut app, |a| !a.hub.workspace.path.as_os_str().is_empty());
 
         app.sync_hub_runtimes(&VersionsEvent::JdkStarted { major: 21 });
         assert_eq!(app.hub.runtimes.busy_major, Some(21));
@@ -2228,8 +2435,8 @@ mod tests {
         });
         assert_eq!(app.hub.runtimes.progress, (5, Some(10)));
 
-        // A finished job stops spinning and rescans the catalog, which
-        // follows the workspace's real runtimes/ folder.
+        // A finished job stops spinning and asks the worker to rescan the
+        // catalog — the recursive walk never runs on the UI thread.
         let java_dir = app
             .hub
             .workspace
@@ -2242,6 +2449,8 @@ mod tests {
         fs::write(java_dir.join("java"), b"").expect("fake java");
         app.sync_hub_runtimes(&VersionsEvent::JdkReady { major: 21 });
         assert_eq!(app.hub.runtimes.busy_major, None);
+        assert!(app.hub.runtimes.loading, "the rescan was dispatched");
+        pump(&mut app, |a| !a.hub.runtimes.loading);
         assert!(
             app.hub
                 .runtimes
@@ -2255,6 +2464,7 @@ mod tests {
         fs::remove_dir_all(app.hub.workspace.path.join("runtimes").join("jdk-21"))
             .expect("drop the fake jdk");
         app.sync_hub_runtimes(&VersionsEvent::JdkRemoved { major: 21 });
+        pump(&mut app, |a| !a.hub.runtimes.loading);
         assert!(
             !app.hub
                 .runtimes

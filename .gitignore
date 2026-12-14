@@ -8,3 +8,13 @@ app_settings.toml
 /cache/
 /runtimes/
 /updates/
+
+# Installer build output (the distributable is published to R2, never committed).
+installer/Output/
+
+# Companion website lives in its own repo (github.com/Piyolo/MC-Supervisor-Website).
+/website/
+mc-supervisor-website.zip
+
+# Per-user GUI state written at runtime (machine-specific workspace paths).
+workspaces.toml

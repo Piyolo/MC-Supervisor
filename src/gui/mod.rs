@@ -46,7 +46,7 @@ pub fn run(cfg: Config) -> eframe::Result {
     };
 
     eframe::run_native(
-        "mc-supervisor",
+        "MC-Supervisor",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
