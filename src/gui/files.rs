@@ -35,6 +35,10 @@ pub struct FilesState {
     pub text_draft: String,
     /// The draft has unsaved edits.
     pub text_dirty: bool,
+    /// A `LoadProps` round-trip is in flight (initial load or Reload click).
+    pub props_loading: bool,
+    /// A `LoadText` round-trip is in flight (initial load, tab switch or Reload).
+    pub text_loading: bool,
 }
 
 impl FilesState {
@@ -45,6 +49,8 @@ impl FilesState {
             return Vec::new();
         }
         self.requested = true;
+        self.props_loading = true;
+        self.text_loading = true;
         vec![
             FilesCmd::LoadProps,
             FilesCmd::LoadText(TEXT_FILES[0].to_string()),
@@ -54,14 +60,22 @@ impl FilesState {
     /// Fold one worker outcome back into the tab.
     pub fn on_event(&mut self, ev: FilesEvent) {
         match ev {
-            FilesEvent::Props(p) => self.fill_draft(&p),
+            FilesEvent::Props(p) => {
+                self.props_loading = false;
+                self.fill_draft(&p);
+            }
             FilesEvent::Text { name, text } => {
                 self.text_name = name;
                 self.text_draft = text;
                 self.text_dirty = false;
+                self.text_loading = false;
             }
             FilesEvent::Done(note) => self.notify(note),
-            FilesEvent::Failed(err) => self.error = Some(err),
+            FilesEvent::Failed(err) => {
+                self.props_loading = false;
+                self.text_loading = false;
+                self.error = Some(err);
+            }
         }
     }
 
@@ -242,11 +256,16 @@ pub fn files_tab(
                         }
                     }
                     if ui
-                        .add(egui::Button::new(RichText::new("Reload").size(12.0)))
+                        .add_enabled(
+                            !state.props_loading,
+                            egui::Button::new(RichText::new("Reload").size(12.0)),
+                        )
                         .clicked()
                     {
+                        state.props_loading = true;
                         commands.push(EngineCmd::Files(FilesCmd::LoadProps));
                     }
+                    theme::refresh_indicator(ui, state.props_loading, "Reloading…");
                     if online {
                         ui.label(
                             RichText::new("edits apply on the next start")
@@ -272,6 +291,7 @@ pub fn files_tab(
                         {
                             state.text_name = name.to_string();
                             state.text_dirty = false;
+                            state.text_loading = true;
                             commands.push(EngineCmd::Files(FilesCmd::LoadText(name.to_string())));
                         }
                     }
@@ -305,13 +325,18 @@ pub fn files_tab(
                         commands.push(EngineCmd::Files(FilesCmd::SaveText { name, text }));
                     }
                     if ui
-                        .add(egui::Button::new(RichText::new("Reload").size(12.0)))
+                        .add_enabled(
+                            !state.text_loading,
+                            egui::Button::new(RichText::new("Reload").size(12.0)),
+                        )
                         .clicked()
                     {
+                        state.text_loading = true;
                         commands.push(EngineCmd::Files(FilesCmd::LoadText(
                             state.text_name.clone(),
                         )));
                     }
+                    theme::refresh_indicator(ui, state.text_loading, "Reloading…");
                 });
             });
         });

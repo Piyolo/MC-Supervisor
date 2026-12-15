@@ -95,7 +95,7 @@ impl HubTab {
         match self {
             HubTab::Projects => "Home & Projects",
             HubTab::Migration => "Migration Assistant",
-            HubTab::Runtimes => "Global Java Runtimes",
+            HubTab::Runtimes => "Java Runtimes",
             HubTab::Tunnels => "Playit Tunnels",
             HubTab::Backups => "Workspace Backups",
             HubTab::Settings => "App Settings",
@@ -123,8 +123,8 @@ impl HubTab {
                  or link it in place without moving a byte."
             }
             HubTab::Runtimes => {
-                "Shared JDKs in <workspace>/runtimes. Every server in the \
-                 workspace resolves Java from here."
+                "Minecraft needs Java to run. Servers use Java installed on this \
+                 computer, or Eclipse Temurin JDKs downloaded into <workspace>/runtimes."
             }
             HubTab::Tunnels => {
                 "The shared <workspace>/tools/playit.exe agent and the tunnel \
@@ -182,12 +182,13 @@ impl Card {
             port: entry.port,
             playit: entry.playit,
             // Join Address shown on the card: the operator's custom hostname
-            // first, then whatever the tunnel agent published.
-            tunnel: entry
-                .playit_domain
-                .clone()
-                .or_else(|| playit.best_address().map(str::to_string))
-                .unwrap_or_default(),
+            // first, then whatever the tunnel agent published (a real tunnel
+            // hostname supersedes any legacy raw-IP fallback).
+            tunnel: crate::tunnel::preferred_join_address(
+                entry.playit_domain.as_deref(),
+                playit.best_address(),
+            )
+            .unwrap_or_default(),
             directory: win_path(&directory),
             last_active: entry.last_active,
             icon: icons::normalize(&entry.icon),
@@ -312,6 +313,14 @@ pub enum Action {
     RescanBackups,
     /// Re-read usage and entries (`EngineCmd::RefreshHub`).
     Refresh,
+    /// Java Runtimes: rescan system Java installations.
+    ScanJava,
+    /// Java Runtimes: rescan Eclipse Temurin + the managed runtime catalog.
+    ScanTemurin,
+    /// Java Runtimes: pick a Java executable manually and remember it.
+    BrowseJava,
+    /// Java Runtimes: pick an Eclipse Temurin executable manually.
+    BrowseTemurin,
 }
 
 /// Live state of the inline Create Server panel: the fields of the original
@@ -547,13 +556,18 @@ impl MigrationPanel {
     }
 }
 
-/// State of the Global Java Runtimes pane.
+/// State of the Java Runtimes pane.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimesPane {
     /// Catalog rows, fed from [`Workspace::jdk_rows`].
     pub rows: Vec<JdkRow>,
-    /// The catalog is being recomputed on the worker (a recursive size
-    /// walk); the pane shows a spinner instead of blocking the UI thread.
+    /// Java installations found on this computer (system + workspace JDKs).
+    pub detected: Vec<java::Runtime>,
+    /// At least one Java scan has landed.
+    pub scanned: bool,
+    /// System Java scan/import is in flight; independent of `loading`.
+    pub scanning_java: bool,
+    /// The Temurin/workspace catalog is being scanned on the worker.
     pub loading: bool,
     /// A JDK download is in flight for this major.
     pub busy_major: Option<u32>,
@@ -607,6 +621,9 @@ pub struct HubState {
     /// The snapshot index is being re-walked on the worker; the pane shows
     /// a spinner instead of blocking the UI thread.
     pub backups_loading: bool,
+    /// A `RefreshHub` round-trip is in flight; the header and Tunnels
+    /// buttons show a spinner until the next `Hub` snapshot lands.
+    pub refreshing: bool,
     /// The App Settings pane.
     pub settings: SettingsPane,
     /// Edition limits; the free build caps the workspace at one server.
@@ -643,6 +660,7 @@ impl Default for HubState {
             runtimes: RuntimesPane::default(),
             backups: None,
             backups_loading: false,
+            refreshing: false,
             settings: SettingsPane::default(),
             limits: PlanLimits::free(),
             playit_installed: false,
@@ -1139,6 +1157,22 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
             if clicked {
                 actions.push(Action::OpenCreate);
             }
+
+            ui.add_space(8.0);
+
+            let refresh = ui
+                .add_enabled(
+                    !state.refreshing,
+                    egui::Button::new(RichText::new("⟳ Refresh").size(13.0).color(TEXT))
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_text("Re-scan projects, usage and the playit agent");
+            if refresh.clicked() {
+                actions.push(Action::Refresh);
+            }
+            super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
         });
     });
 }
@@ -1452,6 +1486,18 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
     let mut submit = false;
     let mut fetch_builds: Option<String> = None;
 
+    let required = java::required_java(&state.create.mc);
+    let picked = java::pick(required, &state.create.runtimes);
+    let runtime_label = picked.as_ref().and_then(|exe| {
+        state
+            .create
+            .runtimes
+            .iter()
+            .find(|r| &r.java_exe == exe)
+            .map(|r| java::runtime_name(r, &state.workspace.runtimes_dir()))
+    });
+    let runtime_ready = state.create.runtimes_scanned && runtime_label.is_some();
+
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, TEAL.gamma_multiply(0.45)))
@@ -1609,14 +1655,13 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                             .size(12.5)
                             .color(TEXT_MUTED),
                     );
-                    let required = java::required_java(&state.create.mc);
                     let (verdict, color) = if !state.create.runtimes_scanned {
                         ("checking installed JDKs…".to_string(), TEXT_MUTED)
-                    } else if java::pick(required, &state.create.runtimes).is_some() {
-                        ("✓ Ready".to_string(), EMERALD)
+                    } else if let Some(label) = &runtime_label {
+                        (format!("✓ Ready — {label}"), EMERALD)
                     } else {
                         (
-                            "✗ not found — install it from Global Java Runtimes".to_string(),
+                            format!("✗ not installed — Java {required} required"),
                             AMBER,
                         )
                     };
@@ -1635,6 +1680,31 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                                 .color(TEXT),
                         );
                         ui.label(RichText::new(verdict).size(12.0).color(color));
+                        if state.create.runtimes_scanned && !runtime_ready {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Download Java {required}"))
+                                            .size(11.5),
+                                    )
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(Action::DownloadJdk(required));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Java Runtimes").size(11.5),
+                                    )
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(Action::SetTab(HubTab::Runtimes));
+                            }
+                        }
                     });
                     ui.end_row();
 
@@ -1758,14 +1828,20 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let create = ui.add_enabled(
-                        !busy,
-                        egui::Button::new(
-                            RichText::new("Create & Open Server").size(13.0).strong(),
+                    let create = ui
+                        .add_enabled(
+                            !busy && runtime_ready,
+                            egui::Button::new(
+                                RichText::new("Create & Open Server").size(13.0).strong(),
+                            )
+                            .fill(EMERALD)
+                            .corner_radius(CornerRadius::same(10)),
                         )
-                        .fill(EMERALD)
-                        .corner_radius(CornerRadius::same(10)),
-                    );
+                        .on_disabled_hover_text(if !state.create.runtimes_scanned {
+                            "Checking installed Java…".to_string()
+                        } else {
+                            format!("Install Java {required} first")
+                        });
                     if create.clicked() {
                         submit = true;
                     }
@@ -2589,6 +2665,11 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                             actions
                                 .push(Action::ScanFolder(state.migration.path.trim().to_string()));
                         }
+                        super::theme::refresh_indicator(
+                            ui,
+                            state.migration.scanning,
+                            "Scanning folder…",
+                        );
                     });
                     ui.add_space(6.0);
                     ui.label(
@@ -2819,10 +2900,11 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
 }
 
 // ---------------------------------------------------------------------------
-// Global Java Runtimes
+// Java Runtimes
 // ---------------------------------------------------------------------------
 
-/// The workspace's shared Temurin JDKs: download or remove 8/17/21/25.
+/// Detected system Java + the workspace's Temurin JDKs: download or remove
+/// 8/17/21/25.
 pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
     let mut actions = Vec::new();
     egui::ScrollArea::vertical()
@@ -2831,33 +2913,322 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .show(ui, |ui| {
             pane_title(ui, HubTab::Runtimes);
 
-            // The catalog is sized on the worker (a recursive walk over
-            // every JDK tree): a spinner replaces the old synchronous
-            // freeze on pane open.
-            if state.runtimes.loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(if state.runtimes.rows.is_empty() {
-                            "Scanning installed JDKs…"
-                        } else {
-                            "Refreshing catalog…"
-                        })
-                        .size(12.5)
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.add_space(8.0);
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
-            }
-
             // Every runtime card shares one width — the full pane width —
             // so the cards read as one uniform stack stretching across the
             // pane and using up all available space.
             let card_w = ui.available_width();
 
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width((card_w - 34.0).max(200.0));
+                    ui.label(
+                        RichText::new("Minecraft servers need Java")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "MC-Supervisor runs servers with Java already installed on \
+                                 this computer when it is compatible, or with a Temurin JDK \
+                                 downloaded below into the workspace. Each server picks its \
+                                 Java automatically by Minecraft version; override it in the \
+                                 server's Settings tab.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(14.0);
+
+            // Java found on this computer (outside the workspace runtimes).
+            let managed_root = state.workspace.runtimes_dir();
+            let has_ws = !state.workspace.path.as_os_str().is_empty();
+            let system: Vec<java::Runtime> = state
+                .runtimes
+                .detected
+                .iter()
+                .filter(|r| !has_ws || !r.java_exe.starts_with(&managed_root))
+                .cloned()
+                .collect();
+            // System Java header: Scan/Browse act independently of the
+            // Temurin catalog so one slow walk never blocks the other.
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Detected on this computer")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !state.runtimes.scanning_java,
+                            egui::Button::new(RichText::new("Scan Java").size(12.0))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text("Scan JAVA_HOME, PATH, and common Java install folders")
+                        .clicked()
+                    {
+                        actions.push(Action::ScanJava);
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.runtimes.scanning_java,
+                            egui::Button::new(RichText::new("Browse Java…").size(12.0))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text("Locate a Java executable manually (JDK bin\\java.exe)")
+                        .clicked()
+                    {
+                        actions.push(Action::BrowseJava);
+                    }
+                });
+            });
+            if state.runtimes.scanning_java {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(0.5)
+                        .animate(true)
+                        .desired_width(card_w.max(200.0)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Scanning installed Java…")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            ui.add_space(8.0);
+            if !state.runtimes.scanned {
+                if !state.runtimes.scanning_java {
+                    ui.label(
+                        RichText::new("Not scanned yet — click Scan Java or Browse Java…")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            } else if system.is_empty() {
+                let managed_installed = state.runtimes.rows.iter().any(|r| r.installed);
+                Frame::new()
+                    .fill(WELL)
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 30.0).max(200.0));
+                        ui.label(
+                            RichText::new(
+                                "No system-wide Java installation found on this computer.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                        if state.runtimes.loading {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Checking workspace runtimes…")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else if managed_installed {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Workspace-managed Eclipse Temurin is ready below.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        } else {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let free = state.runtimes.busy_major.is_none();
+                                if ui
+                                    .add_enabled(
+                                        free,
+                                        egui::Button::new(
+                                            RichText::new("Download Temurin 21")
+                                                .size(12.0)
+                                                .strong(),
+                                        )
+                                        .fill(TEAL)
+                                        .corner_radius(CornerRadius::same(10)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::DownloadJdk(21));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Browse Java…").size(12.0),
+                                        )
+                                        .corner_radius(CornerRadius::same(10)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::BrowseJava);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "If Java is already installed elsewhere, Browse Java to its \
+                                 bin\\java.exe.",
+                                )
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    });
+            } else {
+                for rt in &system {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width((card_w - 34.0).max(200.0));
+                            ui.horizontal(|ui| {
+                                Frame::new()
+                                    .fill(WELL)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("J{}", rt.major))
+                                                .size(15.0)
+                                                .strong()
+                                                .color(TEAL),
+                                        );
+                                    });
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    let label = if java::is_temurin(rt, &managed_root) {
+                                        format!("Eclipse Temurin {}", rt.major)
+                                    } else {
+                                        format!("Java {}", rt.major)
+                                    };
+                                    ui.label(
+                                        RichText::new(label)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(win_path(
+                                                &rt.java_exe.display().to_string(),
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_DIM),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        pill(
+                                            ui,
+                                            "Installed on system",
+                                            TEAL,
+                                            WELL,
+                                            CARD_BORDER,
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+            }
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Managed Runtimes (downloaded by MC-Supervisor)")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !state.runtimes.loading,
+                            egui::Button::new(RichText::new("Scan Temurin").size(12.0))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text(
+                            "Rescan Eclipse Temurin installs and workspace runtimes",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::ScanTemurin);
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.runtimes.loading,
+                            egui::Button::new(RichText::new("Browse Temurin…").size(12.0))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text(
+                            "Locate an Eclipse Temurin java.exe manually (JDK bin\\java.exe)",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::BrowseTemurin);
+                    }
+                });
+            });
+            if state.runtimes.loading {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(0.5)
+                        .animate(true)
+                        .desired_width(card_w.max(200.0)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Scanning Eclipse Temurin…")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            ui.add_space(8.0);
+
             for row in &state.runtimes.rows {
+                // A missing workspace JDK may still be satisfied by a
+                // system-wide install of the same major (e.g. Temurin 21 under
+                // Program Files). Prefer a Temurin system install over other
+                // vendors when several match.
+                let system_rt = state
+                    .runtimes
+                    .detected
+                    .iter()
+                    .filter(|r| {
+                        r.major == row.major
+                            && (!has_ws || !r.java_exe.starts_with(&managed_root))
+                    })
+                    .max_by_key(|r| {
+                        (java::is_temurin(r, &managed_root), r.java_exe.clone())
+                    })
+                    .cloned();
                 Frame::new()
                     .fill(CARD)
                     .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -2900,18 +3271,21 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                         )
                                         .truncate(),
                                     );
-                                    let hint = win_path(
-                                        &row.java_exe
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                state
-                                                    .workspace
-                                                    .runtimes_dir()
-                                                    .join(format!("jdk-{}/bin/java", row.major))
-                                            })
-                                            .display()
-                                            .to_string(),
-                                    );
+                                    let resolved_exe = row
+                                        .java_exe
+                                        .clone()
+                                        .or_else(|| {
+                                            system_rt
+                                                .as_ref()
+                                                .map(|r| r.java_exe.clone())
+                                        })
+                                        .unwrap_or_else(|| {
+                                            state
+                                                .workspace
+                                                .runtimes_dir()
+                                                .join(format!("jdk-{}/bin/java", row.major))
+                                        });
+                                    let hint = win_path(&resolved_exe.display().to_string());
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(hint).size(11.0).color(TEXT_DIM),
@@ -3012,6 +3386,45 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                             Color32::from_rgb(6, 46, 34),
                                             Color32::from_rgb(16, 110, 78),
                                         );
+                                    } else if let Some(sys) = &system_rt {
+                                        let free = state.runtimes.busy_major.is_none();
+                                        if ui
+                                            .add_enabled(
+                                                free,
+                                                egui::Button::new(
+                                                    RichText::new("Download Temurin")
+                                                        .size(12.0)
+                                                        .strong(),
+                                                )
+                                                .fill(CARD_HOVER)
+                                                .stroke(Stroke::new(1.0, CARD_BORDER))
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .on_hover_text(
+                                                "Optional — downloads a workspace copy of Temurin",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::DownloadJdk(row.major));
+                                        }
+                                        ui.add_space(10.0);
+                                        if java::is_temurin(sys, &managed_root) {
+                                            pill(
+                                                ui,
+                                                "✓ Installed on system",
+                                                EMERALD,
+                                                Color32::from_rgb(6, 46, 34),
+                                                Color32::from_rgb(16, 110, 78),
+                                            );
+                                        } else {
+                                            pill(
+                                                ui,
+                                                &format!("✓ System Java {}", row.major),
+                                                TEAL,
+                                                WELL,
+                                                CARD_BORDER,
+                                            );
+                                        }
                                     } else {
                                         let free = state.runtimes.busy_major.is_none();
                                         if ui
@@ -3077,6 +3490,20 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     } else {
                         pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !state.refreshing,
+                                egui::Button::new(RichText::new("⟳ Refresh").size(12.0))
+                                    .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text("Re-check the playit agent and tunnels")
+                            .clicked()
+                        {
+                            actions.push(Action::Refresh);
+                        }
+                        super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
+                    });
                 },
             );
             ui.add_space(14.0);
@@ -3326,7 +3753,8 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     if ui
-                        .add(
+                        .add_enabled(
+                            !loading,
                             egui::Button::new(RichText::new("Refresh").size(12.0))
                                 .corner_radius(CornerRadius::same(10)),
                         )
@@ -4648,7 +5076,7 @@ mod tests {
             let title = match tab {
                 HubTab::Projects => "Projects",
                 HubTab::Migration => "Migration Assistant",
-                HubTab::Runtimes => "Global Java Runtimes",
+                HubTab::Runtimes => "Java Runtimes",
                 HubTab::Tunnels => "Playit Tunnels",
                 HubTab::Backups => "Workspace Backups",
                 HubTab::Settings => "App Settings",
@@ -4768,7 +5196,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.2.contains("Scanning installed JDKs")),
+                .any(|t| t.2.contains("Scanning Eclipse Temurin")),
             "the runtimes pane spins while the catalog is walked, got {:?}",
             texts.iter().map(|t| &t.2).collect::<Vec<_>>()
         );
@@ -5101,6 +5529,296 @@ mod tests {
         );
         output.drop_without_applying_deltas();
         assert!(actions.is_empty(), "rendering alone submits nothing");
+    }
+
+    #[test]
+    fn the_create_panel_requires_the_exact_runtime_major() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+        state.create.name = "Old Paper".to_string();
+        state
+            .create
+            .on_versions("paper".to_string(), vec![group(&["1.19.1"])]);
+        state.create.on_builds("1.19.1", vec![build(106)]);
+        state.create.runtimes_scanned = true;
+        state.create.runtimes = vec![
+            java::Runtime {
+                java_exe: PathBuf::from(
+                    "C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe",
+                ),
+                major: 21,
+            },
+            java::Runtime {
+                java_exe: PathBuf::from("C:/ws/runtimes/jdk-25/bin/java.exe"),
+                major: 25,
+            },
+        ];
+
+        let render = |state: &mut HubState| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut actions = Vec::new();
+                        create_panel(ui, state, &mut actions);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+
+        let texts = render(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("not installed — Java 17 required")),
+            "Java 21/25 must not satisfy a Java 17 server, got {:?}",
+            texts.iter().map(|t| &t.2).collect::<Vec<_>>()
+        );
+        assert!(
+            texts.iter().any(|t| t.2 == "Download Java 17"),
+            "the missing exact JDK is one click away"
+        );
+
+        state.create.runtimes.push(java::Runtime {
+            java_exe: PathBuf::from("C:/ws/runtimes/jdk-17/bin/java.exe"),
+            major: 17,
+        });
+        let texts = render(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("Ready — Eclipse Temurin 17")),
+            "the badge names the exact managed runtime, got {:?}",
+            texts.iter().map(|t| &t.2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_runtimes_pane_marks_system_java_as_installed_on_system() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.runtimes.scanned = true;
+        state.runtimes.rows = vec![
+            JdkRow {
+                major: 21,
+                installed: false,
+                java_exe: None,
+                bytes: 0,
+            },
+            JdkRow {
+                major: 17,
+                installed: false,
+                java_exe: None,
+                bytes: 0,
+            },
+        ];
+        state.runtimes.detected = vec![
+            java::Runtime {
+                java_exe: PathBuf::from(
+                    "C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe",
+                ),
+                major: 21,
+            },
+            java::Runtime {
+                java_exe: PathBuf::from("C:/Program Files/Microsoft/jdk-17/bin/java.exe"),
+                major: 17,
+            },
+        ];
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    let actions = runtimes(ui, &mut state);
+                    assert!(actions.is_empty());
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
+
+        assert!(
+            all.iter().any(|t| *t == "Eclipse Temurin 21"),
+            "the system Eclipse Adoptium JDK is named as Temurin, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| *t == "✓ Installed on system"),
+            "a system Temurin matching a managed row is labeled installed on system, got {all:?}"
+        );
+        assert!(
+            all.iter().filter(|t| **t == "Installed on system").count() >= 2,
+            "both detected system JDKs are labeled installed on system, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| *t == "✓ System Java 17"),
+            "a non-Temurin system JDK is labeled by its generic vendor, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| t.contains("Eclipse Adoptium")),
+            "the system Temurin row points at the system install, got {all:?}"
+        );
+        assert!(
+            !all.iter().any(|t| t.contains("Not Installed")),
+            "system-satisfied rows must not read as missing, got {all:?}"
+        );
+    }
+
+    #[test]
+    fn the_runtimes_pane_offers_download_scan_and_browse_per_section() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.runtimes.scanned = true;
+        state.runtimes.rows = vec![JdkRow {
+            major: 21,
+            installed: false,
+            java_exe: None,
+            bytes: 0,
+        }];
+        let render = |state: &mut HubState| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let actions = runtimes(ui, state);
+                        assert!(actions.is_empty());
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let click = |state: &mut HubState, at: egui::Pos2| -> Vec<Action> {
+            let mut actions = Vec::new();
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            actions = runtimes(ui, state);
+                        });
+                    },
+                );
+                output.drop_without_applying_deltas();
+            }
+            actions
+        };
+        let button_at = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
+            let (pos, size) = texts
+                .iter()
+                .find(|(_, _, t)| t.as_str() == needle)
+                .map(|(p, s, _)| (*p, *s))
+                .unwrap_or_else(|| panic!("button label not painted: {needle:?}"));
+            pos + size * 0.5
+        };
+
+        let texts = render(&mut state);
+        let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
+        assert!(
+            all.iter()
+                .any(|t| t.contains("No system-wide Java installation found")),
+            "empty Java state explains there is no system Java, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| *t == "Download Temurin 21"),
+            "no Java installed offers a download button, got {all:?}"
+        );
+
+        let out = click(&mut state, button_at(&texts, "Download Temurin 21"));
+        assert_eq!(out, vec![Action::DownloadJdk(21)]);
+        let out = click(&mut state, button_at(&texts, "Scan Java"));
+        assert_eq!(out, vec![Action::ScanJava]);
+        let out = click(&mut state, button_at(&texts, "Scan Temurin"));
+        assert_eq!(out, vec![Action::ScanTemurin]);
+        let out = click(&mut state, button_at(&texts, "Browse Java…"));
+        assert_eq!(out, vec![Action::BrowseJava]);
+        let out = click(&mut state, button_at(&texts, "Browse Temurin…"));
+        assert_eq!(out, vec![Action::BrowseTemurin]);
+
+        state.runtimes.scanning_java = true;
+        let texts = render(&mut state);
+        let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
+        assert!(
+            all.iter().any(|t| t.contains("Scanning installed Java")),
+            "Java scan shows its own loading bar, got {all:?}"
+        );
+        assert!(
+            !all.iter()
+                .any(|t| t.contains("Scanning Eclipse Temurin")),
+            "Temurin scan status stays idle while only Java scans, got {all:?}"
+        );
+
+        state.runtimes.scanning_java = false;
+        state.runtimes.loading = true;
+        let texts = render(&mut state);
+        let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
+        assert!(
+            all.iter()
+                .any(|t| t.contains("Scanning Eclipse Temurin")),
+            "Temurin scan shows its own loading bar, got {all:?}"
+        );
+        assert!(
+            !all.iter().any(|t| t.contains("Scanning installed Java")),
+            "Java scan status stays idle while only Temurin scans, got {all:?}"
+        );
     }
 
     #[test]

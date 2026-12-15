@@ -361,6 +361,13 @@ pub enum VersionsCmd {
     DeleteCached { mc: String, build: u64 },
     /// Probe the environment for installed JDKs → `Runtimes` (inline).
     ScanJava,
+    /// Rescan for Eclipse Temurin + system JDKs and refresh the managed
+    /// catalog rows → `TemurinScanned`.
+    ScanTemurin,
+    /// Probe a user-picked `java.exe` / JDK folder and remember it so it
+    /// survives later scans. Answered with `Runtimes` + `JdkRows`, or
+    /// `JavaImportFailed`.
+    ImportJava { path: PathBuf },
     /// Download + unpack a portable Temurin JDK into runtimes/ (guarded).
     DownloadJdk { major: u32 },
     /// Abort the in-flight JDK download (if any); the partial zip is removed.
@@ -422,6 +429,14 @@ pub enum VersionsEvent {
     Runtimes {
         entries: Vec<java::Runtime>,
     },
+    /// The Temurin scan finished: fresh detected runtimes plus the workspace
+    /// catalog rows, so the pane clears both loading states at once.
+    TemurinScanned {
+        entries: Vec<java::Runtime>,
+        rows: Vec<crate::workspace::JdkRow>,
+    },
+    /// A manual Browse/Import did not name a working `java.exe`.
+    JavaImportFailed(String),
     /// A JDK download job has started.
     JdkStarted {
         major: u32,
@@ -730,11 +745,45 @@ fn handle(
             server_dir,
             java_bin,
             java_args,
-        } => Some(WorkerMsg::Validation(validation::validate(
-            &server_dir,
-            &java_bin,
-            &java_args,
-        ))),
+        } => {
+            // Validate against the JDK the server will actually launch with:
+            // workspace runtimes + scanned system Java, not just `java` on PATH.
+            let entry = find_by_dir(&reg.index, &reg.ws, &server_dir).cloned();
+            let mut cfg = match &entry {
+                Some(e) => reg.runtime_config(e),
+                None => {
+                    let mut c = reg.base_cfg.clone();
+                    c.server_dir = server_dir.clone();
+                    if c.updates_dir.is_relative() {
+                        c.updates_dir = c.config_dir.join(&c.updates_dir);
+                    }
+                    c
+                }
+            };
+            cfg.workspace_root = Some(reg.ws.path.clone());
+            let required = java::required_for_server(&cfg);
+            let override_major = entry
+                .as_ref()
+                .and_then(|e| e.java_override)
+                .or_else(|| reg.java.override_major());
+            reg.java.invalidate();
+            let runtimes = reg.java.scan(&cfg);
+            let probe = match java::resolve_launch(&cfg, override_major, &runtimes) {
+                Some(exe) => match runtimes.iter().find(|r| r.java_exe == exe) {
+                    Some(rt) => validation::JavaProbe::Version(rt.major),
+                    None => validation::probe_java(&exe.to_string_lossy()),
+                },
+                // No exact required Java: a newer install is not a match.
+                None if runtimes.is_empty() => validation::probe_java(&java_bin),
+                None => validation::JavaProbe::Missing,
+            };
+            Some(WorkerMsg::Validation(validation::validate_with_required(
+                &server_dir,
+                &java_args,
+                required,
+                || probe,
+            )))
+        }
         EngineCmd::ConfigureJava { override_major } => {
             reg.java.set_override(override_major);
             reg.java.invalidate();
@@ -747,6 +796,8 @@ fn handle(
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
         EngineCmd::RefreshHub => {
+            // Pick up workspace.json edits made outside the app too.
+            reg.index = WorkspaceIndex::load(&reg.ws.path);
             reg.refresh_usage();
             push_hub(msg_tx, ctx, reg);
             None
@@ -942,6 +993,43 @@ fn handle(
             cfg.workspace_root = Some(reg.ws.path.clone());
             let entries = reg.java.scan(&cfg);
             let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
+            ctx.request_repaint();
+            None
+        }
+        EngineCmd::Versions(VersionsCmd::ScanTemurin) => {
+            reg.java.invalidate();
+            let mut cfg = reg.base_cfg.clone();
+            cfg.workspace_root = Some(reg.ws.path.clone());
+            let entries = reg.java.scan(&cfg);
+            let rows = reg.ws.jdk_rows();
+            let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::TemurinScanned {
+                entries,
+                rows,
+            }));
+            ctx.request_repaint();
+            None
+        }
+        EngineCmd::Versions(VersionsCmd::ImportJava { path }) => {
+            let mut cfg = reg.base_cfg.clone();
+            cfg.workspace_root = Some(reg.ws.path.clone());
+            match java::import_runtime(&cfg.runtimes_root(), &path) {
+                Ok(rt) => {
+                    reg.java.invalidate();
+                    let entries = reg.java.scan(&cfg);
+                    let rows = reg.ws.jdk_rows();
+                    let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
+                    let _ = msg_tx.send(WorkerMsg::JdkRows { rows });
+                    let _ = msg_tx.send(WorkerMsg::Info(format!(
+                        "Added Java {} from {}",
+                        rt.major,
+                        rt.java_exe.display()
+                    )));
+                }
+                Err(e) => {
+                    let _ =
+                        msg_tx.send(WorkerMsg::Versions(VersionsEvent::JavaImportFailed(e)));
+                }
+            }
             ctx.request_repaint();
             None
         }
@@ -1195,14 +1283,13 @@ fn handle_focused(
 
         // Async engine calls: block this thread (never the GUI's).
         EngineCmd::Lifecycle(l) => {
-            // Resolve the JDK for this start on the worker thread before
-            // spawning: manual override first, then auto for the installed
-            // MC version. None → start() keeps cfg.java_bin (CLI behavior).
             if matches!(
                 l,
                 Lifecycle::Start | Lifecycle::Restart | Lifecycle::DrainRestart
             ) {
-                resolve_java(reg, sup);
+                if let Err(e) = resolve_java(reg, sup) {
+                    return Some(WorkerMsg::Error(e.to_string()));
+                }
             }
             runtime
                 .block_on(lifecycle(sup, l))
@@ -1220,15 +1307,22 @@ fn handle_focused(
 }
 
 /// Pick the JDK for the next start: the per-server override first, then the
-/// app-wide setting, then automatic resolution for the installed version.
-fn resolve_java(reg: &Registry, sup: &Arc<Supervisor>) {
+/// app-wide setting, then the exact required major for the installed version.
+fn resolve_java(reg: &Registry, sup: &Arc<Supervisor>) -> anyhow::Result<()> {
     let override_major = reg
         .focused_runtime()
         .and_then(|r| r.java_override)
         .or_else(|| reg.java.override_major());
     let runtimes = reg.java.scan(sup.config());
-    let launch = java::resolve_launch(sup.config(), override_major, &runtimes);
-    sup.set_java_launch(launch);
+    let required = java::required_for_server(sup.config());
+    let Some(launch) = java::resolve_launch(sup.config(), override_major, &runtimes) else {
+        anyhow::bail!(
+            "Java {required} is not installed — download Eclipse Temurin {required} \
+             in Java Runtimes first"
+        );
+    };
+    sup.set_java_launch(Some(launch));
+    Ok(())
 }
 
 /// Start one server from a hub card; the focus does not move.
@@ -1251,8 +1345,14 @@ fn hub_start(
         )
     };
     let runtimes = reg.java.scan(sup.config());
-    let launch = java::resolve_launch(sup.config(), override_major, &runtimes);
-    sup.set_java_launch(launch);
+    let required = java::required_for_server(sup.config());
+    let Some(launch) = java::resolve_launch(sup.config(), override_major, &runtimes) else {
+        anyhow::bail!(
+            "Java {required} is not installed — download Eclipse Temurin {required} \
+             in Java Runtimes first"
+        );
+    };
+    sup.set_java_launch(Some(launch));
     runtime.block_on(Arc::clone(&sup).start())
 }
 
@@ -1346,6 +1446,20 @@ struct Runtime {
     java_override: Option<u32>,
 }
 
+/// Single-flight/retry guard for Playit API lookups on one runtime.
+#[derive(Default)]
+struct PlayitLookup {
+    state: Mutex<PlayitLookupState>,
+}
+
+#[derive(Default)]
+struct PlayitLookupState {
+    inflight: bool,
+    last_attempt: Option<Instant>,
+}
+
+const PLAYIT_LOOKUP_GAP: Duration = Duration::from_secs(2);
+
 /// Every server in the active workspace plus the dashboard's focus.
 ///
 /// The map is the single source of truth for "is this server running": a
@@ -1385,6 +1499,11 @@ impl Registry {
         focus_tx: watch::Sender<Option<String>>,
     ) -> Registry {
         let config_dir = cfg.config_dir.clone();
+        let mut cfg = cfg.clone();
+        if cfg.updates_dir.is_relative() {
+            cfg.updates_dir = config_dir.join(&cfg.updates_dir);
+        }
+        let cfg = &cfg;
         let mut book = WorkspaceBook::load(&config_dir);
         let ws = book
             .active_workspace()
@@ -1411,13 +1530,16 @@ impl Registry {
         } else {
             match find_by_dir(&index, &ws, &cfg.server_dir) {
                 Some(entry) => entry.slug.clone(),
-                None => {
+                // Only adopt the pre-workspace folder when it actually exists:
+                // a deleted server must never be resurrected as a ghost card.
+                None if cfg.server_dir.is_dir() => {
                     let entry = legacy_entry(&index, cfg);
                     let slug = entry.slug.clone();
                     index.upsert(entry);
                     dirty = true;
                     slug
                 }
+                None => String::new(),
             }
         };
         // Sidecars from the pre-workspace layout (`<config_dir>/updates`)
@@ -1576,6 +1698,8 @@ impl Registry {
             configured: cfg.resolved_playit_command().is_some(),
             ..PlayitInfo::default()
         }));
+        let lookup = Arc::new(PlayitLookup::default());
+        let target_port = server_files::port(&cfg.server_dir).unwrap_or(entry.port);
 
         // Wake the GUI the moment console output lands, instead of waiting
         // for the next frame tick (broadcast semantics: each receiver sees
@@ -1583,9 +1707,21 @@ impl Registry {
         runtime.spawn(forward_logs(sup.subscribe_logs(), ctx.clone()));
         runtime.spawn(watch_playit(
             sup.subscribe_logs(),
+            Arc::clone(&sup),
             Arc::clone(&playit),
+            Arc::clone(&lookup),
+            target_port,
             ctx.clone(),
         ));
+        if cfg.resolved_playit_command().is_some() {
+            runtime.spawn(resolve_playit_address(
+                Arc::clone(&sup),
+                Arc::clone(&playit),
+                Arc::clone(&lookup),
+                target_port,
+                ctx.clone(),
+            ));
+        }
         // Targets are re-read on every transition of the *focused* server, so
         // the header/chips never go stale (e.g. a restart applies a staged jar)
         // without spamming the GUI with every background server's state.
@@ -1699,7 +1835,33 @@ impl Registry {
         }
 
         let removed = self.index.remove(slug).expect("entry checked above");
-        let _ = self.index.save(&self.ws.path);
+        if let Err(e) = self.index.save(&self.ws.path) {
+            self.index.upsert(removed.clone());
+            self.refresh_usage();
+            anyhow::bail!("could not update workspace.json: {e}");
+        }
+
+        // Forget the remembered GUI server_dir when it pointed at the removed
+        // folder — otherwise the next launch would re-adopt it as a legacy
+        // entry and resurrect a deleted server as an empty card.
+        let removed_dir = self.ws.server_path(&removed);
+        if same_dir(&removed_dir, &self.base_cfg.server_dir) {
+            self.base_cfg.server_dir = PathBuf::new();
+            if self.base_slug == removed.slug {
+                self.base_slug.clear();
+            }
+            let file = crate::config::settings_path(&self.config_dir);
+            let mut s = crate::config::load_settings(&file).unwrap_or_else(|| {
+                crate::config::AppSettings {
+                    server_dir: PathBuf::new(),
+                    jar_name: self.base_cfg.jar_name.clone(),
+                    validated_at: String::new(),
+                    java_override: None,
+                }
+            });
+            s.server_dir = PathBuf::new();
+            let _ = crate::config::save_settings(&file, &s);
+        }
 
         let purged = purge && removed.kind == ServerKind::Managed;
         // Containment check: the only folder a purge may touch is the managed
@@ -1858,11 +2020,10 @@ impl Registry {
 
     /// Persist whatever public endpoint a live tunnel agent has resolved —
     /// a `*.joinmc.link` / `*.ply.gg` hostname or the raw `ip:port`
-    /// connect endpoint — into `workspace.json`. First write wins (see
-    /// [`WorkspaceIndex::remember_playit_domain`]), so a domain the
-    /// operator saved by hand is never overwritten; once stored, the JOIN
-    /// ADDRESS badge keeps showing it after the server stops. Called from
-    /// the worker's tick loop, never mid-command.
+    /// connect endpoint — into `workspace.json`. A hostname wins over a
+    /// legacy raw-IP fallback, and once a hostname is stored it is kept
+    /// (an operator's domain is never overwritten). Called from the worker's
+    /// tick loop, never mid-command.
     fn persist_resolved_playit(&mut self) {
         let resolved: Vec<(String, String)> = self
             .runtimes
@@ -1874,8 +2035,22 @@ impl Registry {
             })
             .collect();
         for (slug, address) in resolved {
+            let previous = self
+                .index
+                .entry(&slug)
+                .and_then(|e| e.playit_domain.clone());
             if self.index.remember_playit_domain(&slug, &address) {
                 let _ = self.index.save(&self.ws.path);
+                // A stale auto-saved raw IP must not keep outranking the real
+                // tunnel hostname inside the live supervisor either.
+                if previous
+                    .as_deref()
+                    .is_some_and(crate::tunnel::is_raw_ip_address)
+                {
+                    if let Some(rt) = self.runtimes.get(&slug) {
+                        rt.sup.set_join_domain(Some(address));
+                    }
+                }
             }
         }
     }
@@ -1918,19 +2093,39 @@ impl Registry {
 
 /// Fold `[playit]` console lines into the runtime's tunnel status. Ordinary
 /// game lines are ignored outright — during a log flood they must not poke
-/// the GUI once per line.
+/// the GUI once per line. A connected agent with no hostname triggers the
+/// Playit API lookup (the agent's own logs never print the public address).
 async fn watch_playit(
     mut logs: broadcast::Receiver<LogLine>,
+    sup: Arc<Supervisor>,
     info: Arc<Mutex<PlayitInfo>>,
+    lookup: Arc<PlayitLookup>,
+    port: u16,
     ctx: egui::Context,
 ) {
     loop {
         match logs.recv().await {
             Ok(line) => {
                 if crate::tunnel::is_playit(&line.text) {
-                    info.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .observe(&line.text);
+                    let needs_lookup = {
+                        let mut state = info.lock().unwrap_or_else(|e| e.into_inner());
+                        state.observe(&line.text);
+                        let body =
+                            crate::tunnel::playit_body(&line.text).to_ascii_lowercase();
+                        state.connected
+                            && !state.has_tunnel_hostname()
+                            && (body.contains("playit connected")
+                                || body.contains("tunnel_count="))
+                    };
+                    if needs_lookup {
+                        tokio::spawn(resolve_playit_address(
+                            Arc::clone(&sup),
+                            Arc::clone(&info),
+                            Arc::clone(&lookup),
+                            port,
+                            ctx.clone(),
+                        ));
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -1938,6 +2133,49 @@ async fn watch_playit(
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
+}
+
+/// Ask Playit's API for this server's public tunnel hostname and publish it
+/// through the same console/status path the agent lines use. Single-flight
+/// with a short retry gap so a burst of agent lines cannot hammer the API.
+async fn resolve_playit_address(
+    sup: Arc<Supervisor>,
+    info: Arc<Mutex<PlayitInfo>>,
+    lookup: Arc<PlayitLookup>,
+    port: u16,
+    ctx: egui::Context,
+) {
+    {
+        let mut state = lookup.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.inflight
+            || state
+                .last_attempt
+                .is_some_and(|t| t.elapsed() < PLAYIT_LOOKUP_GAP)
+        {
+            return;
+        }
+        state.inflight = true;
+        state.last_attempt = Some(Instant::now());
+    }
+    let Some(address) = crate::tunnel::fetch_tunnel_address(port).await else {
+        let mut state = lookup.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.inflight = false;
+        state.last_attempt = None;
+        return;
+    };
+    lookup
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .inflight = false;
+    let changed = info
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_resolved_address(&address);
+    if changed {
+        sup.report_tunnel_address(&address);
+    }
+    ctx.request_repaint();
 }
 
 /// Guided setup: run the agent once (`--stdout`, hidden console) until it
@@ -2054,10 +2292,19 @@ fn push_targets(tx: &mpsc::Sender<WorkerMsg>, ctx: &egui::Context, cfg: &Config)
     ctx.request_repaint();
 }
 
-/// True when two folders are the same, tolerating spelling differences.
+/// True when two folders are the same, tolerating spelling/case differences
+/// (Windows paths are case-insensitive, and a deleted folder cannot be
+/// canonicalized anymore).
 fn same_dir(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
+        _ if cfg!(windows) => a
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/'])),
         _ => a == b,
     }
 }
@@ -2075,6 +2322,13 @@ fn find_by_dir<'a>(
 
 /// Entry for the GUI's own server when the workspace does not list it yet.
 fn legacy_entry(index: &WorkspaceIndex, cfg: &Config) -> ServerEntry {
+    // Relative sidecar paths (`updates`) belong next to config_dir, not
+    // whatever directory the process was launched from.
+    let mut resolved = cfg.clone();
+    if resolved.updates_dir.is_relative() {
+        resolved.updates_dir = resolved.config_dir.join(&resolved.updates_dir);
+    }
+    let cfg = &resolved;
     let name = {
         let n = cfg.server_name.trim();
         if n.is_empty() || n == "My Minecraft Server" {
@@ -2800,6 +3054,8 @@ async fn run_versions_job(
         | VersionsCmd::CancelStaged
         | VersionsCmd::ScanCache
         | VersionsCmd::ScanJava
+        | VersionsCmd::ScanTemurin
+        | VersionsCmd::ImportJava { .. }
         | VersionsCmd::DeleteCached { .. }
         | VersionsCmd::DownloadJdk { .. }
         | VersionsCmd::CancelJdk
@@ -3119,6 +3375,38 @@ mod tests {
     }
 
     #[test]
+    fn resolved_hostname_upgrades_a_saved_raw_ip_and_the_supervisors_join_address() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.index.entry_mut("alpha").unwrap().playit_domain =
+            Some("144.185.221.217:25565".into());
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        assert_eq!(sup.join_address(), "144.185.221.217:25565");
+
+        {
+            let alpha = reg.runtimes.get("alpha").expect("runtime");
+            let mut info = alpha.playit.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(info.set_resolved_address("mcgraw-peru.tun.ply.gg"));
+        }
+        reg.persist_resolved_playit();
+
+        assert_eq!(
+            reg.index.entry("alpha").unwrap().playit_domain.as_deref(),
+            Some("mcgraw-peru.tun.ply.gg"),
+            "the saved raw-IP fallback is upgraded in workspace.json"
+        );
+        assert_eq!(
+            sup.join_address(),
+            "mcgraw-peru.tun.ply.gg",
+            "the live supervisor announces the real hostname"
+        );
+    }
+
+    #[test]
     fn the_legacy_entry_takes_its_heap_from_hand_written_flags() {
         let tmp = TempDir::new().unwrap();
         let reg = registry(&tmp);
@@ -3387,6 +3675,61 @@ mod tests {
         assert!(reg.index.entry("alpha").is_none(), "entry gone");
         assert!(!dir.exists(), "the managed folder must be gone with it");
         assert_eq!(reg.index.servers.len(), 1, "beta is untouched");
+    }
+
+    #[test]
+    fn deleting_the_remembered_server_forgets_app_settings() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let dir = reg.ws.server_dir("alpha");
+        std::fs::create_dir_all(&dir).expect("server dir");
+        reg.base_cfg.server_dir = dir.clone();
+        reg.base_slug = "alpha".to_string();
+        let file = crate::config::settings_path(&reg.config_dir);
+        crate::config::save_settings(
+            &file,
+            &crate::config::AppSettings {
+                server_dir: dir.clone(),
+                jar_name: "server.jar".to_string(),
+                validated_at: String::new(),
+                java_override: None,
+            },
+        )
+        .expect("seed app_settings");
+
+        reg.delete_server("alpha", true).expect("purge");
+
+        assert!(reg.base_cfg.server_dir.as_os_str().is_empty());
+        assert!(reg.base_slug.is_empty());
+        let saved = crate::config::load_settings(&file).expect("app_settings still written");
+        assert!(
+            saved.server_dir.as_os_str().is_empty(),
+            "remembered server_dir must be cleared, got {:?}",
+            saved.server_dir
+        );
+    }
+
+    #[test]
+    fn reopening_never_resurrects_a_missing_server() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("deleted-server");
+        let mut cfg =
+            Config::with_defaults(missing.clone(), "server.jar".to_string());
+        cfg.config_dir = tmp.path().join("config");
+        assert!(!missing.exists());
+
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let (focus_tx, _focus_rx) = watch::channel(None);
+        let reg = Registry::open(&cfg, &rt, &ctx, &tx, focus_tx);
+
+        assert!(reg.base_slug.is_empty(), "no ghost server focused");
+        assert!(
+            reg.index.servers.is_empty(),
+            "a missing legacy folder must not be re-adopted: {:?}",
+            reg.index.servers
+        );
     }
 
     #[test]

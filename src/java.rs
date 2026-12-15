@@ -269,6 +269,7 @@ pub fn candidates(
     path_dirs: &[PathBuf],
     vendor_roots: &[PathBuf],
     runtimes_dir: &Path,
+    extra_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out: Vec<PathBuf> = Vec::new();
@@ -297,11 +298,26 @@ pub fn candidates(
         let Ok(read) = std::fs::read_dir(root) else {
             continue;
         };
-        let mut nested: Vec<PathBuf> = read
-            .flatten()
-            .map(|e| e.path().join("bin").join(java_exe_name()))
-            .filter(|p| p.is_file())
-            .collect();
+        let mut nested: Vec<PathBuf> = Vec::new();
+        for entry in read.flatten() {
+            let child = entry.path();
+            let direct = child.join("bin").join(java_exe_name());
+            if direct.is_file() {
+                nested.push(direct);
+                continue;
+            }
+            // Some stores step one directory deeper, e.g.
+            // `%USERPROFILE%\.gradle\jdks\<vendor>\<jdk>\bin\java.exe`.
+            if let Ok(inner) = std::fs::read_dir(&child) {
+                let mut deep: Vec<PathBuf> = inner
+                    .flatten()
+                    .map(|e| e.path().join("bin").join(java_exe_name()))
+                    .filter(|p| p.is_file())
+                    .collect();
+                deep.sort();
+                nested.extend(deep);
+            }
+        }
         nested.sort();
         for p in nested {
             push(p, &mut seen, &mut out);
@@ -317,6 +333,9 @@ pub fn candidates(
         for p in nested {
             push(p, &mut seen, &mut out);
         }
+    }
+    for p in extra_paths {
+        push(p.clone(), &mut seen, &mut out);
     }
     out
 }
@@ -334,8 +353,14 @@ fn java_exe_name() -> &'static str {
 /// differ in case from the real location).
 fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        let norm = |p: &Path| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
     } else {
         a == b
     }
@@ -369,30 +394,120 @@ pub fn probe_major(java_exe: &Path) -> Option<u32> {
     }
 }
 
-/// Probe the real environment (JAVA_HOME, PATH, vendor roots, runtimes dir)
-/// and keep only the JDKs that answer with a parseable version.
+const IMPORTED_FILE: &str = "imported-java.txt";
+
+/// Paths the operator added via Browse/Import, stored in
+/// `<workspace>/runtimes/imported-java.txt`.
+pub fn imported_paths(runtimes_dir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(runtimes_dir.join(IMPORTED_FILE)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Resolve + probe a user-picked Java executable/folder and remember it in
+/// `imported-java.txt` so future scans keep finding it.
+pub fn import_runtime(runtimes_dir: &Path, picked: &Path) -> Result<Runtime, String> {
+    import_runtime_with(runtimes_dir, picked, probe_major)
+}
+
+fn import_runtime_with(
+    runtimes_dir: &Path,
+    picked: &Path,
+    probe: impl Fn(&Path) -> Option<u32>,
+) -> Result<Runtime, String> {
+    let java_exe = if picked.is_dir() {
+        let nested = picked.join("bin").join(java_exe_name());
+        if nested.is_file() {
+            nested
+        } else {
+            picked.join(java_exe_name())
+        }
+    } else {
+        picked.to_path_buf()
+    };
+    if !java_exe.is_file() {
+        return Err(format!(
+            "no Java executable found at {} — pick the java.exe inside the JDK's bin folder",
+            picked.display()
+        ));
+    }
+    let Some(major) = probe(&java_exe) else {
+        return Err(format!(
+            "{} did not report a Java version — pick the java.exe inside the JDK's bin folder",
+            java_exe.display()
+        ));
+    };
+    std::fs::create_dir_all(runtimes_dir)
+        .map_err(|e| format!("cannot create {}: {e}", runtimes_dir.display()))?;
+    let mut paths = imported_paths(runtimes_dir);
+    if !paths.iter().any(|p| same_path(p, &java_exe)) {
+        paths.push(java_exe.clone());
+        let text = paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(runtimes_dir.join(IMPORTED_FILE), text)
+            .map_err(|e| format!("cannot save imported Java list: {e}"))?;
+    }
+    Ok(Runtime { java_exe, major })
+}
+
+/// Probe the real environment (JAVA_HOME, PATH, vendor roots, runtimes dir,
+/// and manually imported paths) and keep only JDKs with a parseable version.
 pub fn scan(runtimes_dir: &Path) -> Vec<Runtime> {
     let java_home = std::env::var("JAVA_HOME").ok();
     let path_dirs: Vec<PathBuf> = std::env::var("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    let vendor_roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .flat_map(|base| {
-            [
-                Path::new(&base).join("Eclipse Adoptium"),
-                Path::new(&base).join("Java"),
-                Path::new(&base).join("Microsoft"),
-            ]
-        })
-        .collect();
+    let mut vendor_roots: Vec<PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(base) = std::env::var(key) {
+            for vendor in [
+                "Eclipse Adoptium",
+                "Temurin",
+                "AdoptOpenJDK",
+                "Java",
+                "Microsoft",
+                "Zulu",
+                "Amazon Corretto",
+                "BellSoft",
+            ] {
+                vendor_roots.push(Path::new(&base).join(vendor));
+            }
+        }
+    }
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        let programs = Path::new(&base).join("Programs");
+        for vendor in [
+            "Eclipse Adoptium",
+            "Temurin",
+            "Java",
+            "Microsoft",
+            "Zulu",
+            "Amazon Corretto",
+            "BellSoft",
+        ] {
+            vendor_roots.push(programs.join(vendor));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        vendor_roots.push(Path::new(&home).join(".jdks"));
+        vendor_roots.push(Path::new(&home).join(".gradle").join("jdks"));
+    }
+    let imported = imported_paths(runtimes_dir);
 
     candidates(
         java_home.as_deref(),
         &path_dirs,
         &vendor_roots,
         runtimes_dir,
+        &imported,
     )
     .into_iter()
     .filter_map(|java_exe| {
@@ -402,25 +517,48 @@ pub fn scan(runtimes_dir: &Path) -> Vec<Runtime> {
     .collect()
 }
 
-/// The best runtime for `required`: exact major (highest if several), else
-/// the lowest major above it, else None.
-pub fn pick(required: u32, runtimes: &[Runtime]) -> Option<PathBuf> {
-    let exact = runtimes
-        .iter()
-        .filter(|r| r.major == required)
-        .max_by_key(|r| r.java_exe.clone());
-    if let Some(r) = exact {
-        return Some(r.java_exe.clone());
+/// Whether this runtime is a workspace-managed JDK or an Eclipse Adoptium /
+/// Temurin install (the Adoptium vendor directory ships Temurin).
+pub fn is_temurin(rt: &Runtime, managed_root: &Path) -> bool {
+    if rt.java_exe.starts_with(managed_root) {
+        return true;
     }
+    let path = rt.java_exe.to_string_lossy().to_ascii_lowercase();
+    path.contains("eclipse adoptium") || path.contains("temurin")
+}
+
+/// The workspace-managed runtime's label, or the system install's vendor.
+pub fn runtime_name(rt: &Runtime, managed_root: &Path) -> String {
+    if rt.java_exe.starts_with(managed_root) {
+        format!("Eclipse Temurin {}", rt.major)
+    } else if is_temurin(rt, managed_root) {
+        format!("Eclipse Temurin {} (system)", rt.major)
+    } else {
+        format!("System Java {}", rt.major)
+    }
+}
+
+/// The required JDK for a server config: installed jar version first, then
+/// the configured Minecraft version.
+pub fn required_for_server(cfg: &Config) -> u32 {
+    match crate::versions::installed_version(cfg) {
+        Some(v) => required_java(&v.mc),
+        None => required_java(&cfg.minecraft_version),
+    }
+}
+
+/// The best runtime for `required`: only an exact major match (highest path
+/// if several), never a newer major substituted for an older requirement.
+pub fn pick(required: u32, runtimes: &[Runtime]) -> Option<PathBuf> {
     runtimes
         .iter()
-        .filter(|r| r.major > required)
-        .min_by_key(|r| r.major)
+        .filter(|r| r.major == required)
+        .max_by_key(|r| r.java_exe.clone())
         .map(|r| r.java_exe.clone())
 }
 
 /// The Java binary to launch with: a manual override wins outright, else
-/// the auto pick for the installed MC version. None → keep `cfg.java_bin`.
+/// the exact runtime for the installed MC version.
 pub fn resolve_launch(
     cfg: &Config,
     override_major: Option<u32>,
@@ -432,11 +570,7 @@ pub fn resolve_launch(
         }
         // Manual choice but that major isn't installed → fall through to auto.
     }
-    let required = match crate::versions::installed_version(cfg) {
-        Some(v) => required_java(&v.mc),
-        None => 21,
-    };
-    pick(required, runtimes)
+    pick(required_for_server(cfg), runtimes)
 }
 
 #[cfg(test)]
@@ -496,6 +630,7 @@ mod tests {
             std::slice::from_ref(&path_dir),
             std::slice::from_ref(&vendor),
             &runtimes,
+            &[],
         );
         let want: Vec<PathBuf> = vec![
             home.join("bin/java.exe"),
@@ -512,6 +647,7 @@ mod tests {
             &[home.join("bin")],
             &[],
             &runtimes,
+            &[],
         );
         assert_eq!(dup.len(), 2, "deduped by path: {dup:?}");
         assert_eq!(dup[0], home.join("bin/java.exe"));
@@ -519,7 +655,73 @@ mod tests {
     }
 
     #[test]
-    fn pick_prefers_exact_then_lowest_above() {
+    fn candidates_see_one_nested_vendor_level_and_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Gradle-style store: <root>/vendor-name/<jdk>/bin/java.exe.
+        let gradle = root.join("jdks");
+        let deep = gradle.join("eclipse_adoptium-21").join("jdk-21");
+        std::fs::create_dir_all(deep.join("bin")).unwrap();
+        std::fs::write(deep.join("bin/java.exe"), b"j").unwrap();
+        // Manual import file lives beside the managed runtimes.
+        let runtimes = root.join("runtimes");
+        std::fs::create_dir_all(&runtimes).unwrap();
+        let custom = root.join("custom").join("bin");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("java.exe"), b"j").unwrap();
+
+        let got = candidates(
+            None,
+            &[],
+            std::slice::from_ref(&gradle),
+            &runtimes,
+            &[custom.join("java.exe")],
+        );
+        assert_eq!(
+            got,
+            vec![
+                deep.join("bin/java.exe"),
+                custom.join("java.exe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn import_runtime_probes_persists_and_dedupes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let runtimes = root.join("runtimes");
+        let jdk = root.join("custom-jdk");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        let exe = jdk.join("bin/java.exe");
+        std::fs::write(&exe, b"j").unwrap();
+
+        let rt = import_runtime_with(&runtimes, &jdk, |p| (p == exe).then_some(21)).unwrap();
+        assert_eq!(
+            rt,
+            Runtime {
+                java_exe: exe.clone(),
+                major: 21,
+            }
+        );
+        assert_eq!(imported_paths(&runtimes), vec![exe.clone()]);
+
+        // Importing the same executable again never duplicates the line.
+        import_runtime_with(&runtimes, &exe, |_| Some(21)).unwrap();
+        assert_eq!(imported_paths(&runtimes), vec![exe.clone()]);
+
+        // A file that does not answer `java -version` is refused.
+        let bogus = root.join("notes.exe");
+        std::fs::write(&bogus, b"not java").unwrap();
+        assert!(import_runtime_with(&runtimes, &bogus, |_| None).is_err());
+        assert!(import_runtime_with(&runtimes, &root.join("missing"), |_| {
+            Some(21)
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn pick_requires_the_exact_major() {
         let rts = vec![
             Runtime {
                 java_exe: "a".into(),
@@ -534,10 +736,63 @@ mod tests {
                 major: 25,
             },
         ];
+        assert_eq!(pick(17, &rts), Some("a".into()), "exact");
         assert_eq!(pick(21, &rts), Some("b".into()), "exact");
-        assert_eq!(pick(18, &rts), Some("b".into()), "lowest above");
-        assert_eq!(pick(26, &rts), None, "nothing high enough");
+        assert_eq!(pick(8, &rts), None, "newer Java does not satisfy Java 8");
+        assert_eq!(pick(18, &rts), None, "newer Java does not satisfy Java 18");
+        assert_eq!(pick(26, &rts), None, "nothing matches");
         assert_eq!(pick(21, &[]), None, "empty");
+    }
+
+    #[test]
+    fn runtime_name_distinguishes_managed_temurin_from_system_java() {
+        let managed = Path::new("C:/ws/runtimes/jdk-17/bin/java.exe");
+        let adoptium = Path::new("C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe");
+        let generic = Path::new("C:/Java/jdk-8/bin/java.exe");
+        assert_eq!(
+            runtime_name(
+                &Runtime {
+                    java_exe: managed.into(),
+                    major: 17,
+                },
+                Path::new("C:/ws/runtimes")
+            ),
+            "Eclipse Temurin 17"
+        );
+        assert_eq!(
+            runtime_name(
+                &Runtime {
+                    java_exe: adoptium.into(),
+                    major: 21,
+                },
+                Path::new("C:/ws/runtimes")
+            ),
+            "Eclipse Temurin 21 (system)"
+        );
+        assert_eq!(
+            runtime_name(
+                &Runtime {
+                    java_exe: generic.to_path_buf(),
+                    major: 8,
+                },
+                Path::new("C:/ws/runtimes")
+            ),
+            "System Java 8"
+        );
+        assert!(is_temurin(
+            &Runtime {
+                java_exe: adoptium.into(),
+                major: 21,
+            },
+            Path::new("C:/ws/runtimes")
+        ));
+        assert!(!is_temurin(
+            &Runtime {
+                java_exe: generic.to_path_buf(),
+                major: 8,
+            },
+            Path::new("C:/ws/runtimes")
+        ));
     }
 
     #[test]
@@ -567,6 +822,12 @@ mod tests {
             resolve_launch(&cfg, Some(17), &auto21),
             Some("j21".into()),
             "override absent → auto pick"
+        );
+        cfg.minecraft_version = "1.19.1".into();
+        assert_eq!(
+            resolve_launch(&cfg, None, &auto21),
+            None,
+            "Java 21 must not satisfy a Java 17 server"
         );
         assert_eq!(
             resolve_launch(&cfg, None, &[]),

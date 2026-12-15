@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use sysinfo::System;
 
-/// Oldest Java major version modern Minecraft can run.
-const MIN_JAVA_VERSION: u32 = 21;
+/// Fallback required Java major when the server's Minecraft version is unknown.
+const DEFAULT_REQUIRED_JAVA: u32 = 21;
 /// `java -version` is instant; a hang counts as a broken install.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Sentinel file used to prove the folder is writable; always cleaned up.
@@ -125,14 +125,39 @@ pub enum JavaProbe {
 /// Validate `server_dir` for onboarding: probe the real Java runtime, then
 /// report on the folder. UI-free by design — the GUI renders the [`Report`].
 pub fn validate(server_dir: &Path, java_bin: &str, java_args: &[String]) -> Report {
-    validate_with(server_dir, java_args, || probe_java(java_bin))
+    validate_with_required(server_dir, java_args, DEFAULT_REQUIRED_JAVA, || {
+        probe_java(java_bin)
+    })
 }
 
-/// [`validate`] with the Java probe injected, so tests never spawn `java`.
+/// [`validate`] with the required Java major and the probe injected, so the
+/// worker can validate with the same resolved JDK the server will launch
+/// with (including Java newer than the required major) and tests never spawn
+/// `java`.
+pub(crate) fn validate_with_required<F: FnOnce() -> JavaProbe>(
+    server_dir: &Path,
+    java_args: &[String],
+    required_java: u32,
+    probe: F,
+) -> Report {
+    validate_with_java(server_dir, java_args, probe, required_java)
+}
+
+/// Test/legacy helper: probe injected, default Java requirement.
+#[cfg(test)]
 fn validate_with<F: FnOnce() -> JavaProbe>(
     server_dir: &Path,
     java_args: &[String],
     probe: F,
+) -> Report {
+    validate_with_java(server_dir, java_args, probe, DEFAULT_REQUIRED_JAVA)
+}
+
+fn validate_with_java<F: FnOnce() -> JavaProbe>(
+    server_dir: &Path,
+    java_args: &[String],
+    probe: F,
+    required_java: u32,
 ) -> Report {
     let mut report = Report {
         server_dir: server_dir.to_path_buf(),
@@ -215,7 +240,10 @@ fn validate_with<F: FnOnce() -> JavaProbe>(
             check(
                 CheckId::JavaPresent,
                 Verdict::Fail,
-                "Could not run `java -version`",
+                format!(
+                    "No compatible Java found — install Java {required_java} on this computer \
+                     or download it in the Java Runtimes tab"
+                ),
             ),
             check(CheckId::JavaVersion, Verdict::Skipped, ""),
             None,
@@ -231,11 +259,11 @@ fn validate_with<F: FnOnce() -> JavaProbe>(
         ),
         JavaProbe::Version(v) => (
             check(CheckId::JavaPresent, Verdict::Pass, ""),
-            if v < MIN_JAVA_VERSION {
+            if v < required_java {
                 check(
                     CheckId::JavaVersion,
                     Verdict::Fail,
-                    format!("Java {v} is older than the required Java {MIN_JAVA_VERSION}"),
+                    format!("Java {v} is older than the required Java {required_java}"),
                 )
             } else {
                 check(CheckId::JavaVersion, Verdict::Pass, format!("Java {v}"))
@@ -337,7 +365,7 @@ fn check(id: CheckId, verdict: Verdict, detail: impl Into<String>) -> Check {
 
 /// Run `java -version`: java prints its version on stderr. A missing binary
 /// or a hang both map to `JavaProbe::Missing`.
-fn probe_java(java_bin: &str) -> JavaProbe {
+pub(crate) fn probe_java(java_bin: &str) -> JavaProbe {
     let child = crate::cmd::hidden_command(java_bin)
         .arg("-version")
         .stdin(Stdio::null())
@@ -641,6 +669,23 @@ mod tests {
         let ok = validate_with(tmp.path(), &[], java_21);
         assert_eq!(row(&ok, CheckId::JavaVersion).verdict, Verdict::Pass);
         assert_eq!(ok.java_version, Some(21));
+    }
+
+    #[test]
+    fn newer_java_passes_and_required_major_is_honored() {
+        let tmp = TempDir::new().unwrap();
+        valid_fixture(tmp.path());
+
+        // Java 25 satisfies a server that needs Java 21.
+        let newer = validate_with_required(tmp.path(), &[], 21, || JavaProbe::Version(25));
+        assert_eq!(row(&newer, CheckId::JavaVersion).verdict, Verdict::Pass);
+        assert_eq!(newer.java_version, Some(25));
+
+        // An older Java names both the found and the required major.
+        let older = validate_with_required(tmp.path(), &[], 21, || JavaProbe::Version(17));
+        let check = row(&older, CheckId::JavaVersion);
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert!(check.detail.contains("Java 17") && check.detail.contains("Java 21"));
     }
 
     #[test]

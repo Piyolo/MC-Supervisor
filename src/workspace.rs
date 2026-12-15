@@ -321,10 +321,11 @@ impl WorkspaceIndex {
 
     /// Remember the public endpoint the tunnel agent resolved for `slug`
     /// (a `*.joinmc.link` / `*.ply.gg` hostname or the raw `ip:port`
-    /// connect endpoint) — but only while no domain is saved yet: the
-    /// first write wins, so a hostname the operator set by hand (or an
-    /// earlier run's address) is never overwritten by a later one.
-    /// The `api.playit.gg` control-plane host is never remembered.
+    /// connect endpoint) — but only while no hostname is saved yet: the
+    /// first hostname wins, so an operator-supplied hostname is never
+    /// overwritten by a later one. A raw IPv4 fallback saved by an older
+    /// build is upgraded when a real tunnel hostname arrives. The
+    /// `api.playit.gg` control-plane host is never remembered.
     /// Returns `true` when the index changed; the caller persists it with
     /// [`Self::save`].
     pub fn remember_playit_domain(&mut self, slug: &str, address: &str) -> bool {
@@ -335,8 +336,13 @@ impl WorkspaceIndex {
         let Some(entry) = self.entry_mut(slug) else {
             return false;
         };
-        if entry.playit_domain.is_some() {
-            return false;
+        if let Some(existing) = entry.playit_domain.as_deref().map(str::trim) {
+            if !existing.is_empty()
+                && (!crate::tunnel::is_raw_ip_address(existing)
+                    || crate::tunnel::is_raw_ip_address(address))
+            {
+                return false;
+            }
         }
         entry.playit_domain = Some(address.to_string());
         true
@@ -1544,6 +1550,30 @@ mod tests {
                 .as_deref(),
             Some("alpha-1.joinmc.link"),
             "persisted in workspace.json"
+        );
+    }
+
+    #[test]
+    fn a_resolved_hostname_upgrades_a_legacy_raw_ip_address() {
+        let mut index = WorkspaceIndex::default();
+        index.upsert(ServerEntry::managed("gamma", "Gamma"));
+        index.entry_mut("gamma").unwrap().playit_domain = Some("144.185.221.217:25565".into());
+
+        assert!(
+            !index.remember_playit_domain("gamma", "144.185.221.218:25565"),
+            "one raw IP does not replace another"
+        );
+        assert!(
+            index.remember_playit_domain("gamma", "mcgraw-peru.tun.ply.gg"),
+            "a real tunnel hostname supersedes a stale raw IP"
+        );
+        assert_eq!(
+            index.entry("gamma").unwrap().playit_domain.as_deref(),
+            Some("mcgraw-peru.tun.ply.gg")
+        );
+        assert!(
+            !index.remember_playit_domain("gamma", "other.tun.ply.gg"),
+            "once a hostname is stored it is kept"
         );
     }
 

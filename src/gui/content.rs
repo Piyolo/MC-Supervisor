@@ -34,6 +34,8 @@ pub struct ContentState {
     requested: bool,
     /// A `Rows` event arrived at least once (otherwise "scanning").
     pub loaded: bool,
+    /// A `List` round-trip is in flight (initial load or Refresh click).
+    pub loading: bool,
     /// `file_name` whose row is asking "Confirm Delete" (two-step delete).
     pub pending_delete: Option<String>,
     /// Last operation error (until the next attempt).
@@ -49,6 +51,7 @@ impl ContentState {
             return Vec::new();
         }
         self.requested = true;
+        self.loading = true;
         vec![ContentCmd::List]
     }
 
@@ -58,10 +61,15 @@ impl ContentState {
             ContentEvent::Rows(rows) => {
                 self.rows = rows;
                 self.loaded = true;
+                self.loading = false;
                 self.pending_delete = None;
             }
             ContentEvent::Done(note) => self.notify(note),
-            ContentEvent::Failed(err) => self.error = Some(err),
+            ContentEvent::Failed(err) => {
+                self.loading = false;
+                self.loaded = true;
+                self.error = Some(err);
+            }
         }
     }
 
@@ -153,11 +161,17 @@ pub fn content_tab(
                         action = Some(ContentAction::Reveal(server_dir.join("plugins")));
                     }
                     if ui
-                        .add(egui::Button::new(RichText::new("Refresh").size(12.0)))
+                        .add_enabled(
+                            !state.loading,
+                            egui::Button::new(RichText::new("Refresh").size(12.0)),
+                        )
                         .clicked()
                     {
+                        state.error = None;
+                        state.loading = true;
                         commands.push(EngineCmd::Content(ContentCmd::List));
                     }
+                    theme::refresh_indicator(ui, state.loading, "Refreshing…");
                     if online {
                         ui.label(
                             RichText::new("Stop the server to enable, disable or delete plugins.")

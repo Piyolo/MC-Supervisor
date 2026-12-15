@@ -235,6 +235,8 @@ pub struct DashboardState {
     pub files: FilesState,
     /// App logo texture for the nav rail (loaded once by the shell).
     pub logo: Option<egui::TextureHandle>,
+    /// A `FetchLists` round-trip is in flight (Players & Access Refresh).
+    pub lists_loading: bool,
 }
 
 impl DashboardState {
@@ -296,6 +298,7 @@ impl Default for DashboardState {
             worlds: WorldsState::default(),
             files: FilesState::default(),
             logo: None,
+            lists_loading: false,
         }
     }
 }
@@ -520,16 +523,11 @@ fn lan_address(state: &DashboardState) -> String {
 /// else the tunnel's best endpoint (domain preferred, raw connect endpoint
 /// as fallback), else the local endpoint the server listens on.
 fn join_address(state: &DashboardState) -> String {
-    if let Some(custom) = state
-        .playit_domain
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-    {
-        return custom.to_string();
-    }
-    if let Some(best) = state.playit.best_address() {
-        return best.to_string();
+    if let Some(addr) = crate::tunnel::preferred_join_address(
+        state.playit_domain.as_deref(),
+        state.playit.best_address(),
+    ) {
+        return addr;
     }
     lan_address(state)
 }
@@ -1122,6 +1120,22 @@ pub fn players_tab(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !state.lists_loading,
+                        egui::Button::new(RichText::new("⟳ Refresh").size(12.0))
+                            .corner_radius(egui::CornerRadius::same(8)),
+                    )
+                    .on_hover_text("Re-read online players, whitelist and bans")
+                    .clicked()
+                {
+                    state.lists_loading = true;
+                    commands.push(EngineCmd::FetchLists);
+                }
+                theme::refresh_indicator(ui, state.lists_loading, "Refreshing…");
+            });
+            ui.add_space(8.0);
             super::rail::players_card(ui, state, engine_state, players, commands);
             ui.add_space(10.0);
             super::rail::whitelist_card(ui, state, enabled, commands);

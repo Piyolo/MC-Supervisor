@@ -61,6 +61,10 @@ pub struct VersionsState {
     pub pending_delete: Option<(String, u64)>,
     /// Bottom-right toast: newest message wins, auto-expires.
     pub toast: Option<Toast>,
+    /// Manual Refresh is in flight (targets, versions, cache, Java scan).
+    pub refreshing: bool,
+    /// How many of the four Refresh replies are still outstanding.
+    refresh_pending: u8,
 }
 
 /// A short-lived confirmation bubble (install, switch, delete, JDK, seed).
@@ -80,12 +84,40 @@ impl VersionsState {
             return Vec::new();
         }
         self.requested = true;
+        self.refreshing = true;
+        self.refresh_pending = 4;
         vec![
             VersionsCmd::RefreshTargets,
             VersionsCmd::FetchVersions,
             VersionsCmd::ScanCache,
             VersionsCmd::ScanJava,
         ]
+    }
+
+    /// Manual Refresh: re-fetch targets, version list, cache and Java scan,
+    /// and drop the build-list guard so the selected version's builds reload.
+    pub fn refresh(&mut self) -> Vec<VersionsCmd> {
+        self.builds_for = None;
+        self.builds_requested_for = None;
+        self.refreshing = true;
+        self.refresh_pending = 4;
+        vec![
+            VersionsCmd::RefreshTargets,
+            VersionsCmd::FetchVersions,
+            VersionsCmd::ScanCache,
+            VersionsCmd::ScanJava,
+        ]
+    }
+
+    /// One of the four Refresh replies landed; the spinner clears when the
+    /// last one arrives (or immediately on a failure).
+    fn note_refresh_reply(&mut self) {
+        if self.refreshing {
+            self.refresh_pending = self.refresh_pending.saturating_sub(1);
+            if self.refresh_pending == 0 {
+                self.refreshing = false;
+            }
+        }
     }
 
     /// Ask the worker for the selected version's builds — once per selection
@@ -299,6 +331,7 @@ impl VersionsState {
                     }
                 }
                 self.groups = groups;
+                self.note_refresh_reply();
             }
             VersionsEvent::Builds { mc, builds } => {
                 // Stale responses for a deselected version are dropped; only
@@ -323,6 +356,7 @@ impl VersionsState {
                 }
                 self.staged = staged;
                 self.last_booted = last_booted;
+                self.note_refresh_reply();
             }
             VersionsEvent::Started { target: _ } => {
                 self.busy = true;
@@ -390,6 +424,7 @@ impl VersionsState {
                         self.pending_delete = None;
                     }
                 }
+                self.note_refresh_reply();
             }
             // Only fires when startup seeding actually copied a jar.
             VersionsEvent::Seeded { mc, build } => {
@@ -405,11 +440,19 @@ impl VersionsState {
                 // never leave the Download button disabled forever.
                 self.java_download = None;
                 self.java_progress = (0, None);
+                self.refreshing = false;
+                self.refresh_pending = 0;
                 self.error = Some(msg);
             }
             VersionsEvent::Runtimes { entries } => {
                 self.runtimes = entries;
+                self.note_refresh_reply();
             }
+            VersionsEvent::TemurinScanned { entries, .. } => {
+                self.runtimes = entries;
+                self.note_refresh_reply();
+            }
+            VersionsEvent::JavaImportFailed(_) => {}
             VersionsEvent::JdkStarted { major } => {
                 self.java_download = Some(major);
                 self.java_progress = (0, None);
@@ -1063,10 +1106,16 @@ pub fn versions_tab(
             // spinner while downloading, amber + one-click download when
             // missing. Never blocks Install (warning + action only).
             if let Some(required) = state.java_required() {
-                match state.runtimes.iter().find(|r| r.major == required) {
-                    Some(rt) => {
-                        ui.label(RichText::new(format!("Java {required} ✓")).color(theme::GREEN))
-                            .on_hover_text(rt.java_exe.display().to_string());
+                match crate::java::pick(required, &state.runtimes) {
+                    Some(exe) => {
+                        let major = state
+                            .runtimes
+                            .iter()
+                            .find(|r| r.java_exe == exe)
+                            .map(|r| r.major)
+                            .unwrap_or(required);
+                        ui.label(RichText::new(format!("Java {major} ✓")).color(theme::GREEN))
+                            .on_hover_text(exe.display().to_string());
                     }
                     None => {
                         if state.java_download == Some(required) {
@@ -1100,6 +1149,20 @@ pub fn versions_tab(
                         state.cache.len()
                     ),
                 );
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(
+                        !state.refreshing,
+                        egui::Button::new(RichText::new("⟳ Refresh").size(12.0)),
+                    )
+                    .on_hover_text("Re-check targets, versions, cache and Java")
+                    .clicked()
+                {
+                    for cmd in state.refresh() {
+                        commands.push(EngineCmd::Versions(cmd));
+                    }
+                }
+                theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
             });
         });
         ui.add_space(6.0);

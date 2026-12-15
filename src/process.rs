@@ -249,18 +249,31 @@ impl Supervisor {
     pub fn join_address(&self) -> String {
         {
             let st = self.join.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(d) = st.domain.as_deref() {
-                return d.to_string();
-            }
-            if let Some(h) = st.host.as_deref() {
-                return h.to_string();
-            }
-            if let Some(c) = st.connect.as_deref() {
-                return c.to_string();
+            let resolved = st.host.as_deref().or(st.connect.as_deref());
+            if let Some(addr) =
+                crate::tunnel::preferred_join_address(st.domain.as_deref(), resolved)
+            {
+                return addr;
             }
         }
         let port = crate::server_files::port(&self.cfg.server_dir).unwrap_or(25565);
         format!("localhost:{port}")
+    }
+
+    /// Publish a public tunnel hostname resolved out-of-band (Playit API).
+    /// Writes it through the same `[playit]` console path so the GUI, hub and
+    /// Join Address announcement all pick it up.
+    pub fn report_tunnel_address(&self, address: &str) {
+        let address = address.trim();
+        if address.is_empty() || crate::tunnel::is_api_playit_host(address) {
+            return;
+        }
+        let line = format!("[playit] Tunnel address: {address}");
+        let _ = self.log_tx.send(LogLine {
+            from_stderr: false,
+            text: line.clone(),
+        });
+        self.observe_join_line(crate::tunnel::playit_body(&line));
     }
 
     /// Fold one `[playit]` line into the Join Address bookkeeping. When the
@@ -542,6 +555,7 @@ impl Supervisor {
                     from_stderr,
                     text: format!("[playit] {line}"),
                 });
+                sup.observe_join_line(line);
             }
         });
     }
@@ -1249,6 +1263,28 @@ mod tests {
         // …and a blank override clears rather than blanks the display.
         sup.set_join_domain(Some("   ".into()));
         assert_eq!(sup.join_address(), "cool-name.joinmc.link:25565");
+    }
+
+    #[test]
+    fn reported_tunnel_hostname_updates_join_address_and_announces() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::with_defaults(dir.path().join("server"), "server.jar".into());
+        let sup = Supervisor::new(cfg);
+        let mut logs = sup.subscribe_logs();
+
+        sup.report_tunnel_address("mcgraw-peru.tun.ply.gg");
+        let line = next_line(&mut logs);
+        assert_eq!(line, "[playit] Tunnel address: mcgraw-peru.tun.ply.gg");
+        assert_eq!(sup.join_address(), "mcgraw-peru.tun.ply.gg");
+
+        sup.set_state(ServerState::Starting);
+        sup.set_state(ServerState::Online);
+        let ready = next_line(&mut logs);
+        assert!(
+            ready.contains("Join address: mcgraw-peru.tun.ply.gg"),
+            "the resolved hostname is announced when the server comes online: {ready}"
+        );
     }
 
     #[test]

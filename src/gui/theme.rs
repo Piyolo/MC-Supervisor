@@ -130,6 +130,17 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Inline loading feedback shown beside a Refresh/Reload button while its
+/// worker round-trip is in flight: animated spinner + a short status label.
+pub fn refresh_indicator(ui: &mut egui::Ui, loading: bool, label: &str) {
+    if loading {
+        ui.spinner();
+        ui.label(RichText::new(label).size(11.5).color(MUTED));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
 /// Elevated card: distinct surface, hairline border, soft corners.
 pub fn card() -> Frame {
     Frame::new()

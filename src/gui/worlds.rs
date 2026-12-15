@@ -31,6 +31,8 @@ pub struct WorldsState {
     requested: bool,
     /// A `Rows` event arrived at least once (otherwise "scanning").
     pub loaded: bool,
+    /// A `List` round-trip is in flight (initial load or Refresh click).
+    pub loading: bool,
     /// `name` whose row is asking "Confirm Reset" (two-step reset).
     pub pending_reset: Option<String>,
     /// Last operation error (until the next attempt).
@@ -46,6 +48,7 @@ impl WorldsState {
             return Vec::new();
         }
         self.requested = true;
+        self.loading = true;
         vec![WorldsCmd::List]
     }
 
@@ -55,10 +58,15 @@ impl WorldsState {
             WorldsEvent::Rows(rows) => {
                 self.rows = rows;
                 self.loaded = true;
+                self.loading = false;
                 self.pending_reset = None;
             }
             WorldsEvent::Done(note) => self.notify(note),
-            WorldsEvent::Failed(err) => self.error = Some(err),
+            WorldsEvent::Failed(err) => {
+                self.loading = false;
+                self.loaded = true;
+                self.error = Some(err);
+            }
         }
     }
 
@@ -142,6 +150,19 @@ pub fn worlds_tab(
                     {
                         action = Some(WorldsAction::Import);
                     }
+                    if ui
+                        .add_enabled(
+                            !state.loading,
+                            egui::Button::new(RichText::new("⟳ Refresh").size(12.0)),
+                        )
+                        .on_hover_text("Re-scan the server folder for worlds")
+                        .clicked()
+                    {
+                        state.error = None;
+                        state.loading = true;
+                        commands.push(EngineCmd::Worlds(WorldsCmd::List));
+                    }
+                    theme::refresh_indicator(ui, state.loading, "Refreshing…");
                     if online {
                         ui.label(
                             RichText::new("Stop the server to reset a world.")

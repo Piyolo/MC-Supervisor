@@ -1,9 +1,10 @@
 [package]
 name = "mc-supervisor"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 description = "Server-agnostic Minecraft server supervisor: lifecycle control, live console, moderation pass-through, and safe staged updates."
-# Intentionally no license/repository fields yet — this project is local-only while under construction.
+license = "MIT"
+repository = "https://github.com/Piyolo/MC-Supervisor"
 
 [dependencies]
 anyhow = "1"

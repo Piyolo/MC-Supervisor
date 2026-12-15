@@ -3,6 +3,9 @@
 //! The engine tags every agent line with `[playit]`; this module turns those
 //! lines into a small status record the dashboard and the hub both read.
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 /// Tunnel-agent lines are tagged `[playit]` by the engine.
 pub fn is_playit(text: &str) -> bool {
     text.starts_with("[playit]")
@@ -78,6 +81,24 @@ impl PlayitInfo {
             }
         }
         self.connect_addr.as_deref().or(self.address.as_deref())
+    }
+
+    /// Record the tunnel hostname resolved through the Playit API. Returns
+    /// `true` when the displayed address changed.
+    pub fn set_resolved_address(&mut self, address: &str) -> bool {
+        let address = tidy(address.trim());
+        if address.is_empty() || is_api_playit_host(&address) {
+            return false;
+        }
+        if self.address.as_deref() == Some(address.as_str()) {
+            return false;
+        }
+        self.address = Some(address);
+        true
+    }
+
+    pub fn has_tunnel_hostname(&self) -> bool {
+        self.address.as_deref().is_some_and(is_tunnel_hostname)
     }
 }
 
@@ -175,6 +196,26 @@ fn is_ipv4_endpoint(token: &str) -> bool {
         && octets
             .iter()
             .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// True for a raw IPv4 join address (`144.x.x.x` or `144.x.x.x:port`), the
+/// shape older builds auto-saved as a fallback. A real tunnel hostname should
+/// always supersede it.
+pub fn is_raw_ip_address(addr: &str) -> bool {
+    is_ipv4_endpoint(addr.trim())
+}
+
+/// Pick the Join Address to display: an operator hostname wins, except that
+/// a raw IPv4 fallback yields to a resolved tunnel hostname.
+pub fn preferred_join_address(saved: Option<&str>, resolved: Option<&str>) -> Option<String> {
+    let saved = saved.map(str::trim).filter(|s| !s.is_empty());
+    let resolved = resolved.map(str::trim).filter(|s| !s.is_empty());
+    match (saved, resolved) {
+        (Some(s), Some(r)) if is_raw_ip_address(s) && !is_raw_ip_address(r) => Some(r.to_string()),
+        (Some(s), _) => Some(s.to_string()),
+        (None, Some(r)) => Some(r.to_string()),
+        (None, None) => None,
+    }
 }
 
 /// A `host:port` endpoint (hostname/IPv4 + numeric port). Rejects ISO
@@ -307,6 +348,189 @@ fn tunnel_count_ge_one(lower: &str) -> bool {
         .collect::<String>()
         .parse::<u32>()
         .is_ok_and(|n| n >= 1)
+}
+
+// ---------------------------------------------------------------------------
+// Playit API lookup
+// ---------------------------------------------------------------------------
+//
+// The agent's `--stdout` logs report `playit connected; tunnels loaded` but
+// never print the public hostname. The local agent config carries an agent
+// key that can query the tunnels list; keep that key in memory only and send
+// it solely to Playit's fixed API endpoint.
+
+const PLAYIT_RUNDATA_URL: &str = "https://api.playit.gg/v1/agents/rundata";
+
+/// Where the Playit agent stores its `playit.toml` per platform.
+fn agent_secret_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("playit_gg"));
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(roaming).join("playit_gg"));
+    }
+    if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+        dirs.push(PathBuf::from(program_data).join("playit_gg"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        dirs.push(PathBuf::from(xdg).join("playit_gg"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(
+            PathBuf::from(&home)
+                .join("Library")
+                .join("Application Support")
+                .join("playit_gg"),
+        );
+        dirs.push(PathBuf::from(home).join(".config").join("playit_gg"));
+    }
+    dirs.into_iter().map(|d| d.join("playit.toml")).collect()
+}
+
+/// Extract `secret_key` from a Playit agent `playit.toml` string.
+pub fn parse_agent_secret(text: &str) -> Option<String> {
+    let value: toml::Value = toml::from_str(text).ok()?;
+    let key = value.get("secret_key")?.as_str()?.trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+fn load_agent_secret() -> Option<String> {
+    for path in agent_secret_candidates() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(secret) = parse_agent_secret(&text) {
+                return Some(secret);
+            }
+        }
+    }
+    None
+}
+
+fn json_u16(value: &serde_json::Value) -> Option<u16> {
+    value
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| value.as_str()?.trim().parse::<u16>().ok())
+}
+
+fn tunnel_local_port(tunnel: &serde_json::Value) -> Option<u16> {
+    if let Some(config) = tunnel.get("agent_config") {
+        if let Some(fields) = config.get("fields") {
+            if let Some(list) = fields.as_array() {
+                for field in list {
+                    let name = field
+                        .get("name")
+                        .or_else(|| field.get("key"))
+                        .and_then(|v| v.as_str());
+                    if name == Some("local_port") {
+                        if let Some(port) = field.get("value").and_then(json_u16) {
+                            return Some(port);
+                        }
+                    }
+                }
+            } else if let Some(obj) = fields.as_object() {
+                if let Some(port) = obj.get("local_port").and_then(json_u16) {
+                    return Some(port);
+                }
+            }
+        }
+        if let Some(port) = config.get("local_port").and_then(json_u16) {
+            return Some(port);
+        }
+    }
+    tunnel.get("local_port").and_then(json_u16)
+}
+
+/// Pick the public Minecraft Java tunnel hostname from a Playit
+/// `/agents/rundata` response for `local_port`.
+pub fn tunnel_address_from_rundata(json: &serde_json::Value, local_port: u16) -> Option<String> {
+    if json.get("status").and_then(|v| v.as_str()) != Some("success") {
+        return None;
+    }
+    let tunnels = json.get("data")?.get("tunnels")?.as_array()?;
+    let mut best: Option<(i32, String)> = None;
+
+    for tunnel in tunnels {
+        let Some(raw_address) = tunnel.get("display_address").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let address = tidy(raw_address.trim());
+        if address.is_empty()
+            || is_api_playit_host(&address)
+            || address.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        match tunnel.get("disabled_reason") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => {}
+            Some(_) => continue,
+        }
+        let tunnel_type = tunnel
+            .get("tunnel_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let port_type = tunnel
+            .get("port_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if tunnel_type.contains("bedrock") || port_type == "udp" {
+            continue;
+        }
+        let local = tunnel_local_port(tunnel);
+        if let Some(port) = local {
+            if port != local_port {
+                continue;
+            }
+        }
+
+        let mut score = 0;
+        if local == Some(local_port) {
+            score += 100;
+        }
+        if tunnel_type == "minecraft-java" || tunnel_type.contains("minecraft-java") {
+            score += 20;
+        } else if tunnel_type.contains("minecraft") {
+            score += 10;
+        }
+        if port_type == "tcp" {
+            score += 5;
+        }
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, address));
+        }
+    }
+    best.map(|(_, address)| address)
+}
+
+/// Ask Playit which public hostname belongs to this machine's Java tunnel for
+/// `local_port`. Returns `None` on any missing config, network, or API error
+/// so the dashboard can fall back to its existing pending/manual flow.
+pub async fn fetch_tunnel_address(local_port: u16) -> Option<String> {
+    let secret = load_agent_secret()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent("MC-Supervisor (+local)")
+        .build()
+        .ok()?;
+    let response = client
+        .post(PLAYIT_RUNDATA_URL)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Agent-Key {secret}"),
+        )
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = response.json().await.ok()?;
+    tunnel_address_from_rundata(&json, local_port)
 }
 
 #[cfg(test)]
@@ -546,5 +770,146 @@ mod tests {
             Some("https://playit.gg/claim/AbC123")
         );
         assert_eq!(info.address, None, "the claim link is not an address");
+    }
+
+    #[test]
+    fn agent_secret_is_read_from_playit_toml() {
+        assert_eq!(
+            parse_agent_secret("secret_key = \"dummy-agent-key\"\n"),
+            Some("dummy-agent-key".to_string())
+        );
+        assert_eq!(parse_agent_secret("secret_key = \"  \"\n"), None);
+        assert_eq!(parse_agent_secret("other = 1\n"), None);
+        assert_eq!(parse_agent_secret("not valid toml ["), None);
+    }
+
+    #[test]
+    fn rundata_picks_the_matching_minecraft_java_tunnel() {
+        let json = serde_json::json!({
+            "status": "success",
+            "data": {
+                "tunnels": [
+                    {
+                        "name": "BEDROCK",
+                        "display_address": "bedrock.tun.ply.gg",
+                        "tunnel_type": "minecraft-bedrock",
+                        "port_type": "udp",
+                        "disabled_reason": null,
+                        "agent_config": {"fields": [{"name": "local_port", "value": "25565"}]}
+                    },
+                    {
+                        "name": "DISABLED",
+                        "display_address": "off.tun.ply.gg",
+                        "tunnel_type": "minecraft-java",
+                        "port_type": "tcp",
+                        "disabled_reason": "user_disabled",
+                        "agent_config": {"fields": [{"name": "local_port", "value": "25565"}]}
+                    },
+                    {
+                        "name": "OTHER_PORT",
+                        "display_address": "other.tun.ply.gg",
+                        "tunnel_type": "minecraft-java",
+                        "port_type": "tcp",
+                        "disabled_reason": null,
+                        "agent_config": {"fields": [{"name": "local_port", "value": "25570"}]}
+                    },
+                    {
+                        "name": "GENERIC",
+                        "display_address": "generic.tun.ply.gg",
+                        "tunnel_type": "custom-tcp",
+                        "port_type": "tcp",
+                        "disabled_reason": null,
+                        "agent_config": {"fields": [{"name": "local_port", "value": "25565"}]}
+                    },
+                    {
+                        "name": "TEST",
+                        "display_address": "mcgraw-peru.tun.ply.gg",
+                        "tunnel_type": "minecraft-java",
+                        "port_type": "tcp",
+                        "disabled_reason": null,
+                        "agent_config": {
+                            "fields": [
+                                {"name": "local_ip", "value": "127.0.0.1"},
+                                {"name": "local_port", "value": "25565"}
+                            ]
+                        }
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            tunnel_address_from_rundata(&json, 25565),
+            Some("mcgraw-peru.tun.ply.gg".to_string()),
+            "the enabled minecraft-java tunnel on the server port wins"
+        );
+        assert_eq!(
+            tunnel_address_from_rundata(&json, 25570),
+            Some("other.tun.ply.gg".to_string()),
+            "another port selects its own tunnel"
+        );
+        assert_eq!(
+            tunnel_address_from_rundata(&json, 19132),
+            None,
+            "bedrock/UDP tunnels are never a Java join address"
+        );
+    }
+
+    #[test]
+    fn rundata_rejects_failed_or_empty_responses() {
+        assert_eq!(
+            tunnel_address_from_rundata(
+                &serde_json::json!({"status": "error", "data": {"tunnels": []}}),
+                25565
+            ),
+            None
+        );
+        assert_eq!(
+            tunnel_address_from_rundata(
+                &serde_json::json!({"status": "success", "data": {"tunnels": []}}),
+                25565
+            ),
+            None
+        );
+        let control_plane = serde_json::json!({
+            "status": "success",
+            "data": {"tunnels": [{
+                "display_address": "api.playit.gg",
+                "tunnel_type": "minecraft-java",
+                "port_type": "tcp",
+                "disabled_reason": null,
+                "agent_config": {"fields": [{"name": "local_port", "value": "25565"}]}
+            }]}
+        });
+        assert_eq!(tunnel_address_from_rundata(&control_plane, 25565), None);
+    }
+
+    #[test]
+    fn resolved_hostname_supersedes_a_legacy_raw_ip() {
+        assert!(is_raw_ip_address("144.185.221.217"));
+        assert!(is_raw_ip_address("144.185.221.217:25565"));
+        assert!(!is_raw_ip_address("mcgraw-peru.tun.ply.gg"));
+        assert_eq!(
+            preferred_join_address(Some("144.185.221.217:25565"), Some("mcgraw-peru.tun.ply.gg")),
+            Some("mcgraw-peru.tun.ply.gg".to_string())
+        );
+        assert_eq!(
+            preferred_join_address(Some("mine.joinmc.link"), Some("mcgraw-peru.tun.ply.gg")),
+            Some("mine.joinmc.link".to_string()),
+            "an operator hostname still wins"
+        );
+        assert_eq!(
+            preferred_join_address(Some("144.185.221.217:25565"), None),
+            Some("144.185.221.217:25565".to_string()),
+            "raw fallback stays until a hostname is known"
+        );
+
+        let mut info = PlayitInfo::default();
+        info.observe("[playit] tunnel up connect_addr=144.185.221.217:25565");
+        assert_eq!(info.best_address(), Some("144.185.221.217:25565"));
+        assert!(info.set_resolved_address("mcgraw-peru.tun.ply.gg"));
+        assert!(info.has_tunnel_hostname());
+        assert_eq!(info.best_address(), Some("mcgraw-peru.tun.ply.gg"));
+        assert!(!info.set_resolved_address("mcgraw-peru.tun.ply.gg"));
+        assert!(!info.set_resolved_address("api.playit.gg"));
     }
 }

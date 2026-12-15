@@ -21,6 +21,8 @@ pub struct BackupsState {
     requested: bool,
     /// A `Rows` event arrived at least once (otherwise "scanning").
     pub loaded: bool,
+    /// A `List` round-trip is in flight (initial load or Refresh click).
+    pub loading: bool,
     /// A snapshot/restore job is running.
     pub busy: bool,
     /// `id` whose row is asking "Confirm Delete" (two-step delete).
@@ -38,6 +40,7 @@ impl BackupsState {
             return Vec::new();
         }
         self.requested = true;
+        self.loading = true;
         vec![BackupsCmd::List]
     }
 
@@ -47,6 +50,7 @@ impl BackupsState {
             BackupsEvent::Rows(rows) => {
                 self.rows = rows;
                 self.loaded = true;
+                self.loading = false;
                 self.pending_delete = None;
             }
             BackupsEvent::Done(note) => {
@@ -55,6 +59,8 @@ impl BackupsState {
             }
             BackupsEvent::Failed(err) => {
                 self.busy = false;
+                self.loading = false;
+                self.loaded = true;
                 self.error = Some(err);
             }
         }
@@ -148,13 +154,16 @@ pub fn backups_tab(
                     }
                     if ui
                         .add_enabled(
-                            !state.busy,
+                            !state.busy && !state.loading,
                             egui::Button::new(RichText::new("Refresh").size(12.0)),
                         )
                         .clicked()
                     {
+                        state.error = None;
+                        state.loading = true;
                         commands.push(EngineCmd::Backups(BackupsCmd::List));
                     }
+                    theme::refresh_indicator(ui, state.loading, "Refreshing…");
                     if online {
                         ui.label(
                             RichText::new("Stop the server to snapshot or restore worlds.")

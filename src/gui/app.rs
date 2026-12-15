@@ -143,6 +143,16 @@ impl App {
                 app.alert = Some("Engine worker is not running".to_string());
             }
         }
+        // Scan the machine for Java on startup so the create form and the
+        // Java Runtimes pane already know what is installed.
+        if app
+            .handles
+            .cmds
+            .send(EngineCmd::Versions(VersionsCmd::ScanJava))
+            .is_err()
+        {
+            app.alert = Some("Engine worker is not running".to_string());
+        }
         app
     }
 
@@ -195,6 +205,7 @@ impl App {
         self.dashboard.content = Default::default();
         self.dashboard.worlds = Default::default();
         self.dashboard.files = Default::default();
+        self.dashboard.lists_loading = false;
         self.last_info = None;
         self.last_state = None;
     }
@@ -280,17 +291,24 @@ impl App {
                     self.dashboard.lists.on = whitelist_on;
                     self.dashboard.lists.whitelist = whitelist;
                     self.dashboard.lists.banned = banned;
+                    self.dashboard.lists_loading = false;
                 }
                 // Transient status line under the control bar (ruling 6).
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
-                WorkerMsg::Error(err) => self.alert = Some(err),
+                WorkerMsg::Error(err) => {
+                    self.dashboard.lists_loading = false;
+                    self.alert = Some(err);
+                }
                 // Focus moved: the dashboard's live channels now belong to
                 // the newly focused server. Its console keeps its history.
                 msg @ WorkerMsg::Attached { .. } => self.on_attached(msg),
                 // The hub consumes its own frame: cards, workspace list and
                 // usage arrive as one unit. A workspace switch resets the
                 // view; the `Hub` message that follows carries the new one.
-                WorkerMsg::Hub(snapshot) => self.hub.apply(snapshot),
+                WorkerMsg::Hub(snapshot) => {
+                    self.hub.apply(snapshot);
+                    self.hub.refreshing = false;
+                }
                 WorkerMsg::WorkspaceChanged { .. } => {
                     self.hub.search.clear();
                     self.hub.pending = None;
@@ -305,6 +323,7 @@ impl App {
                     self.hub.settings = hub::SettingsPane::default();
                     self.hub.playit_installed = false;
                     self.hub.playit = hub::PlayitSetup::default();
+                    self.hub.refreshing = false;
                     // So did the dashboard's disk-derived state.
                     self.dashboard.backups = Default::default();
                     self.dashboard.content = Default::default();
@@ -437,7 +456,22 @@ impl App {
             VersionsEvent::Runtimes { entries } => {
                 self.hub.create.runtimes = entries.clone();
                 self.hub.create.runtimes_scanned = true;
-                self.request_jdk_rows();
+                self.hub.runtimes.detected = entries.clone();
+                self.hub.runtimes.scanned = true;
+                self.hub.runtimes.scanning_java = false;
+            }
+            VersionsEvent::TemurinScanned { entries, rows } => {
+                self.hub.create.runtimes = entries.clone();
+                self.hub.create.runtimes_scanned = true;
+                self.hub.runtimes.detected = entries.clone();
+                self.hub.runtimes.scanned = true;
+                self.hub.runtimes.rows = rows.clone();
+                self.hub.runtimes.loading = false;
+            }
+            VersionsEvent::JavaImportFailed(err) => {
+                self.hub.runtimes.scanning_java = false;
+                self.hub.runtimes.loading = false;
+                self.hub.runtimes.error = err.clone();
             }
             VersionsEvent::JdkStarted { major } => {
                 self.hub.runtimes.busy_major = Some(*major);
@@ -477,6 +511,69 @@ impl App {
         self.hub.runtimes.loading = true;
         if self.handles.cmds.send(EngineCmd::HubJdkRows).is_err() {
             self.hub.runtimes.loading = false;
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Re-scan system Java installations (Java Runtimes pane Scan Java).
+    fn scan_java(&mut self) {
+        self.hub.runtimes.scanning_java = true;
+        self.hub.runtimes.error.clear();
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::Versions(VersionsCmd::ScanJava))
+            .is_err()
+        {
+            self.hub.runtimes.scanning_java = false;
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Re-scan Eclipse Temurin + the workspace JDK catalog on the worker.
+    fn scan_temurin(&mut self) {
+        self.hub.runtimes.loading = true;
+        self.hub.runtimes.error.clear();
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::Versions(VersionsCmd::ScanTemurin))
+            .is_err()
+        {
+            self.hub.runtimes.loading = false;
+            self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Pick a Java executable manually and remember it in the workspace so
+    /// later scans find it. The worker validates it before persisting.
+    fn browse_java(&mut self, temurin: bool) {
+        let title = if temurin {
+            "Locate Eclipse Temurin java.exe"
+        } else {
+            "Locate Java java.exe"
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("Java executable", &["exe"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.hub.runtimes.error.clear();
+        if temurin {
+            self.hub.runtimes.loading = true;
+        } else {
+            self.hub.runtimes.scanning_java = true;
+        }
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::Versions(VersionsCmd::ImportJava { path }))
+            .is_err()
+        {
+            self.hub.runtimes.loading = false;
+            self.hub.runtimes.scanning_java = false;
             self.alert = Some("Engine worker is not running".to_string());
         }
     }
@@ -1152,6 +1249,18 @@ impl App {
             }
             hub::Action::SetTab(tab) => self.open_tab(tab),
             hub::Action::RescanBackups => self.refresh_backups(),
+            hub::Action::ScanJava => self.scan_java(),
+            hub::Action::ScanTemurin => self.scan_temurin(),
+            hub::Action::BrowseJava => self.browse_java(false),
+            hub::Action::BrowseTemurin => self.browse_java(true),
+            hub::Action::Refresh => {
+                self.hub.playit_installed = self.hub.workspace.shared_playit().is_some();
+                self.hub.refreshing = true;
+                if self.handles.cmds.send(EngineCmd::RefreshHub).is_err() {
+                    self.hub.refreshing = false;
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+            }
             // Cheap local fast-fails first; the worker re-checks everything
             // and its error comes back through `WorkerMsg::Error`.
             hub::Action::RelocateWorkspace(path) => {
@@ -1235,7 +1344,10 @@ impl App {
     fn open_tab(&mut self, tab: hub::HubTab) {
         self.hub.tab = tab;
         match tab {
-            hub::HubTab::Runtimes => self.request_jdk_rows(),
+            hub::HubTab::Runtimes => {
+                self.scan_java();
+                self.request_jdk_rows();
+            }
             hub::HubTab::Tunnels => {
                 self.hub.playit_installed = self.hub.workspace.shared_playit().is_some();
             }
@@ -1470,6 +1582,8 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         hub::Action::RemoveJdk(major) => {
             Some(EngineCmd::Versions(VersionsCmd::RemoveJdk { major: *major }))
         }
+        hub::Action::ScanJava => Some(EngineCmd::Versions(VersionsCmd::ScanJava)),
+        hub::Action::ScanTemurin => Some(EngineCmd::Versions(VersionsCmd::ScanTemurin)),
         hub::Action::SetPlayit(slug, on) => Some(EngineCmd::SetPlayit {
             slug: slug.clone(),
             on: *on,
@@ -1493,8 +1607,10 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         // Claim spawn + URL opening run locally in `dispatch_hub`.
         | hub::Action::ClaimPlayit
         | hub::Action::OpenUrl(_)
-        // Handled locally in `dispatch_hub` (a plain disk rescan).
-        | hub::Action::RescanBackups => None,
+        // Handled locally in `dispatch_hub` (a plain disk rescan / file dialog).
+        | hub::Action::RescanBackups
+        | hub::Action::BrowseJava
+        | hub::Action::BrowseTemurin => None,
     }
 }
 
@@ -1695,7 +1811,9 @@ mod tests {
     /// config_dir from the server folder's parent, so fixtures nest the
     /// (possibly nonexistent) server folder inside it.
     fn config_in(cfg_dir: &std::path::Path) -> Config {
-        Config::with_defaults(cfg_dir.join("server"), "server.jar".to_string())
+        let server = cfg_dir.join("server");
+        fs::create_dir_all(&server).expect("fixture server folder");
+        Config::with_defaults(server, "server.jar".to_string())
     }
 
     /// Drain worker messages until `done` holds or WAIT elapses.
@@ -1818,7 +1936,13 @@ mod tests {
             app.hub.runtimes.loading,
             "opening the pane must ask the worker, not walk the disk here"
         );
-        pump(&mut app, |a| !a.hub.runtimes.loading);
+        assert!(
+            app.hub.runtimes.scanning_java,
+            "opening the pane also re-scans system Java"
+        );
+        pump(&mut app, |a| {
+            !a.hub.runtimes.loading && !a.hub.runtimes.scanning_java
+        });
         assert!(
             !app.hub.runtimes.rows.is_empty(),
             "the worker's catalog rows land in the pane"
@@ -2288,6 +2412,17 @@ mod tests {
             Some(EngineCmd::Versions(VersionsCmd::RemoveJdk { major: 21 }))
         );
         assert_eq!(
+            hub_command(&hub::Action::ScanJava),
+            Some(EngineCmd::Versions(VersionsCmd::ScanJava))
+        );
+        assert_eq!(
+            hub_command(&hub::Action::ScanTemurin),
+            Some(EngineCmd::Versions(VersionsCmd::ScanTemurin))
+        );
+        // Browse opens a file dialog on the shell thread.
+        assert_eq!(hub_command(&hub::Action::BrowseJava), None);
+        assert_eq!(hub_command(&hub::Action::BrowseTemurin), None);
+        assert_eq!(
             hub_command(&hub::Action::SetPlayit("alpha".to_string(), true)),
             Some(EngineCmd::SetPlayit {
                 slug: "alpha".to_string(),
@@ -2412,6 +2547,82 @@ mod tests {
         app.on_migration_event(MigrationEvent::Failed("not a folder".to_string()));
         assert!(!app.hub.migration.scanning);
         assert_eq!(app.hub.migration.error, "not a folder");
+    }
+
+    #[test]
+    fn runtimes_scans_and_import_failures_update_independent_flags() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+
+        // A Java scan reply clears only the Java scan flag.
+        app.hub.runtimes.scanning_java = true;
+        app.hub.runtimes.loading = true;
+        let detected = vec![crate::java::Runtime {
+            java_exe: PathBuf::from("C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe"),
+            major: 21,
+        }];
+        app.sync_hub_runtimes(&VersionsEvent::Runtimes {
+            entries: detected.clone(),
+        });
+        assert!(!app.hub.runtimes.scanning_java);
+        assert!(
+            app.hub.runtimes.loading,
+            "a Java-only scan must not clear the Temurin loading state"
+        );
+        assert_eq!(app.hub.runtimes.detected, detected);
+        assert!(app.hub.runtimes.scanned);
+
+        // A Temurin scan lands both detected runtimes and the catalog rows.
+        let rows = vec![crate::workspace::JdkRow {
+            major: 21,
+            installed: false,
+            java_exe: None,
+            bytes: 0,
+        }];
+        app.sync_hub_runtimes(&VersionsEvent::TemurinScanned {
+            entries: detected.clone(),
+            rows: rows.clone(),
+        });
+        assert!(!app.hub.runtimes.loading);
+        assert_eq!(app.hub.runtimes.rows, rows);
+        assert_eq!(app.hub.runtimes.detected, detected);
+        assert_eq!(app.hub.create.runtimes, detected);
+
+        // A failed Browse/Import clears both loading states and surfaces
+        // the worker's explanation on the pane.
+        app.hub.runtimes.scanning_java = true;
+        app.hub.runtimes.loading = true;
+        app.sync_hub_runtimes(&VersionsEvent::JavaImportFailed(
+            "no Java executable found".to_string(),
+        ));
+        assert!(!app.hub.runtimes.scanning_java);
+        assert!(!app.hub.runtimes.loading);
+        assert_eq!(app.hub.runtimes.error, "no Java executable found");
+    }
+
+    #[test]
+    fn scan_actions_run_on_the_worker_and_clear_their_own_flags() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        pump(&mut app, |a| a.hub.runtimes.scanned);
+
+        app.dispatch_hub(hub::Action::ScanJava);
+        assert!(app.hub.runtimes.scanning_java);
+        assert!(!app.hub.runtimes.loading);
+        pump(&mut app, |a| !a.hub.runtimes.scanning_java);
+        assert!(
+            !app.hub.runtimes.loading,
+            "a Java scan leaves the Temurin state alone"
+        );
+
+        app.dispatch_hub(hub::Action::ScanTemurin);
+        assert!(app.hub.runtimes.loading);
+        assert!(!app.hub.runtimes.scanning_java);
+        pump(&mut app, |a| !a.hub.runtimes.loading);
+        assert!(
+            !app.hub.runtimes.rows.is_empty(),
+            "Temurin scan lands the catalog rows"
+        );
     }
 
     #[test]
