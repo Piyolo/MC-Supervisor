@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test (offline suite)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Live tests (tests/live_e2e.rs, tests/live_versions.rs) are #[ignore]d
+      # because they need a real server folder / network access, so the
+      # default run covers the offline unit and worker suite only.
+      - name: Run offline test suite
+        run: cargo test --locked

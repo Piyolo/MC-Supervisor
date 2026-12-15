@@ -18,3 +18,6 @@ mc-supervisor-website.zip
 
 # Per-user GUI state written at runtime (machine-specific workspace paths).
 workspaces.toml
+
+# Machine-specific cargo/linker overrides — not portable across machines.
+/.cargo/
