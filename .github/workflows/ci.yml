@@ -15,11 +15,18 @@ jobs:
     name: cargo test (offline suite)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      # Onboarding validation tests probe the real `java` on PATH and require
+      # Java 21, matching the app's onboarding requirement.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
 
       # Live tests (tests/live_e2e.rs, tests/live_versions.rs) are #[ignore]d
       # because they need a real server folder / network access, so the

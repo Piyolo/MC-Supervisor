@@ -2790,14 +2790,15 @@ mod tests {
             "the ticker is switched on by the next frame, not by go_home"
         );
         // Nothing was sent: the worker has no reason to answer, and the
-        // focused server's state watch is exactly where it was.
-        assert!(
-            app.handles
-                .msgs
-                .recv_timeout(Duration::from_millis(150))
-                .is_err(),
-            "going home must not stop, restart or re-announce anything"
-        );
+        // focused server's state watch is exactly where it was. On a slow
+        // machine the startup Java scan's `Runtimes` reply can still land
+        // here — background traffic is fine, anything else is not.
+        if let Ok(msg) = app.handles.msgs.recv_timeout(Duration::from_millis(150)) {
+            assert!(
+                matches!(msg, WorkerMsg::Versions(VersionsEvent::Runtimes { .. })),
+                "going home must not stop, restart or re-announce anything: {msg:?}"
+            );
+        }
         assert_eq!(*app.handles.state.borrow(), ServerState::Offline);
     }
 
