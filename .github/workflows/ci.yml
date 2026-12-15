@@ -23,7 +23,7 @@ jobs:
 
       # Onboarding validation tests probe the real `java` on PATH and require
       # Java 21, matching the app's onboarding requirement.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
