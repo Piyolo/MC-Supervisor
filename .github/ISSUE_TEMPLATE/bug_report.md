@@ -18,7 +18,7 @@ A clear and concise description of what went wrong.
 What you expected to happen instead.
 
 **Environment**
-- MC-Supervisor version: (e.g. 1.0.2)
+- MC-Supervisor version: (e.g. 1.0.3)
 - Windows version: (e.g. Windows 11 24H2 x64)
 - Minecraft / Paper version: (e.g. 1.21.11, build 273)
 - Java: (detected version or portable JDK)

@@ -5,6 +5,7 @@
 //! every outcome comes back through [`ContentState::on_event`].
 
 use super::hub::{bytes_label, relative_time};
+use super::icons;
 use super::theme;
 use super::versions::Toast;
 use super::worker::{ContentCmd, ContentEvent, EngineCmd};
@@ -143,35 +144,23 @@ pub fn content_tab(
                     ui.add_space(6.0);
                 }
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(egui::Button::new(
-                            RichText::new("Add Plugin JAR…").size(12.0),
-                        ))
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::action_button(ui, "content-add-jar", "Add Plugin JAR…", true)
                         .clicked()
                     {
                         action = Some(ContentAction::PickJar);
                     }
-                    if ui
-                        .add(egui::Button::new(
-                            RichText::new("Open plugins folder").size(12.0),
-                        ))
-                        .clicked()
+                    if theme::action_button(
+                        ui,
+                        "content-open-folder",
+                        "Open plugins folder",
+                        true,
+                    )
+                    .clicked()
                     {
                         action = Some(ContentAction::Reveal(server_dir.join("plugins")));
                     }
-                    if ui
-                        .add_enabled(
-                            !state.loading,
-                            egui::Button::new(RichText::new("Refresh").size(12.0)),
-                        )
-                        .clicked()
-                    {
-                        state.error = None;
-                        state.loading = true;
-                        commands.push(EngineCmd::Content(ContentCmd::List));
-                    }
-                    theme::refresh_indicator(ui, state.loading, "Refreshing…");
                     if online {
                         ui.label(
                             RichText::new("Stop the server to enable, disable or delete plugins.")
@@ -179,25 +168,41 @@ pub fn content_tab(
                                 .color(theme::MUTED),
                         );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::refresh_button(
+                            ui,
+                            "content-refresh",
+                            "Refresh",
+                            !state.loading,
+                        )
+                        .on_hover_text("Re-scan the plugins folder")
+                        .clicked()
+                        {
+                            state.error = None;
+                            state.loading = true;
+                            commands.push(EngineCmd::Content(ContentCmd::List));
+                        }
+                        theme::refresh_indicator(ui, state.loading, "Refreshing…");
+                    });
                 });
                 ui.add_space(12.0);
 
                 if !state.loaded {
-                    ui.label(
-                        RichText::new("Scanning plugins…")
-                            .size(12.0)
-                            .color(theme::MUTED),
+                    theme::empty_state(
+                        ui,
+                        icons::NavIcon::Package,
+                        "Scanning plugins…",
+                        "Reading plugin jars from the server's /plugins folder.",
+                        120.0,
                     );
                 } else if state.rows.is_empty() {
-                    ui.label(
-                        RichText::new("No plugins yet.")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                    ui.label(
-                        RichText::new("Drop .jar files into /plugins or use Add Plugin JAR…")
-                            .size(11.0)
-                            .color(theme::MUTED),
+                    theme::empty_state(
+                        ui,
+                        icons::NavIcon::Package,
+                        "No plugins yet",
+                        "Drop .jar files into /plugins or use Add Plugin JAR…",
+                        132.0,
                     );
                 }
 
@@ -280,43 +285,45 @@ fn plugin_row(
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
                     let confirming =
                         state.pending_delete.as_deref() == Some(row.file_name.as_str());
                     if confirming {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Confirm Delete").color(egui::Color32::WHITE),
-                                )
-                                .fill(theme::RED),
+                        let confirm = ui.add(
+                            egui::Button::new(
+                                RichText::new("Confirm Delete").color(egui::Color32::WHITE),
                             )
-                            .clicked()
-                        {
+                            .fill(theme::RED),
+                        );
+                        let confirm = confirm.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        theme::hover_polish(ui, ("content-confirm", &row.file_name), &confirm, 8);
+                        if confirm.clicked() {
                             if let Some(cmd) = state.confirm_delete() {
                                 commands.push(EngineCmd::Content(cmd));
                             }
                         }
-                        if ui.add(egui::Button::new("Cancel")).clicked() {
+                        if theme::action_button(ui, ("content-cancel", &row.file_name), "Cancel", true)
+                            .clicked()
+                        {
                             state.cancel_delete();
                         }
                     } else {
-                        if ui
-                            .add(egui::Button::new(RichText::new("Delete").size(12.0)))
+                        if theme::action_button(ui, ("content-delete", &row.file_name), "Delete", true)
                             .clicked()
                         {
                             state.request_delete(&row.file_name);
                         }
                         let label = if row.enabled { "Disable" } else { "Enable" };
-                        if ui
-                            .add_enabled(
-                                !online,
-                                egui::Button::new(RichText::new(label).size(12.0)),
-                            )
-                            .on_disabled_hover_text("Stop the server before changing plugins")
-                            .clicked()
+                        if theme::action_button(
+                            ui,
+                            ("content-toggle", &row.file_name),
+                            label,
+                            !online,
+                        )
+                        .on_disabled_hover_text("Stop the server before changing plugins")
+                        .clicked()
                         {
                             commands.push(EngineCmd::Content(ContentCmd::Toggle {
                                 file_name: row.file_name.clone(),

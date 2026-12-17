@@ -449,8 +449,11 @@ impl PlanLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRequest {
     pub name: String,
-    /// Icon preset key (`grass`, `diamond`, …).
+    /// Icon preset key (`grass`, `diamond`, … or `custom`).
     pub icon: String,
+    /// Custom 64×64 RGBA PNG bytes when `icon == "custom"`; `None` derives the
+    /// file from the preset key.
+    pub icon_png: Option<Vec<u8>>,
     /// The Paper build the worker installs after provisioning.
     pub target: versions::Target,
     pub port: u16,
@@ -530,14 +533,24 @@ pub fn provision_server(
     );
     write_atomic(&dir.join("server.properties"), props.as_bytes()).map_err(|e| e.to_string())?;
     write_atomic(&dir.join("eula.txt"), b"eula=true\n").map_err(|e| e.to_string())?;
-    write_atomic(
-        &dir.join("server-icon.png"),
-        &crate::gui::icons::write_png(&req.icon),
-    )
-    .map_err(|e| e.to_string())?;
+    let (icon_key, icon_bytes) = match (
+        req.icon.as_str(),
+        req.icon_png.as_ref().filter(|bytes| !bytes.is_empty()),
+    ) {
+        ("custom", Some(bytes)) => ("custom".to_string(), bytes.clone()),
+        ("custom", None) => (
+            crate::gui::icons::DEFAULT_PRESET.to_string(),
+            crate::gui::icons::write_png(crate::gui::icons::DEFAULT_PRESET),
+        ),
+        (key, _) => (
+            crate::gui::icons::normalize(key),
+            crate::gui::icons::write_png(key),
+        ),
+    };
+    write_atomic(&dir.join("server-icon.png"), &icon_bytes).map_err(|e| e.to_string())?;
 
     let mut entry = ServerEntry::managed(&slug, req.name.trim());
-    entry.icon = crate::gui::icons::normalize(&req.icon);
+    entry.icon = icon_key;
     entry.mc = req.target.mc.clone();
     entry.build = req.target.build;
     entry.port = req.port;
@@ -1878,6 +1891,7 @@ mod tests {
         CreateRequest {
             name: name.to_string(),
             icon: "diamond".to_string(),
+            icon_png: None,
             target: versions::Target {
                 project: "paper".to_string(),
                 mc: "1.21.11".to_string(),
@@ -1948,6 +1962,26 @@ mod tests {
         // The entry survives a reload from disk.
         let reloaded = WorkspaceIndex::load(&ws.path);
         assert_eq!(reloaded.servers, vec![entry]);
+    }
+
+    #[test]
+    fn a_custom_icon_is_written_verbatim_from_the_request() {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        ws.ensure_layout().unwrap();
+        let mut index = WorkspaceIndex::default();
+
+        let bytes = crate::gui::icons::write_png("gold");
+        let mut req = create_request("Custom Icon");
+        req.icon = "custom".to_string();
+        req.icon_png = Some(bytes.clone());
+        let entry = provision_server(&ws, &mut index, &req, &PlanLimits::free())
+            .expect("custom icon provisioning succeeds");
+        assert_eq!(entry.icon, "custom");
+        assert_eq!(
+            fs::read(ws.server_dir("custom-icon").join("server-icon.png")).unwrap(),
+            bytes
+        );
     }
 
     #[test]

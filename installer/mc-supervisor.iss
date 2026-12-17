@@ -31,7 +31,7 @@
 ; both are user data (server folders, worlds, backups).
 
 #define AppName "MC-Supervisor"
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 #define ExeDir "..\target\release"
 #define AppIco "..\assets\mc-supervisor.ico"
 
@@ -40,11 +40,11 @@ AppId={{7B2E5F41-9C4D-4E8A-B1A6-3D5C9E2F7A04}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppName}
-VersionInfoVersion=1.0.2.0
+VersionInfoVersion=1.0.3.0
 VersionInfoCompany=MC - Supervisor
 VersionInfoDescription=MC - Supervisor Setup
 VersionInfoProductName=MC - Supervisor
-VersionInfoProductVersion=1.0.2
+VersionInfoProductVersion=1.0.3
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

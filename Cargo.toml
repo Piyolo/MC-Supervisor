@@ -1,6 +1,6 @@
 [package]
 name = "mc-supervisor"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Server-agnostic Minecraft server supervisor: lifecycle control, live console, moderation pass-through, and safe staged updates."
 license = "MIT"
@@ -26,6 +26,9 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "cha
 # (no <text>, no raster images, not gzipped), so the font/image stacks would
 # be dead weight.
 resvg = { version = "0.51.0", default-features = false }
+# Decode a user-picked PNG/JPG server icon and scale it to 64×64. Already in
+# the tree via eframe's image feature, so enabling png+jpeg adds no new crates.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Native folder picker (onboarding Browse…) and the config-load error dialog.
 # Windows backend is pure Rust (Win32 COM dialogs) — no C toolchain needed.
 rfd = "0.18.0"

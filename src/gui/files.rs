@@ -243,10 +243,8 @@ pub fn files_tab(
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Save").size(12.0)))
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::action_button(ui, "files-props-save", "Save", true).clicked() {
                         match state.parse_draft() {
                             Ok(props) => {
                                 state.props_error = None;
@@ -255,17 +253,6 @@ pub fn files_tab(
                             Err(msg) => state.props_error = Some(msg),
                         }
                     }
-                    if ui
-                        .add_enabled(
-                            !state.props_loading,
-                            egui::Button::new(RichText::new("Reload").size(12.0)),
-                        )
-                        .clicked()
-                    {
-                        state.props_loading = true;
-                        commands.push(EngineCmd::Files(FilesCmd::LoadProps));
-                    }
-                    theme::refresh_indicator(ui, state.props_loading, "Reloading…");
                     if online {
                         ui.label(
                             RichText::new("edits apply on the next start")
@@ -273,6 +260,22 @@ pub fn files_tab(
                                 .color(theme::MUTED),
                         );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::refresh_button(
+                            ui,
+                            "files-props-reload",
+                            "Reload",
+                            !state.props_loading,
+                        )
+                        .on_hover_text("Re-read server.properties from disk")
+                        .clicked()
+                        {
+                            state.props_loading = true;
+                            commands.push(EngineCmd::Files(FilesCmd::LoadProps));
+                        }
+                        theme::refresh_indicator(ui, state.props_loading, "Reloading…");
+                    });
                 });
                 ui.add_space(14.0);
 
@@ -280,12 +283,14 @@ pub fn files_tab(
                 ui.label(RichText::new("Config files").size(13.0).strong());
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     for name in TEXT_FILES {
                         if ui
                             .selectable_label(
                                 state.text_name == name,
                                 RichText::new(name).size(12.0),
                             )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                             && state.text_name != name
                         {
@@ -315,28 +320,31 @@ pub fn files_tab(
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Save").size(12.0)))
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::action_button(ui, "files-text-save", "Save", true).clicked() {
                         let name = state.text_name.clone();
                         let text = state.text_draft.clone();
                         state.text_dirty = false;
                         commands.push(EngineCmd::Files(FilesCmd::SaveText { name, text }));
                     }
-                    if ui
-                        .add_enabled(
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::refresh_button(
+                            ui,
+                            "files-text-reload",
+                            "Reload",
                             !state.text_loading,
-                            egui::Button::new(RichText::new("Reload").size(12.0)),
                         )
+                        .on_hover_text("Re-read the selected config file from disk")
                         .clicked()
-                    {
-                        state.text_loading = true;
-                        commands.push(EngineCmd::Files(FilesCmd::LoadText(
-                            state.text_name.clone(),
-                        )));
-                    }
-                    theme::refresh_indicator(ui, state.text_loading, "Reloading…");
+                        {
+                            state.text_loading = true;
+                            commands.push(EngineCmd::Files(FilesCmd::LoadText(
+                                state.text_name.clone(),
+                            )));
+                        }
+                        theme::refresh_indicator(ui, state.text_loading, "Reloading…");
+                    });
                 });
             });
         });

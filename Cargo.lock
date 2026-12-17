@@ -1909,6 +1909,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2137,12 +2139,13 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mc-supervisor"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "eframe",
  "egui",
  "fs2",
+ "image",
  "reqwest",
  "resvg",
  "rfd",

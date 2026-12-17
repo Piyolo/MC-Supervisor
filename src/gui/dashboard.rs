@@ -497,7 +497,13 @@ fn status_pill(ui: &mut egui::Ui, state: ServerState) {
         .inner_margin(egui::Margin::symmetric(10, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(9.0).color(color));
+                let dot = ui.label(RichText::new("●").size(9.0).color(color));
+                theme::pulse_halo(
+                    ui,
+                    &dot,
+                    color,
+                    matches!(state, ServerState::Starting | ServerState::Online),
+                );
                 ui.label(
                     RichText::new(state.as_str())
                         .size(11.0)
@@ -573,6 +579,7 @@ const COPIED_SECS: f64 = 2.0;
 /// copying is the copy button's one job.
 fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Option<Action>) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
             RichText::new("JOIN ADDRESS")
                 .size(10.0)
@@ -591,12 +598,14 @@ fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut 
                 edit.request_focus();
                 state.join_edit_focus = false;
             }
-            let save = ui
+            let save_response = ui
                 .add(
                     egui::Button::new(RichText::new("Save").strong().color(theme::BG))
                         .fill(theme::GREEN),
                 )
-                .clicked();
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            super::theme::hover_polish(ui, "join-edit-save", &save_response, 8);
+            let save = save_response.clicked();
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if save || enter {
                 let text = state
@@ -608,7 +617,11 @@ fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut 
                 state.join_editing = false;
                 *action = Some(Action::SetPlayitDomain { domain });
             }
-            if ui.small_button("Cancel").clicked() {
+            if ui
+                .small_button("Cancel")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 state.join_editing = false;
             }
             return;
@@ -668,17 +681,20 @@ fn join_address_row(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut 
                 theme::MUTED
             };
             icons::copy_squares(ui.painter(), rect.shrink(4.0), icon_tint);
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            theme::hover_polish(ui, "join-copy-icon", &response, 6);
             let response = response.on_hover_text("Copy join address");
             if response.clicked() {
                 ui.ctx().copy_text(address.clone());
                 state.join_copied_at = Some(now);
             }
         }
-        if ui
+        let edit = ui
             .small_button("✎")
-            .on_hover_text("Set custom .ply.gg / .joinmc.link domain")
-            .clicked()
-        {
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Set custom .ply.gg / .joinmc.link domain");
+        theme::hover_polish(ui, "join-edit-icon", &edit, 6);
+        if edit.clicked() {
             state.join_editing = true;
             state.join_edit_focus = true;
             // A pending tunnel prefills blank: `localhost` is not what the
@@ -733,7 +749,8 @@ fn playit_chip(ui: &mut egui::Ui, playit: &PlayitInfo) {
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(9.0).color(color));
+                let dot = ui.label(RichText::new("●").size(9.0).color(color));
+                theme::pulse_halo(ui, &dot, color, playit.running);
                 ui.label(RichText::new("PLAYIT").size(9.5).strong().color(color));
                 ui.label(
                     RichText::new(&value)
@@ -763,9 +780,17 @@ fn control_bar(
     const VISUAL_ORDER: [usize; 6] = [0, 2, 5, 3, 4, 1];
     let table = controls_table(engine_state);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         for index in VISUAL_ORDER {
             let (label, enabled, click) = table[index];
-            if ui.add_enabled(enabled, styled_control(label)).clicked() {
+            let button = ui.add_enabled(enabled, styled_control(label));
+            let button = if enabled {
+                button.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                button
+            };
+            theme::hover_polish(ui, ("control", label), &button, 7);
+            if button.clicked() {
                 match click {
                     ControlClick::Lifecycle(l) => {
                         *action = Some(Action::Send(EngineCmd::Lifecycle(l)));
@@ -831,9 +856,17 @@ fn compact_controls(
     action: &mut Option<Action>,
 ) {
     let table = controls_table(engine_state);
+    ui.spacing_mut().item_spacing.x = 8.0;
     for index in [0usize, 2, 1] {
         let (label, enabled, click) = table[index];
-        if ui.add_enabled(enabled, styled_control(label)).clicked() {
+        let button = ui.add_enabled(enabled, styled_control(label));
+        let button = if enabled {
+            button.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            button
+        };
+        theme::hover_polish(ui, ("control", label), &button, 7);
+        if button.clicked() {
             match click {
                 ControlClick::Lifecycle(l) => {
                     *action = Some(Action::Send(EngineCmd::Lifecycle(l)));
@@ -887,10 +920,14 @@ fn overview_info_cards(ui: &mut egui::Ui, state: &mut DashboardState, action: &m
         info_row(ui, "Server port", &port.to_string());
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open Server Folder").clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if theme::action_button(ui, "overview-open-folder", "Open Server Folder", true)
+                .clicked()
+            {
                 *action = Some(Action::OpenFolder);
             }
-            if ui.button("Open Console →").clicked() {
+            if theme::action_button(ui, "overview-open-console", "Open Console →", true).clicked()
+            {
                 state.tab = Tab::Console;
             }
         });
@@ -934,10 +971,11 @@ fn confirm_modal(ui: &mut egui::Ui, state: &mut DashboardState, action: &mut Opt
         ui.label(kind.question());
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Confirm").clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if theme::action_button(ui, "confirm-modal-ok", "Confirm", true).clicked() {
                 confirmed = true;
             }
-            if ui.button("Cancel").clicked() {
+            if theme::action_button(ui, "confirm-modal-cancel", "Cancel", true).clicked() {
                 dismissed = true;
             }
         });
@@ -1015,12 +1053,15 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
     home.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, true, false, "Home & Projects")
     });
-    if home.hovered() {
+    let home_hover = theme::anim_bool(ui, "nav-home-hover", home.hovered(), theme::ANIM_HOVER);
+    if home_hover > 0.0 {
         ui.painter().rect_filled(
             home_rect,
             egui::CornerRadius::same(7),
-            theme::SURFACE.gamma_multiply(0.45),
+            theme::SURFACE.gamma_multiply(0.45 * home_hover),
         );
+    }
+    if home.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     ui.painter().text(
@@ -1028,11 +1069,7 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
         egui::Align2::LEFT_CENTER,
         "← Home & Projects",
         egui::FontId::proportional(12.5),
-        if home.hovered() {
-            theme::TEXT
-        } else {
-            theme::MUTED
-        },
+        theme::MUTED.lerp_to_gamma(theme::TEXT, home_hover),
     );
     if home.clicked() {
         go_home = true;
@@ -1055,25 +1092,25 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
                 egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
             });
 
-            if selected || response.hovered() {
-                let fill = if selected {
-                    theme::ACCENT.gamma_multiply(0.14)
-                } else {
-                    theme::SURFACE.gamma_multiply(0.45)
-                };
-                ui.painter()
-                    .rect_filled(rect, egui::CornerRadius::same(7), fill);
+            let hover_t =
+                theme::anim_bool(ui, ("nav-hover", label), response.hovered(), theme::ANIM_HOVER);
+            let sel_t = theme::anim_bool(ui, ("nav-selected", label), selected, theme::ANIM_SLIDE);
+            if hover_t > 0.0 || sel_t > 0.0 {
+                let fill = theme::SURFACE
+                    .gamma_multiply(0.45 * hover_t)
+                    .lerp_to_gamma(theme::ACCENT.gamma_multiply(0.14), sel_t);
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(7), fill);
             }
-            if selected {
-                let bar = egui::Rect::from_min_size(
-                    rect.left_top() + egui::vec2(0.0, 6.0),
-                    egui::vec2(3.0, rect.height() - 12.0),
+            if sel_t > 0.0 {
+                // The active bar grows from its centre as the tab lights up.
+                let bar = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 1.5, rect.center().y),
+                    egui::vec2(3.0, (rect.height() - 12.0) * sel_t),
                 );
-                ui.painter()
-                    .rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+                ui.painter().rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
             }
 
-            let color = if selected { theme::TEXT } else { theme::MUTED };
+            let color = theme::MUTED.lerp_to_gamma(theme::TEXT, sel_t);
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
                 egui::vec2(14.0, 14.0),
@@ -1089,7 +1126,7 @@ pub fn nav(ui: &mut egui::Ui, state: &mut DashboardState) -> bool {
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if response.clicked() {
+            if response.clicked() && state.tab != tab {
                 state.tab = tab;
             }
             ui.add_space(1.0);
@@ -1121,19 +1158,22 @@ pub fn players_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::refresh_button(
+                        ui,
+                        "players-refresh",
+                        "Refresh",
                         !state.lists_loading,
-                        egui::Button::new(RichText::new("⟳ Refresh").size(12.0))
-                            .corner_radius(egui::CornerRadius::same(8)),
                     )
                     .on_hover_text("Re-read online players, whitelist and bans")
                     .clicked()
-                {
-                    state.lists_loading = true;
-                    commands.push(EngineCmd::FetchLists);
-                }
-                theme::refresh_indicator(ui, state.lists_loading, "Refreshing…");
+                    {
+                        state.lists_loading = true;
+                        commands.push(EngineCmd::FetchLists);
+                    }
+                    theme::refresh_indicator(ui, state.lists_loading, "Refreshing…");
+                });
             });
             ui.add_space(8.0);
             super::rail::players_card(ui, state, engine_state, players, commands);
@@ -1149,12 +1189,14 @@ pub fn players_tab(
 /// colours and filters.
 fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         for filter in LogFilter::ALL {
             if ui
                 .selectable_label(
                     state.log_filter == filter,
                     RichText::new(filter.label()).size(12.0),
                 )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 state.log_filter = filter;
@@ -1167,7 +1209,12 @@ fn console_panel(ui: &mut egui::Ui, state: &mut DashboardState) {
                 .desired_width(170.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Clear").clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let clear = ui
+                .small_button("Clear")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            theme::hover_polish(ui, "console-clear", &clear, 6);
+            if clear.clicked() {
                 state.console.clear();
             }
             ui.checkbox(&mut state.auto_scroll, "Auto-scroll");

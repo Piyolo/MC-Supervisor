@@ -8,7 +8,7 @@
 //! Palette, spacing and card anatomy follow
 //! `mc_supervisor_projects_hub_workspace_prototype.html`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
@@ -58,6 +58,15 @@ pub const TEXT: Color32 = Color32::from_rgb(241, 245, 249);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 /// Tertiary text (paths, timestamps).
 pub const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
+
+/// Widest the Settings / Runtimes / Migration Assistant content column grows.
+/// Keeps those panes readable on 16:9 widescreens instead of stretching cards
+/// edge to edge and leaving a hollow right-hand side.
+const PANE_COLUMN_MAX_WIDTH: f32 = 940.0;
+/// Vertical gap between stacked cards inside those panes.
+const CARD_GAP: f32 = 14.0;
+/// Inner padding for pane cards.
+const CARD_PAD: i8 = 18;
 
 /// Fixed project-card height. Every line inside truncates instead of
 /// wrapping, so one number keeps the grid's rows aligned. Sized so the
@@ -329,8 +338,17 @@ pub enum Action {
 pub struct CreatePanel {
     pub open: bool,
     pub name: String,
-    /// Preset key written as the 64×64 `server-icon.png`.
+    /// Preset key written as the 64×64 `server-icon.png` (`custom` when a
+    /// picked PNG/JPG is in `custom_icon`).
     pub icon: String,
+    /// 64×64 RGBA `server-icon.png` bytes from the Custom... picker.
+    pub custom_icon: Option<Vec<u8>>,
+    /// 64×64 RGBA preview raster of the picked custom icon.
+    pub custom_preview: Option<Vec<u8>>,
+    /// Display name of the picked custom icon file.
+    pub custom_icon_name: String,
+    /// Inline decode error from the last Custom... pick.
+    pub custom_icon_error: String,
     /// Engine project the version list came from (normally `paper`).
     pub project: String,
     /// Selected Minecraft version ("" before the list arrives).
@@ -365,6 +383,10 @@ impl Default for CreatePanel {
             open: false,
             name: String::new(),
             icon: icons::DEFAULT_PRESET.to_string(),
+            custom_icon: None,
+            custom_preview: None,
+            custom_icon_name: String::new(),
+            custom_icon_error: String::new(),
             project: "paper".to_string(),
             mc: String::new(),
             port: 25565,
@@ -439,6 +461,36 @@ impl CreatePanel {
         versions::latest_stable(&self.builds).or_else(|| self.builds.first())
     }
 
+    /// Switch back to a built-in preset, dropping any custom icon selection,
+    /// preview, filename, and stale decode error.
+    pub fn select_preset(&mut self, key: &str) {
+        self.icon = key.to_string();
+        self.custom_icon = None;
+        self.custom_preview = None;
+        self.custom_icon_name.clear();
+        self.custom_icon_error.clear();
+    }
+
+    /// Decode/resize a picked image into the custom icon slot. A decode
+    /// failure surfaces inline and leaves the current selection untouched.
+    pub fn set_custom_icon(&mut self, path: &Path) -> Result<(), String> {
+        match icons::custom_icon(path) {
+            Ok(icon) => {
+                self.icon = "custom".to_string();
+                self.custom_icon = Some(icon.png);
+                self.custom_preview = Some(icon.rgba);
+                self.custom_icon_name = icon.name;
+                self.custom_icon_error.clear();
+                self.error.clear();
+                Ok(())
+            }
+            Err(err) => {
+                self.custom_icon_error = err.clone();
+                Err(err)
+            }
+        }
+    }
+
     /// Validate the form into a create request. Every problem surfaces at
     /// once (the [`CreateRequest::validate`] contract).
     pub fn request(
@@ -468,6 +520,11 @@ impl CreatePanel {
         let request = CreateRequest {
             name: self.name.trim().to_string(),
             icon: self.icon.clone(),
+            icon_png: if self.icon == "custom" {
+                self.custom_icon.clone()
+            } else {
+                None
+            },
             target: versions::Target {
                 project: self.project.clone(),
                 mc: self.mc.clone(),
@@ -505,6 +562,9 @@ pub struct MigrationPanel {
     /// An import job is in flight (the form locks).
     pub busy: bool,
     pub error: String,
+    /// Whether the inline manual-path input row is expanded under the drop
+    /// hero.
+    pub manual_open: bool,
 }
 
 impl Default for MigrationPanel {
@@ -517,6 +577,7 @@ impl Default for MigrationPanel {
             import: true,
             busy: false,
             error: String::new(),
+            manual_open: true,
         }
     }
 }
@@ -847,28 +908,38 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
         });
 
         let hovered = response.hovered();
-        if selected || hovered {
-            let fill = if selected {
-                TEAL.gamma_multiply(0.15)
-            } else {
-                CARD.gamma_multiply(0.75)
-            };
+        let hover_t = super::theme::anim_bool(
+            ui,
+            ("hub-nav-hover", tab.label()),
+            hovered,
+            super::theme::ANIM_HOVER,
+        );
+        let sel_t = super::theme::anim_bool(
+            ui,
+            ("hub-nav-selected", tab.label()),
+            selected,
+            super::theme::ANIM_SLIDE,
+        );
+        if hover_t > 0.0 || sel_t > 0.0 {
+            let fill = CARD
+                .gamma_multiply(0.75 * hover_t)
+                .lerp_to_gamma(TEAL.gamma_multiply(0.15), sel_t);
             ui.painter().rect_filled(rect, CornerRadius::same(0), fill);
         }
-        if selected {
+        if sel_t > 0.0 {
+            // The active bar grows from its centre as the tab lights up.
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.left_top(), egui::vec2(2.0, rect.height())),
+                egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 1.0, rect.center().y),
+                    egui::vec2(2.0, rect.height() * sel_t),
+                ),
                 CornerRadius::same(0),
                 TEAL,
             );
         }
-        let color = if selected {
-            Color32::from_rgb(45, 212, 191)
-        } else if hovered {
-            TEXT
-        } else {
-            TEXT_MUTED
-        };
+        let color = TEXT_MUTED
+            .lerp_to_gamma(TEXT, hover_t)
+            .lerp_to_gamma(Color32::from_rgb(45, 212, 191), sel_t);
         // 14×14 vector glyph, vertically centred in the row, then the label.
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
@@ -882,7 +953,7 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option
             egui::FontId::proportional(13.0),
             color,
         );
-        if response.clicked() {
+        if response.clicked() && tab != state.tab {
             action = Some(Action::SetTab(tab));
         }
     }
@@ -1097,6 +1168,7 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
                         .corner_radius(CornerRadius::same(10)),
                 )
                 .on_hover_text("Switch the active workspace root");
+            super::theme::hover_polish(ui, "hub-workspace-switcher", &ws_button, 10);
             if ws_button.clicked() {
                 state.ws_menu_open = !state.ws_menu_open;
                 state.new_workspace.clear();
@@ -1125,6 +1197,7 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
                 } else {
                     "Scan a folder and link or import it"
                 });
+            super::theme::hover_polish(ui, "hub-import-folder", &import, 10);
             if import.clicked() {
                 actions.push(Action::OpenImport);
             }
@@ -1148,6 +1221,7 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
                     .stroke(Stroke::new(1.0, EMERALD.gamma_multiply(0.5)))
                     .corner_radius(CornerRadius::same(10)),
             );
+            super::theme::hover_polish(ui, "hub-create-server", &create, 10);
             let clicked = create.clicked();
             create.on_hover_text(if cap {
                 cap_hint()
@@ -1160,17 +1234,13 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
 
             ui.add_space(8.0);
 
-            let refresh = ui
-                .add_enabled(
-                    !state.refreshing,
-                    egui::Button::new(RichText::new("⟳ Refresh").size(13.0).color(TEXT))
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0, CARD_BORDER))
-                        .corner_radius(CornerRadius::same(10)),
-                )
+            let refresh = hub_refresh_button(ui, "hub-header-refresh", "Refresh", !state.refreshing)
                 .on_hover_text("Re-scan projects, usage and the playit agent");
             if refresh.clicked() {
                 actions.push(Action::Refresh);
+            }
+            if state.refreshing {
+                ui.add_space(8.0);
             }
             super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
         });
@@ -1261,6 +1331,7 @@ fn workspace_menu(
                                 .fill(TEAL.gamma_multiply(0.25))
                                 .corner_radius(CornerRadius::same(8)),
                         );
+                        super::theme::hover_polish(ui, "hub-ws-create", &add, 8);
                         if (add.clicked() || enter) && typed {
                             actions.push(Action::CreateWorkspace(
                                 state.new_workspace.trim().to_string(),
@@ -1443,25 +1514,23 @@ fn confirm_modal(
             ui.add(egui::Label::new(RichText::new(&body).size(12.5).color(TEXT_MUTED)).wrap());
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(confirm_label).size(12.5).strong())
-                            .fill(Color32::from_rgb(120, 35, 35))
-                            .corner_radius(CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let confirm = ui.add(
+                    egui::Button::new(RichText::new(confirm_label).size(12.5).strong())
+                        .fill(Color32::from_rgb(120, 35, 35))
+                        .corner_radius(CornerRadius::same(8)),
+                );
+                super::theme::hover_polish(ui, "hub-confirm-ok", &confirm, 8);
+                if confirm.clicked() {
                     confirmed = true;
                 }
-                ui.add_space(8.0);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Cancel").size(12.5))
-                            .fill(CARD_HOVER)
-                            .corner_radius(CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
+                let cancel = ui.add(
+                    egui::Button::new(RichText::new("Cancel").size(12.5))
+                        .fill(CARD_HOVER)
+                        .corner_radius(CornerRadius::same(8)),
+                );
+                super::theme::hover_polish(ui, "hub-confirm-cancel", &cancel, 8);
+                if cancel.clicked() {
                     dismissed = true;
                 }
             });
@@ -1482,6 +1551,9 @@ fn confirm_modal(
 /// form. The submit travels as [`Action::Create`] and gets provisioned
 /// through the engine (`provision_server` + the verified install path).
 fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
+    const PANEL_PAD: i8 = 18;
+    const GROUP_PAD: i8 = 14;
+
     let mut close = false;
     let mut submit = false;
     let mut fetch_builds: Option<String> = None;
@@ -1498,12 +1570,17 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
     });
     let runtime_ready = state.create.runtimes_scanned && runtime_label.is_some();
 
+    let panel_outer = ui.available_width();
+    let panel_inner = (panel_outer - 2.0 * f32::from(PANEL_PAD)).max(120.0);
+
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, TEAL.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
+        .inner_margin(Margin::same(PANEL_PAD))
         .show(ui, |ui| {
+            ui.set_width(panel_inner);
+
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
@@ -1522,291 +1599,464 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("✕").size(12.5))
-                                .fill(CARD_HOVER)
-                                .corner_radius(CornerRadius::same(8)),
-                        )
-                        .clicked()
-                    {
+                    let close_button = ui.add(
+                        egui::Button::new(RichText::new("✕").size(12.5))
+                            .fill(CARD_HOVER)
+                            .corner_radius(CornerRadius::same(8)),
+                    );
+                    super::theme::hover_polish(ui, "hub-create-close", &close_button, 8);
+                    if close_button.clicked() {
                         close = true;
                     }
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             let busy = state.create.busy;
             let max_players_cap = state.limits.max_players_cap;
-            egui::Grid::new("create-server-form")
-                .num_columns(2)
-                .spacing([16.0, 10.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Server Name").size(12.5).color(TEXT_MUTED));
-                    ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut state.create.name)
-                            .hint_text("e.g. CreativeBuilders")
-                            .desired_width(280.0),
-                    );
-                    ui.end_row();
+            let group_w = panel_inner;
 
-                    ui.label(
-                        RichText::new("Managed Workspace Directory")
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                    );
-                    let dir = state.create.target_dir(&state.workspace);
-                    ui.label(
-                        RichText::new(win_path(&dir.display().to_string()))
-                            .size(11.5)
-                            .color(TEXT_DIM),
-                    );
-                    ui.end_row();
+            // 1. Identity & Engine -----------------------------------------
+            create_section(ui, group_w, GROUP_PAD, "Identity & Engine", |ui| {
+                ui.label(RichText::new("Server Name").size(11.5).color(TEXT_MUTED));
+                ui.add_space(4.0);
+                let name_w = ui.available_width();
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut state.create.name)
+                        .hint_text("e.g. CreativeBuilders")
+                        .desired_width(name_w),
+                );
+                ui.add_space(4.0);
+                let dir = state.create.target_dir(&state.workspace);
+                ui.label(
+                    RichText::new(format!("Target: {}", win_path(&dir.display().to_string())))
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(12.0);
 
-                    ui.label(
-                        RichText::new("Server Icon Preset")
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.horizontal(|ui| {
-                        for key in icons::PRESETS {
-                            let selected = state.create.icon == key;
-                            let (width, color) = if selected {
-                                (1.5, TEAL)
-                            } else {
-                                (1.0, CARD_BORDER)
-                            };
-                            let tile = egui::Frame::new()
-                                .stroke(Stroke::new(width, color))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(3))
-                                .show(ui, |ui| icons::tile(ui, key, 36.0));
-                            let picked = tile
-                                .response
-                                .interact(egui::Sense::click())
-                                .on_hover_text(key)
-                                .clicked();
-                            if picked && !busy {
-                                state.create.icon = key.to_string();
-                            }
-                        }
-                        ui.label(
-                            RichText::new("saved as 64×64 server-icon.png")
-                                .size(11.0)
-                                .color(TEXT_DIM),
+                ui.label(
+                    RichText::new("Server Icon Preset")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                let mut picked_custom = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for key in icons::PRESETS {
+                        let selected = state.create.icon == key;
+                        let response = icon_tile(
+                            ui,
+                            selected,
+                            ("hub-create-icon", key),
+                            |ui, inner| {
+                                icons::tile(ui, key, inner);
+                            },
                         );
-                    });
-                    ui.end_row();
+                        if response.on_hover_text(key).clicked() && !busy {
+                            state.create.select_preset(key);
+                        }
+                    }
 
-                    ui.label(
-                        RichText::new("Minecraft Version & Engine")
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.horizontal(|ui| {
-                        let selected_text = if state.create.mc.is_empty() {
-                            if state.create.versions_loading {
-                                "Loading version list…".to_string()
-                            } else {
-                                "—".to_string()
-                            }
-                        } else if state.create.builds_loading {
-                            format!("Paper {} (loading builds…)", state.create.mc)
-                        } else {
-                            match state.create.resolved_build() {
-                                Some(build) => {
-                                    format!("Paper {} (build {})", state.create.mc, build.id)
+                    if let Some(preview) = state.create.custom_preview.clone() {
+                        let selected = state.create.icon == "custom";
+                        let response = icon_tile(
+                            ui,
+                            selected,
+                            "hub-create-icon-custom-preview",
+                            |ui, inner| {
+                                icons::custom_tile(ui, &preview, inner);
+                            },
+                        );
+                        if response
+                            .on_hover_text("Custom icon — click Custom... to replace")
+                            .clicked()
+                            && !busy
+                        {
+                            picked_custom = true;
+                        }
+                    }
+
+                    let response = icon_tile(
+                        ui,
+                        false,
+                        "hub-create-icon-custom",
+                        |ui, inner| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(inner, inner),
+                                egui::Sense::hover(),
+                            );
+                            let color = TEXT_MUTED;
+                            let mut font_size = 10.0f32;
+                            let galley = loop {
+                                let galley = ui.painter().layout_no_wrap(
+                                    "Custom...".to_string(),
+                                    egui::FontId::proportional(font_size),
+                                    color,
+                                );
+                                if galley.size().x <= inner - 1.0 || font_size <= 7.0 {
+                                    break galley;
                                 }
-                                None => format!("Paper {}", state.create.mc),
+                                font_size -= 0.25;
+                            };
+                            ui.painter().galley(
+                                rect.center() - galley.size() / 2.0,
+                                galley,
+                                color,
+                            );
+                        },
+                    );
+                    if response
+                        .on_hover_text("Pick a PNG or JPG — saved as 64×64 server-icon.png")
+                        .clicked()
+                        && !busy
+                    {
+                        picked_custom = true;
+                    }
+
+                    let custom_active =
+                        state.create.icon == "custom" && state.create.custom_preview.is_some();
+                    let (caption, color, full_caption) = if custom_active {
+                        let shown = format!(
+                            "✓ Custom icon loaded ({} · saved as 64×64 server-icon.png)",
+                            truncate_icon_filename(&state.create.custom_icon_name, 20)
+                        );
+                        let full = format!(
+                            "✓ Custom icon loaded ({} · saved as 64×64 server-icon.png)",
+                            state.create.custom_icon_name
+                        );
+                        (shown, EMERALD, Some(full))
+                    } else {
+                        (
+                            "saved as 64×64 server-icon.png".to_string(),
+                            TEXT_DIM,
+                            None,
+                        )
+                    };
+                    let remaining = (ui.available_width() - 4.0).max(0.0);
+                    if remaining > 20.0 {
+                        let response = ui.add_sized(
+                            [remaining, 18.0],
+                            egui::Label::new(RichText::new(caption).size(11.0).color(color))
+                                .truncate(),
+                        );
+                        if let Some(full) = full_caption {
+                            response.on_hover_text(full);
+                        }
+                    }
+                });
+                if !state.create.custom_icon_error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Custom icon failed: {}",
+                            state.create.custom_icon_error
+                        ))
+                        .size(11.0)
+                        .color(AMBER),
+                    );
+                }
+                if picked_custom {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Image", &["png", "jpg", "jpeg"])
+                        .pick_file()
+                    {
+                        let _ = state.create.set_custom_icon(&path);
+                    }
+                }
+                ui.add_space(12.0);
+
+                ui.label(
+                    RichText::new("Minecraft Version & Engine")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let selected_text = if state.create.mc.is_empty() {
+                        if state.create.versions_loading {
+                            "Loading version list…".to_string()
+                        } else {
+                            "—".to_string()
+                        }
+                    } else if state.create.builds_loading {
+                        format!("Paper {} (loading builds…)", state.create.mc)
+                    } else {
+                        match state.create.resolved_build() {
+                            Some(build) => {
+                                format!("Paper {} (build {})", state.create.mc, build.id)
                             }
-                        };
+                            None => format!("Paper {}", state.create.mc),
+                        }
+                    };
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt("create-mc-version")
+                            .selected_text(selected_text)
+                            .width(250.0)
+                            .show_ui(ui, |ui| {
+                                for group in &state.create.versions {
+                                    for version in &group.versions {
+                                        ui.selectable_value(
+                                            &mut state.create.mc,
+                                            version.clone(),
+                                            format!("Paper {version}"),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+                    if state
+                        .create
+                        .versions
+                        .iter()
+                        .any(|g| g.versions.iter().any(|v| v == &state.create.mc))
+                        && !state.create.builds_mc.is_empty()
+                        && state.create.builds_mc != state.create.mc
+                    {
+                        fetch_builds = state.create.request_builds();
+                    }
+
+                    if !state.create.runtimes_scanned {
+                        // The JDK probe runs on the worker; keep the badge
+                        // honest with a spinner while it lands.
+                        ui.spinner();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                    let (badge, fg, fill, border) = if !state.create.runtimes_scanned {
+                        (
+                            format!("Java {required} · checking installed JDKs…"),
+                            TEXT_MUTED,
+                            WELL,
+                            CARD_BORDER,
+                        )
+                    } else if let Some(label) = &runtime_label {
+                        (
+                            format!("Java {required} · ✓ Ready — {label}"),
+                            EMERALD,
+                            Color32::from_rgb(6, 46, 34),
+                            Color32::from_rgb(16, 110, 78),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Java {required} · ✗ not installed — Java {required} required"
+                            ),
+                            AMBER,
+                            WELL,
+                            AMBER.gamma_multiply(0.45),
+                        )
+                    };
+                    pill(ui, &badge, fg, fill, border);
+                });
+                if state.create.runtimes_scanned && !runtime_ready {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let download = ui.add_enabled(
+                            !busy,
+                            egui::Button::new(
+                                RichText::new(format!("Download Java {required}")).size(11.5),
+                            )
+                            .corner_radius(CornerRadius::same(8)),
+                        );
+                        super::theme::hover_polish(
+                            ui,
+                            ("hub-create-download-jdk", required),
+                            &download,
+                            8,
+                        );
+                        if download.clicked() {
+                            actions.push(Action::DownloadJdk(required));
+                        }
+                        let runtimes = ui.add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new("Java Runtimes").size(11.5))
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                        super::theme::hover_polish(ui, "hub-create-runtimes", &runtimes, 8);
+                        if runtimes.clicked() {
+                            actions.push(Action::SetTab(HubTab::Runtimes));
+                        }
+                    });
+                }
+            });
+            ui.add_space(12.0);
+
+            // 2. Gameplay & Network ----------------------------------------
+            create_section(ui, group_w, GROUP_PAD, "Gameplay & Network", |ui| {
+                let gap = 16.0;
+                let cell_w = ((ui.available_width() - gap) / 2.0).floor().max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    gameplay_field(ui, cell_w, "Gamemode", |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
-                            egui::ComboBox::from_id_salt("create-mc-version")
-                                .selected_text(selected_text)
-                                .width(250.0)
+                            egui::ComboBox::from_id_salt("create-gamemode")
+                                .selected_text(match state.create.gamemode.as_str() {
+                                    "creative" => "Creative",
+                                    "adventure" => "Adventure",
+                                    _ => "Survival",
+                                })
+                                .width(cell_w)
                                 .show_ui(ui, |ui| {
-                                    for group in &state.create.versions {
-                                        for version in &group.versions {
-                                            ui.selectable_value(
-                                                &mut state.create.mc,
-                                                version.clone(),
-                                                format!("Paper {version}"),
-                                            );
-                                        }
+                                    for (value, label) in [
+                                        ("survival", "Survival"),
+                                        ("creative", "Creative"),
+                                        ("adventure", "Adventure"),
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut state.create.gamemode,
+                                            value.to_string(),
+                                            label,
+                                        );
                                     }
                                 });
                         });
-                        if state
-                            .create
-                            .versions
-                            .iter()
-                            .any(|g| g.versions.iter().any(|v| v == &state.create.mc))
-                            && !state.create.builds_mc.is_empty()
-                            && state.create.builds_mc != state.create.mc
-                        {
-                            fetch_builds = state.create.request_builds();
-                        }
                     });
-                    ui.end_row();
+                    gameplay_field(ui, cell_w, "Difficulty", |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("create-difficulty")
+                                .selected_text(match state.create.difficulty.as_str() {
+                                    "peaceful" => "Peaceful",
+                                    "easy" => "Easy",
+                                    "hard" => "Hard",
+                                    _ => "Normal",
+                                })
+                                .width(cell_w)
+                                .show_ui(ui, |ui| {
+                                    for (value, label) in [
+                                        ("peaceful", "Peaceful"),
+                                        ("easy", "Easy"),
+                                        ("normal", "Normal"),
+                                        ("hard", "Hard"),
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut state.create.difficulty,
+                                            value.to_string(),
+                                            label,
+                                        );
+                                    }
+                                });
+                        });
+                    });
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    gameplay_field(ui, cell_w, "Server Port", |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.add_sized(
+                                [cell_w, 27.0],
+                                egui::DragValue::new(&mut state.create.port).range(1..=65535),
+                            );
+                        });
+                    });
+                    gameplay_field(ui, cell_w, "Max Players", |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.add_sized(
+                                [cell_w, 27.0],
+                                egui::DragValue::new(&mut state.create.max_players)
+                                    .range(1..=max_players_cap),
+                            );
+                        });
+                    });
+                });
+            });
+            ui.add_space(12.0);
 
-                    ui.label(
-                        RichText::new("Required Runtime")
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                    );
-                    let (verdict, color) = if !state.create.runtimes_scanned {
-                        ("checking installed JDKs…".to_string(), TEXT_MUTED)
-                    } else if let Some(label) = &runtime_label {
-                        (format!("✓ Ready — {label}"), EMERALD)
+            // 3. Connectivity & Legal --------------------------------------
+            create_section(ui, group_w, GROUP_PAD, "Connectivity & Legal", |ui| {
+                toggle_row(
+                    ui,
+                    !busy,
+                    "hub-create-online-mode",
+                    &mut state.create.online_mode,
+                    "Online Mode (Mojang Auth)",
+                    "Disable this if you or your friends are playing on a cracked / offline \
+                     Minecraft launcher.",
+                );
+                ui.add_space(10.0);
+                toggle_row(
+                    ui,
+                    !busy,
+                    "hub-create-playit",
+                    &mut state.create.playit,
+                    "Auto-Link Playit.gg Tunnel",
+                    "Automatically starts the shared <workspace>\\tools\\playit.exe tunnel so \
+                     friends can join over the internet.",
+                );
+            });
+            ui.add_space(12.0);
+
+            let eula = state.create.eula;
+            let eula_outer = group_w;
+            Frame::new()
+                .fill(WELL)
+                .stroke(Stroke::new(
+                    1.0,
+                    if eula {
+                        EMERALD.gamma_multiply(0.55)
                     } else {
-                        (
-                            format!("✗ not installed — Java {required} required"),
-                            AMBER,
-                        )
-                    };
+                        CARD_BORDER
+                    },
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width((eula_outer - 24.0 - 2.0).max(120.0));
                     ui.horizontal(|ui| {
-                        if !state.create.runtimes_scanned {
-                            // The JDK probe runs on the worker; keep the
-                            // badge honest with a spinner while it lands.
-                            ui.spinner();
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(16));
-                        }
-                        ui.label(
-                            RichText::new(format!("Java {required}"))
-                                .size(12.0)
-                                .strong()
-                                .color(TEXT),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_enabled(
+                            !busy,
+                            egui::Checkbox::new(
+                                &mut state.create.eula,
+                                RichText::new("I agree to the Minecraft EULA")
+                                    .size(12.5)
+                                    .strong(),
+                            ),
                         );
-                        ui.label(RichText::new(verdict).size(12.0).color(color));
-                        if state.create.runtimes_scanned && !runtime_ready {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Download Java {required}"))
-                                            .size(11.5),
-                                    )
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(Action::DownloadJdk(required));
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Java Runtimes").size(11.5),
-                                    )
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(Action::SetTab(HubTab::Runtimes));
-                            }
+                        let link = ui
+                            .add(
+                                egui::Link::new(
+                                    RichText::new("aka.ms/MinecraftEULA")
+                                        .size(11.5)
+                                        .color(TEAL)
+                                        .underline(),
+                                ),
+                            )
+                            .on_hover_text("Open the Minecraft EULA in your browser");
+                        if link.clicked() {
+                            actions.push(Action::OpenUrl(
+                                "https://aka.ms/MinecraftEULA".to_string(),
+                            ));
                         }
                     });
-                    ui.end_row();
-
-                    ui.label(RichText::new("Server Port").size(12.5).color(TEXT_MUTED));
-                    ui.add_enabled(
-                        !busy,
-                        egui::DragValue::new(&mut state.create.port).range(1..=65535),
-                    );
-                    ui.end_row();
-
-                    ui.label(RichText::new("Gamemode").size(12.5).color(TEXT_MUTED));
-                    ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::from_id_salt("create-gamemode")
-                            .selected_text(match state.create.gamemode.as_str() {
-                                "creative" => "Creative",
-                                "adventure" => "Adventure",
-                                _ => "Survival",
-                            })
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                for (value, label) in [
-                                    ("survival", "Survival"),
-                                    ("creative", "Creative"),
-                                    ("adventure", "Adventure"),
-                                ] {
-                                    ui.selectable_value(
-                                        &mut state.create.gamemode,
-                                        value.to_string(),
-                                        label,
-                                    );
-                                }
-                            });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Required to generate eula=true and boot the PaperMC \
+                                     server.",
+                                )
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                            )
+                            .wrap(),
+                        );
                     });
-                    ui.end_row();
-
-                    ui.label(RichText::new("Difficulty").size(12.5).color(TEXT_MUTED));
-                    ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::from_id_salt("create-difficulty")
-                            .selected_text(match state.create.difficulty.as_str() {
-                                "peaceful" => "Peaceful",
-                                "easy" => "Easy",
-                                "hard" => "Hard",
-                                _ => "Normal",
-                            })
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                for (value, label) in [
-                                    ("peaceful", "Peaceful"),
-                                    ("easy", "Easy"),
-                                    ("normal", "Normal"),
-                                    ("hard", "Hard"),
-                                ] {
-                                    ui.selectable_value(
-                                        &mut state.create.difficulty,
-                                        value.to_string(),
-                                        label,
-                                    );
-                                }
-                            });
-                    });
-                    ui.end_row();
-
-                    ui.label(RichText::new("Max Players").size(12.5).color(TEXT_MUTED));
-                    ui.add_enabled(
-                        !busy,
-                        egui::DragValue::new(&mut state.create.max_players)
-                            .range(1..=max_players_cap),
-                    );
-                    ui.end_row();
                 });
 
-            ui.add_space(8.0);
-            option_row(
-                ui,
-                !busy,
-                &mut state.create.online_mode,
-                "Online Mode (Mojang Auth)",
-                "Disable this if you or your friends are playing on a cracked / offline \
-                 Minecraft launcher.",
-            );
-            option_row(
-                ui,
-                !busy,
-                &mut state.create.playit,
-                "Auto-Link Playit.gg Tunnel",
-                "Automatically starts the shared <workspace>\\tools\\playit.exe tunnel so \
-                 friends can join over the internet.",
-            );
-            option_row(
-                ui,
-                !busy,
-                &mut state.create.eula,
-                "I agree to the Minecraft EULA (aka.ms/MinecraftEULA)",
-                "Required to generate eula=true and boot the PaperMC server.",
-            );
-
             if !state.create.error.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.colored_label(ui.visuals().error_fg_color, &state.create.error);
             }
             if busy {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let (text, fraction) = match state.create.progress {
                     Some((done, Some(total))) if total > 0 => (
                         format!(
@@ -1825,23 +2075,35 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     .request_repaint_after(std::time::Duration::from_millis(16));
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_create = !busy && runtime_ready && state.create.eula;
+                    let disabled_hint = if !state.create.eula {
+                        "Accept the Minecraft EULA to create this server".to_string()
+                    } else if busy {
+                        "Creating server…".to_string()
+                    } else if !state.create.runtimes_scanned {
+                        "Checking installed Java…".to_string()
+                    } else {
+                        format!("Install Java {required} first")
+                    };
                     let create = ui
                         .add_enabled(
-                            !busy && runtime_ready,
+                            can_create,
                             egui::Button::new(
                                 RichText::new("Create & Open Server").size(13.0).strong(),
                             )
-                            .fill(EMERALD)
+                            .fill(if can_create {
+                                EMERALD
+                            } else {
+                                EMERALD.gamma_multiply(0.35)
+                            })
                             .corner_radius(CornerRadius::same(10)),
                         )
-                        .on_disabled_hover_text(if !state.create.runtimes_scanned {
-                            "Checking installed Java…".to_string()
-                        } else {
-                            format!("Install Java {required} first")
-                        });
+                        .on_disabled_hover_text(disabled_hint);
+                    super::theme::hover_polish(ui, "hub-create-submit", &create, 10);
                     if create.clicked() {
                         submit = true;
                     }
@@ -1852,6 +2114,7 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                             .fill(CARD_HOVER)
                             .corner_radius(CornerRadius::same(8)),
                     );
+                    super::theme::hover_polish(ui, "hub-create-cancel", &cancel, 8);
                     if cancel.clicked() {
                         close = true;
                     }
@@ -1879,23 +2142,80 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
     }
 }
 
-/// One stacked option row of the create form: the checkbox with its title,
-/// and a concise one-line description directly underneath (indented to sit
-/// under the title, past the checkbox box). Replaces the old cramped
-/// horizontal checkbox row with its single combined wall of helper text.
-fn option_row(ui: &mut egui::Ui, enabled: bool, value: &mut bool, title: &str, description: &str) {
+/// One rounded sub-panel grouping a section of the Create form.
+fn create_section(
+    ui: &mut egui::Ui,
+    width: f32,
+    pad: i8,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(pad))
+        .show(ui, |ui| {
+            ui.set_width((width - 2.0 * f32::from(pad) - 2.0).max(120.0));
+            ui.label(RichText::new(title).size(11.0).strong().color(TEAL));
+            ui.add_space(8.0);
+            body(ui);
+        });
+}
+
+/// One labeled cell of the Gameplay & Network grid.
+fn gameplay_field(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     ui.vertical(|ui| {
-        ui.add_enabled(
-            enabled,
-            egui::Checkbox::new(value, RichText::new(title).size(12.5)),
-        );
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.add_space(22.0);
-            ui.add(egui::Label::new(RichText::new(description).size(11.0).color(TEXT_DIM)).wrap());
+        ui.set_width(width);
+        ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
+        ui.add_space(3.0);
+        add(ui);
+    });
+}
+
+/// A tight settings row: title + subtitle stacked on the left with an animated
+/// toggle pill right-aligned.
+fn toggle_row(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    id_salt: &'static str,
+    value: &mut bool,
+    title: &str,
+    subtitle: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let toggle_w = 110.0;
+        let text_w = (ui.available_width() - toggle_w - 12.0).max(120.0);
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            ui.label(
+                RichText::new(title)
+                    .size(12.5)
+                    .strong()
+                    .color(if enabled { TEXT } else { TEXT_DIM }),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(RichText::new(subtitle).size(11.0).color(TEXT_DIM)).wrap(),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let response = ui
+                .add_enabled_ui(enabled, |ui| {
+                    super::theme::toggle_switch(ui, ("hub-create-toggle", id_salt), *value)
+                })
+                .inner;
+            if response.clicked() {
+                *value = !*value;
+            }
         });
     });
-    ui.add_space(8.0);
 }
 
 /// The card grid: the dashed create tile first, then every matching card.
@@ -1967,6 +2287,7 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action
                             })
                             .corner_radius(CornerRadius::same(10)),
                     );
+                    super::theme::hover_polish(ui, "hub-empty-create", &create, 10);
                     if cap {
                         create.on_hover_text(cap_hint());
                     } else if create.clicked() {
@@ -1986,14 +2307,13 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action
                             .color(TEXT_MUTED),
                     );
                     ui.add_space(16.0);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Clear search").size(13.0))
-                                .fill(CARD_HOVER)
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .clicked()
-                    {
+                    let clear_search = ui.add(
+                        egui::Button::new(RichText::new("Clear search").size(13.0))
+                            .fill(CARD_HOVER)
+                            .corner_radius(CornerRadius::same(10)),
+                    );
+                    super::theme::hover_polish(ui, "hub-clear-search", &clear_search, 10);
+                    if clear_search.clicked() {
                         state.search.clear();
                     }
                 }
@@ -2012,16 +2332,14 @@ fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
     );
     let painter = ui.painter_at(rect);
 
-    let fill = if response.hovered() && enabled {
-        CARD_HOVER
-    } else {
-        CARD
-    };
-    let border = if response.hovered() && enabled {
-        TEAL
-    } else {
-        Color32::from_rgb(42, 55, 74)
-    };
+    let hover_t = super::theme::anim_bool(
+        ui,
+        "hub-create-tile",
+        response.hovered() && enabled,
+        super::theme::ANIM_HOVER,
+    );
+    let fill = CARD.lerp_to_gamma(CARD_HOVER, hover_t);
+    let border = Color32::from_rgb(42, 55, 74).lerp_to_gamma(TEAL, hover_t);
     painter.rect_filled(rect, CornerRadius::same(16), fill);
     // Dashed border tracing the same rounded shape as the fill.
     dashed_border(&painter, rect, 16.0, border, 7.0, 5.0);
@@ -2097,6 +2415,7 @@ fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
             .stroke(Stroke::new(1.0, Color32::from_rgb(47, 61, 82)))
             .corner_radius(CornerRadius::same(10)),
     );
+    super::theme::hover_polish(&body, "hub-start-setup", &button, 10);
     let clicked = button.clicked();
     button.on_hover_text(if enabled {
         "Open the Create Server panel"
@@ -2135,18 +2454,20 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
         egui::vec2(ui.available_width(), CARD_HEIGHT),
         egui::Sense::click(),
     );
+    let hover_t = super::theme::anim_bool(
+        ui,
+        ("hub-card-hover", &card.slug),
+        response.hovered() && !focused,
+        super::theme::ANIM_HOVER,
+    );
     let stroke = if focused {
         Stroke::new(1.5, TEAL)
     } else if online {
         Stroke::new(1.0, EMERALD.gamma_multiply(0.45))
     } else {
-        Stroke::new(1.0, CARD_BORDER)
+        Stroke::new(1.0, CARD_BORDER.lerp_to_gamma(CARD_BORDER_HOVER, hover_t))
     };
-    let fill = if response.hovered() && !focused {
-        CARD_HOVER
-    } else {
-        CARD
-    };
+    let fill = CARD.lerp_to_gamma(CARD_HOVER, hover_t);
     ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
     ui.painter().rect_stroke(
         rect,
@@ -2174,12 +2495,13 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
         icons::tile(ui, &card.icon, 44.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if online {
-                pill(
+                pill_dot(
                     ui,
-                    &format!("● {}", card.state.as_str()),
+                    card.state.as_str(),
                     EMERALD,
                     EMERALD.gamma_multiply(0.12),
                     EMERALD.gamma_multiply(0.35),
+                    matches!(card.state, ServerState::Starting | ServerState::Online),
                 );
                 pill(
                     ui,
@@ -2305,6 +2627,7 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
             ))
             .corner_radius(CornerRadius::same(10)),
     );
+    super::theme::hover_polish(ui, ("hub-open-dashboard", &card.slug), &open, 10);
     if open.clicked() {
         actions.push(Action::Open(card.slug.clone()));
     }
@@ -2318,6 +2641,7 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
                 .corner_radius(CornerRadius::same(10)),
         )
         .on_hover_text("Server actions");
+    super::theme::hover_polish(ui, ("hub-card-menu", &card.slug), &menu, 10);
     card_menu(ui, &menu, card, state, actions);
 
     // A click anywhere on the card body focuses that server; the footer
@@ -2444,6 +2768,86 @@ fn pane_title(ui: &mut egui::Ui, tab: HubTab) {
     ui.add_space(20.0);
 }
 
+/// Standard hub Refresh/Scan toolbar button: refresh glyph, hub card surface,
+/// hairline border, radius 10, pointer cursor and hover polish.
+fn hub_refresh_button(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(format!("⟳ {label}")).size(12.5).color(TEXT))
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(CornerRadius::same(10)),
+    );
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    super::theme::hover_polish(ui, id, &response, 10);
+    response
+}
+
+/// Consistent hub empty-state card: accent glyph, strong title, muted
+/// subtitle, centered in a 14px card with shared CARD_PAD padding.
+fn hub_empty_state(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: icons::NavIcon,
+    title: &str,
+    subtitle: &str,
+) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PAD))
+        .show(ui, |ui| {
+            ui.set_width(card_inner_width(width));
+            ui.set_min_height(160.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                icons::nav(ui.painter(), rect, icon, TEAL);
+                ui.add_space(10.0);
+                ui.label(RichText::new(title).size(14.0).strong().color(TEXT));
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).size(12.0).color(TEXT_MUTED)).wrap(),
+                );
+            });
+        });
+}
+
+/// Width left inside a card after its padding and 1px hairline.
+fn card_inner_width(width: f32) -> f32 {
+    (width - 2.0 * f32::from(CARD_PAD) - 2.0).max(120.0)
+}
+
+/// Center a content column capped at [`PANE_COLUMN_MAX_WIDTH`] inside the
+/// scrollable pane, so narrow windows fill the pane while wide windows keep
+/// the cards in one tidy column.
+fn pane_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let width = avail.min(PANE_COLUMN_MAX_WIDTH);
+    let side = ((avail - width) * 0.5).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if side > 0.0 {
+            ui.add_space(side);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            add(ui);
+        });
+    });
+}
+
 /// A titled pane section card (the Migration pane's numbered steps, the
 /// Settings pane's blocks). `width` is the shared outer column width, so
 /// every card in every pane ends on the same right-hand edge.
@@ -2452,15 +2856,83 @@ fn section(ui: &mut egui::Ui, width: f32, title: &str, body: impl FnOnce(&mut eg
         .fill(CARD)
         .stroke(Stroke::new(1.0, CARD_BORDER))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(20))
+        .inner_margin(Margin::same(CARD_PAD))
         .show(ui, |ui| {
-            // 20px margins each side + the 1px hairline.
-            ui.set_width((width - 42.0).max(160.0));
+            ui.set_width(card_inner_width(width));
             ui.label(RichText::new(title).size(13.0).strong().color(TEXT));
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             body(ui);
         });
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
+}
+
+/// Active drag-over state for step 1: the picker card becomes a dashed,
+/// accent-tinted drop target with a folder glyph and a centered call to
+/// action (amber when the workspace cap gates the import). `tint` fades
+/// the highlight in as the drag settles over the window (0..1).
+fn drop_zone_section(ui: &mut egui::Ui, width: f32, capped: bool, tint: f32) {
+    let accent = if capped { AMBER } else { TEAL };
+    let response = Frame::new()
+        .fill(CARD.lerp_to_gamma(accent, 0.13 * tint))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PAD))
+        .show(ui, |ui| {
+            ui.set_width(card_inner_width(width));
+            ui.label(
+                RichText::new("1. Select or Test an Existing Server Folder")
+                    .size(13.0)
+                    .strong()
+                    .color(accent),
+            );
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                icons::nav(
+                    ui.painter(),
+                    icon_rect,
+                    icons::NavIcon::ImportFolder,
+                    accent,
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Drop server folder here")
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                let hint = if capped {
+                    "Workspace limit reached — release to test-scan, then unlink or remove the current server to import"
+                } else {
+                    "Release to scan this folder"
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(hint).size(12.5).color(if capped {
+                            Color32::from_rgb(253, 230, 138)
+                        } else {
+                            TEXT_MUTED
+                        }),
+                    )
+                    .wrap()
+                    .halign(egui::Align::Center),
+                );
+            });
+            ui.add_space(8.0);
+        })
+        .response;
+
+    dashed_border(
+        ui.painter(),
+        response.rect.shrink(1.0),
+        14.0,
+        accent.gamma_multiply(0.35 + 0.65 * tint),
+        8.0,
+        5.0,
+    );
+    ui.add_space(CARD_GAP);
 }
 
 /// One labelled fact inside the fingerprint grid. `width` is the card's
@@ -2569,6 +3041,264 @@ fn error_box(ui: &mut egui::Ui, message: &str) {
 // Migration Assistant
 // ---------------------------------------------------------------------------
 
+/// Apply a dropped item to the Migration Assistant. A directory scans
+/// immediately (even at the cap, so the folder can still be test-scanned;
+/// committing the import stays gated by the cap); anything else becomes an
+/// inline warning instead of a silent no-op.
+fn accept_drop(
+    path: Option<PathBuf>,
+    migration: &mut MigrationPanel,
+    busy: bool,
+) -> Option<Action> {
+    if busy {
+        return None;
+    }
+    match path {
+        Some(path) if path.is_dir() => {
+            migration.path = path.to_string_lossy().into_owned();
+            migration.scan = None;
+            migration.scanning = true;
+            migration.error.clear();
+            Some(Action::ScanFolder(migration.path.trim().to_string()))
+        }
+        _ => {
+            migration.scan = None;
+            migration.scanning = false;
+            migration.error = "Please drop a server folder, not an individual file".to_string();
+            None
+        }
+    }
+}
+
+/// Step 1 of Migration Assistant: a spacious dashed drop hero with a centered
+/// Browse Folder action, plus a collapsible inline manual path + Scan Folder
+/// row for people who already know the folder path.
+fn migration_picker_section(
+    ui: &mut egui::Ui,
+    width: f32,
+    migration: &mut MigrationPanel,
+    capped: bool,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    let input_on = !busy && !capped;
+    let cap_why = cap_hint();
+    let accent = if capped { AMBER } else { TEAL };
+
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PAD))
+        .show(ui, |ui| {
+            ui.set_width(card_inner_width(width));
+            ui.label(
+                RichText::new("1. Select or Test an Existing Server Folder")
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.add_space(10.0);
+
+            let hero = Frame::new()
+                .fill(WELL)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                        icons::nav(
+                            ui.painter(),
+                            icon_rect,
+                            icons::NavIcon::ImportFolder,
+                            accent,
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Drag & drop an existing Minecraft server folder here",
+                                )
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT),
+                            )
+                            .wrap()
+                            .halign(egui::Align::Center),
+                        );
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "We'll scan it for worlds, plugins, Java and server.properties.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap()
+                            .halign(egui::Align::Center),
+                        );
+                        ui.add_space(12.0);
+                        let browse = ui
+                            .add_enabled(
+                                input_on,
+                                egui::Button::new(
+                                    RichText::new("Browse Folder…")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if input_on { TEXT } else { TEXT_DIM }),
+                                )
+                                .fill(if input_on { TEAL } else { CARD_HOVER })
+                                .stroke(if input_on {
+                                    Stroke::NONE
+                                } else {
+                                    Stroke::new(1.0, CARD_BORDER)
+                                })
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text(if capped {
+                                cap_why
+                            } else {
+                                "Pick a server folder to scan"
+                            });
+                        super::theme::hover_polish(ui, "hub-browse-folder", &browse, 10);
+                        if browse.clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                migration.path = folder.to_string_lossy().into_owned();
+                                migration.scan = None;
+                                migration.error.clear();
+                                migration.scanning = true;
+                                actions.push(Action::ScanFolder(
+                                    migration.path.trim().to_string(),
+                                ));
+                            }
+                        }
+                    });
+                });
+            dashed_border(
+                ui.painter(),
+                hero.response.rect.shrink(1.0),
+                12.0,
+                accent.gamma_multiply(0.55),
+                7.0,
+                5.0,
+            );
+
+            ui.add_space(10.0);
+            // The manual row mounts only while open — closing snaps so the
+            // inline Scan Folder action disappears at once — while opening
+            // reveals it: the row grows from zero to full height over
+            // `ANIM_REVEAL`. The ramp ticks every frame (both branches) so
+            // it always continues from where it stopped.
+            let reveal = super::theme::anim_bool(
+                ui,
+                "hub-migration-manual",
+                migration.manual_open,
+                super::theme::ANIM_REVEAL,
+            );
+            ui.horizontal(|ui| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    if migration.manual_open { "▾" } else { "▸" },
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::new(11.5, egui::FontFamily::Monospace),
+                        color: TEXT_MUTED,
+                        valign: egui::Align::Center,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    if migration.manual_open {
+                        " Hide manual path"
+                    } else {
+                        " Enter path manually"
+                    },
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.5),
+                        color: TEXT,
+                        valign: egui::Align::Center,
+                        ..Default::default()
+                    },
+                );
+                let toggle = ui
+                    .add(
+                        egui::Button::new(job)
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                super::theme::hover_polish(ui, "hub-migration-toggle", &toggle, 8);
+                if toggle.clicked() {
+                    migration.manual_open = !migration.manual_open;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    super::theme::refresh_indicator(ui, migration.scanning, "Scanning folder…");
+                });
+            });
+            if migration.manual_open {
+                ui.add_space(8.0);
+                // 32px clears the row's natural height (the TextEdit and
+                // the Scan Folder button are ~27px with the themed padding);
+                // the content keeps that height while the slot clips it.
+                const MANUAL_H: f32 = 32.0;
+                let shown = MANUAL_H * reveal;
+                let (slot_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), shown),
+                    egui::Sense::hover(),
+                );
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_size(
+                            slot_rect.min,
+                            egui::vec2(slot_rect.width(), MANUAL_H),
+                        ))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                row.set_clip_rect(row.clip_rect().intersect(egui::Rect::from_min_size(
+                    slot_rect.min,
+                    egui::vec2(slot_rect.width(), shown),
+                )));
+                row.horizontal(|ui| {
+                    let field_w = (ui.available_width() - 108.0).max(140.0);
+                    let input = ui.add_enabled_ui(input_on, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut migration.path)
+                                .hint_text("C:\\Servers\\MyOldServer")
+                                .desired_width(field_w),
+                        )
+                    });
+                    if capped {
+                        input.response.on_hover_text(cap_why);
+                    }
+                    ui.add_space(8.0);
+                    let scan_ready = input_on && !migration.path.trim().is_empty();
+                    let scan = ui
+                        .add_enabled(
+                            scan_ready,
+                            egui::Button::new(RichText::new("Scan Folder").size(12.0))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text(if capped {
+                            cap_why
+                        } else {
+                            "Fingerprint the folder's server artifacts"
+                        });
+                    if scan.clicked() {
+                        migration.scanning = true;
+                        migration.error.clear();
+                        actions.push(Action::ScanFolder(migration.path.trim().to_string()));
+                    }
+                });
+            }
+        });
+    ui.add_space(CARD_GAP);
+}
+
 /// The Migration Assistant: folder picker (typed, Browse…, or dropped),
 /// fingerprint summary, strategy cards, submit. Scans and imports leave as
 /// [`Action`]s; results come back into [`MigrationPanel`].
@@ -2581,9 +3311,11 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         // of step 3, so the affordance to reach them must be obvious.
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
+            pane_column(ui, |ui| {
             pane_title(ui, HubTab::Migration);
             let card_w = ui.available_width();
             let capped = state.at_cap();
+            let cap_why = cap_hint();
             // The cap notice leads the pane until step 3 puts the commit
             // buttons on screen — then it moves down to stand over them, so
             // the same banner is never painted twice.
@@ -2594,91 +3326,49 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
 
             let busy = state.migration.busy || state.migration.scanning;
 
-            // A dropped folder is scanned right away.
+            // Dragging a folder from Explorer over the window turns the
+            // picker card into an explicit drop zone; keep repainting while
+            // the drag hovers so entering/leaving swaps the card at once.
+            let drag_hover = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+            if drag_hover {
+                ui.ctx().request_repaint();
+            }
+            // The card swap stays instant (the picker must yield at once)
+            // but its highlight tint fades in over `ANIM_SLIDE`; the ramp
+            // ticks every frame either way so it is mid-flight when the
+            // drag starts.
+            let drop_tint = super::theme::anim_bool(
+                ui,
+                "hub-drop-tint",
+                drag_hover,
+                super::theme::ANIM_SLIDE,
+            );
+
+            // A dropped folder is scanned right away; a dropped file gets an
+            // inline warning instead of silently doing nothing.
             let dropped = ui.input(|i| i.raw.dropped_files.clone());
-            if let Some(path) = dropped
-                .first()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                if !busy && !state.at_cap() {
-                    state.migration.path = path.to_string_lossy().into_owned();
-                    state.migration.scan = None;
-                    state.migration.error.clear();
-                    state.migration.scanning = true;
-                    actions.push(Action::ScanFolder(state.migration.path.trim().to_string()));
+            if !dropped.is_empty() {
+                let dropped_path = dropped
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .find(|p| !p.as_os_str().is_empty());
+                if let Some(action) = accept_drop(dropped_path, &mut state.migration, busy) {
+                    actions.push(action);
                 }
             }
 
-            // At the edition cap nothing can be brought in, so the whole
-            // input row is disabled with the reason attached.
-            let input_on = !busy && !capped;
-            let cap_why = cap_hint();
-
-            section(
-                ui,
-                card_w,
-                "1. Select or Test an Existing Server Folder",
-                |ui| {
-                    ui.horizontal(|ui| {
-                        let input = ui.add_enabled_ui(input_on, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.migration.path)
-                                    .hint_text("C:\\Servers\\MyOldServer")
-                                    .desired_width(380.0),
-                            )
-                        });
-                        if capped {
-                            input.response.on_hover_text(cap_why);
-                        }
-                        let browse = ui
-                            .add_enabled(input_on, egui::Button::new("Browse…"))
-                            .on_hover_text(if capped {
-                                cap_why
-                            } else {
-                                "Pick a server folder to scan"
-                            });
-                        if browse.clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                state.migration.path = folder.to_string_lossy().into_owned();
-                                state.migration.scan = None;
-                                state.migration.error.clear();
-                                // Picking a folder scans it immediately, exactly
-                                // like dropping one on the pane.
-                                state.migration.scanning = true;
-                                actions.push(Action::ScanFolder(
-                                    state.migration.path.trim().to_string(),
-                                ));
-                            }
-                        }
-                        let scan_ready = input_on && !state.migration.path.trim().is_empty();
-                        let scan = ui
-                            .add_enabled(scan_ready, egui::Button::new("Scan Folder"))
-                            .on_hover_text(if capped {
-                                cap_why
-                            } else {
-                                "Fingerprint the folder's server artifacts"
-                            });
-                        if scan.clicked() {
-                            state.migration.scanning = true;
-                            state.migration.error.clear();
-                            actions
-                                .push(Action::ScanFolder(state.migration.path.trim().to_string()));
-                        }
-                        super::theme::refresh_indicator(
-                            ui,
-                            state.migration.scanning,
-                            "Scanning folder…",
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Or drag & drop a server folder anywhere on this pane.")
-                            .size(11.0)
-                            .color(TEXT_DIM),
-                    );
-                },
-            );
+            if drag_hover {
+                drop_zone_section(ui, card_w, capped, drop_tint);
+            } else {
+                migration_picker_section(
+                    ui,
+                    card_w,
+                    &mut state.migration,
+                    capped,
+                    busy,
+                    &mut actions,
+                );
+            }
 
             // A failed scan renders as a visible inline error box right
             // below the input card.
@@ -2849,6 +3539,7 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                             } else {
                                 "Copy the server into this workspace's servers/ folder"
                             });
+                        super::theme::hover_polish(ui, "hub-migration-import", &import, 10);
                         if import.clicked() {
                             state.migration.import = true;
                             match state.migration.request(state.cards.len(), &state.limits) {
@@ -2881,6 +3572,7 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                             } else {
                                 "Register the folder where it is, without copying files"
                             });
+                        super::theme::hover_polish(ui, "hub-migration-link", &link, 10);
                         if link.clicked() {
                             state.migration.import = false;
                             match state.migration.request(state.cards.len(), &state.limits) {
@@ -2895,6 +3587,7 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     });
                 });
             }
+            });
         });
     actions
 }
@@ -2903,260 +3596,25 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
 // Java Runtimes
 // ---------------------------------------------------------------------------
 
-/// Detected system Java + the workspace's Temurin JDKs: download or remove
-/// 8/17/21/25.
+/// The workspace's Temurin JDKs (a matching system JDK satisfies its row):
+/// download or remove 8/17/21/25.
 pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
     let mut actions = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt("hub-pane-runtimes")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            pane_column(ui, |ui| {
             pane_title(ui, HubTab::Runtimes);
 
-            // Every runtime card shares one width — the full pane width —
-            // so the cards read as one uniform stack stretching across the
-            // pane and using up all available space.
+            // Every runtime card shares the constrained column width.
             let card_w = ui.available_width();
 
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, CARD_BORDER))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_width((card_w - 34.0).max(200.0));
-                    ui.label(
-                        RichText::new("Minecraft servers need Java")
-                            .size(14.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "MC-Supervisor runs servers with Java already installed on \
-                                 this computer when it is compatible, or with a Temurin JDK \
-                                 downloaded below into the workspace. Each server picks its \
-                                 Java automatically by Minecraft version; override it in the \
-                                 server's Settings tab.",
-                            )
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        )
-                        .wrap(),
-                    );
-                });
-            ui.add_space(14.0);
-
-            // Java found on this computer (outside the workspace runtimes).
+            // Managed runtimes live under `<workspace>/runtimes/`; anything
+            // else in `detected` is a system-wide JDK.
             let managed_root = state.workspace.runtimes_dir();
             let has_ws = !state.workspace.path.as_os_str().is_empty();
-            let system: Vec<java::Runtime> = state
-                .runtimes
-                .detected
-                .iter()
-                .filter(|r| !has_ws || !r.java_exe.starts_with(&managed_root))
-                .cloned()
-                .collect();
-            // System Java header: Scan/Browse act independently of the
-            // Temurin catalog so one slow walk never blocks the other.
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Detected on this computer")
-                        .size(13.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !state.runtimes.scanning_java,
-                            egui::Button::new(RichText::new("Scan Java").size(12.0))
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text("Scan JAVA_HOME, PATH, and common Java install folders")
-                        .clicked()
-                    {
-                        actions.push(Action::ScanJava);
-                    }
-                    if ui
-                        .add_enabled(
-                            !state.runtimes.scanning_java,
-                            egui::Button::new(RichText::new("Browse Java…").size(12.0))
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text("Locate a Java executable manually (JDK bin\\java.exe)")
-                        .clicked()
-                    {
-                        actions.push(Action::BrowseJava);
-                    }
-                });
-            });
-            if state.runtimes.scanning_java {
-                ui.add_space(8.0);
-                ui.add(
-                    egui::ProgressBar::new(0.5)
-                        .animate(true)
-                        .desired_width(card_w.max(200.0)),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Scanning installed Java…")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
-            }
-            ui.add_space(8.0);
-            if !state.runtimes.scanned {
-                if !state.runtimes.scanning_java {
-                    ui.label(
-                        RichText::new("Not scanned yet — click Scan Java or Browse Java…")
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                    );
-                }
-            } else if system.is_empty() {
-                let managed_installed = state.runtimes.rows.iter().any(|r| r.installed);
-                Frame::new()
-                    .fill(WELL)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width((card_w - 30.0).max(200.0));
-                        ui.label(
-                            RichText::new(
-                                "No system-wide Java installation found on this computer.",
-                            )
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                        if state.runtimes.loading {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Checking workspace runtimes…")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        } else if managed_installed {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(
-                                    "Workspace-managed Eclipse Temurin is ready below.",
-                                )
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                            );
-                        } else {
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                let free = state.runtimes.busy_major.is_none();
-                                if ui
-                                    .add_enabled(
-                                        free,
-                                        egui::Button::new(
-                                            RichText::new("Download Temurin 21")
-                                                .size(12.0)
-                                                .strong(),
-                                        )
-                                        .fill(TEAL)
-                                        .corner_radius(CornerRadius::same(10)),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(Action::DownloadJdk(21));
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Browse Java…").size(12.0),
-                                        )
-                                        .corner_radius(CornerRadius::same(10)),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(Action::BrowseJava);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "If Java is already installed elsewhere, Browse Java to its \
-                                 bin\\java.exe.",
-                                )
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                            );
-                        }
-                    });
-            } else {
-                for rt in &system {
-                    Frame::new()
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0, CARD_BORDER))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::same(16))
-                        .show(ui, |ui| {
-                            ui.set_width((card_w - 34.0).max(200.0));
-                            ui.horizontal(|ui| {
-                                Frame::new()
-                                    .fill(WELL)
-                                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("J{}", rt.major))
-                                                .size(15.0)
-                                                .strong()
-                                                .color(TEAL),
-                                        );
-                                    });
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    let label = if java::is_temurin(rt, &managed_root) {
-                                        format!("Eclipse Temurin {}", rt.major)
-                                    } else {
-                                        format!("Java {}", rt.major)
-                                    };
-                                    ui.label(
-                                        RichText::new(label)
-                                            .size(14.0)
-                                            .strong()
-                                            .color(TEXT),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(win_path(
-                                                &rt.java_exe.display().to_string(),
-                                            ))
-                                            .size(11.0)
-                                            .color(TEXT_DIM),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        pill(
-                                            ui,
-                                            "Installed on system",
-                                            TEAL,
-                                            WELL,
-                                            CARD_BORDER,
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(10.0);
-                }
-            }
-            ui.add_space(6.0);
+            let scanning = state.runtimes.loading || state.runtimes.scanning_java;
 
             ui.horizontal(|ui| {
                 ui.label(
@@ -3165,51 +3623,48 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                         .strong()
                         .color(TEXT),
                 );
+                if scanning {
+                    ui.add_space(8.0);
+                    ui.add(egui::Spinner::new().size(12.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Scanning...")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(16));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !state.runtimes.loading,
-                            egui::Button::new(RichText::new("Scan Temurin").size(12.0))
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text(
-                            "Rescan Eclipse Temurin installs and workspace runtimes",
-                        )
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if hub_refresh_button(
+                        ui,
+                        "hub-scan-temurin",
+                        "Scan System",
+                        !scanning,
+                    )
+                    .on_hover_text(
+                        "Scan JAVA_HOME, PATH, common Java install folders, and workspace runtimes",
+                    )
+                    .clicked()
                     {
                         actions.push(Action::ScanTemurin);
                     }
-                    if ui
+                    let browse_temurin = ui
                         .add_enabled(
-                            !state.runtimes.loading,
-                            egui::Button::new(RichText::new("Browse Temurin…").size(12.0))
+                            !scanning,
+                            egui::Button::new(RichText::new("Browse…").size(12.0))
                                 .corner_radius(CornerRadius::same(10)),
                         )
                         .on_hover_text(
-                            "Locate an Eclipse Temurin java.exe manually (JDK bin\\java.exe)",
-                        )
-                        .clicked()
-                    {
+                            "Locate a Java executable manually (JDK bin\\java.exe)",
+                        );
+                    super::theme::hover_polish(ui, "hub-browse-temurin", &browse_temurin, 10);
+                    if browse_temurin.clicked() {
                         actions.push(Action::BrowseTemurin);
                     }
                 });
             });
-            if state.runtimes.loading {
-                ui.add_space(8.0);
-                ui.add(
-                    egui::ProgressBar::new(0.5)
-                        .animate(true)
-                        .desired_width(card_w.max(200.0)),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Scanning Eclipse Temurin…")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
-            }
             ui.add_space(8.0);
 
             for row in &state.runtimes.rows {
@@ -3233,9 +3688,9 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     .fill(CARD)
                     .stroke(Stroke::new(1.0, CARD_BORDER))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(16))
+                    .inner_margin(Margin::same(CARD_PAD))
                     .show(ui, |ui| {
-                        ui.set_width(card_w - 32.0);
+                        ui.set_width(card_inner_width(card_w));
                         ui.horizontal(|ui| {
                             Frame::new()
                                 .fill(WELL)
@@ -3252,25 +3707,44 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                 });
                             ui.add_space(10.0);
 
-                            // Left column: name + resolved java path, given
-                            // only the width the action column leaves free.
-                            // Both lines truncate so the row stays one row.
-                            // 68 Cancel + 8 + 112 readout + 8 + 160 bar, all fixed.
-                            let action_width = 360.0;
+                            // Left column: title + inline status pill, then the
+                            // resolved java path, given the width the action
+                            // column leaves free.
+                            // 68 Cancel + 8 + 186 progress cluster, fixed.
+                            let busy_here = state.runtimes.busy_major == Some(row.major);
+                            let status = if row.installed {
+                                (
+                                    format!("✓ Installed • {}", bytes_label(row.bytes)),
+                                    EMERALD,
+                                    Color32::from_rgb(6, 46, 34),
+                                    Color32::from_rgb(16, 110, 78),
+                                )
+                            } else if busy_here {
+                                ("Downloading…".to_string(), TEAL, WELL, CARD_BORDER)
+                            } else if system_rt.is_some() {
+                                ("Installed on system".to_string(), TEAL, WELL, CARD_BORDER)
+                            } else {
+                                ("Not Installed".to_string(), TEXT_MUTED, WELL, CARD_BORDER)
+                            };
+                            let action_width = 270.0;
                             let text_width = (ui.available_width() - action_width - 8.0).max(120.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(text_width, 40.0),
                                 egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("Eclipse Temurin {}", row.major))
-                                                .size(14.0)
-                                                .strong()
-                                                .color(TEXT),
-                                        )
-                                        .truncate(),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Eclipse Temurin {}",
+                                                row.major
+                                            ))
+                                            .size(14.0)
+                                            .strong()
+                                            .color(TEXT),
+                                        );
+                                        ui.add_space(8.0);
+                                        pill(ui, &status.0, status.1, status.2, status.3);
+                                    });
                                     let resolved_exe = row
                                         .java_exe
                                         .clone()
@@ -3295,71 +3769,107 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                 },
                             );
 
-                            // Right-hand action column. While downloading,
-                            // the progress bar + readout + Cancel replace the
-                            // idle badge/button pair *in place* so nothing
-                            // wraps onto a second line under the J17 badge.
+                            // Right-hand action column: only actions live here.
+                            // While downloading, Cancel + the progress cluster
+                            // replace the single action button in place.
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if state.runtimes.busy_major == Some(row.major) {
+                                    if busy_here {
                                         // Fixed-width Cancel so the whole
                                         // progress cluster never shifts.
-                                        if ui
-                                            .add_sized(
-                                                [68.0, 26.0],
-                                                egui::Button::new(
-                                                    RichText::new("Cancel").size(12.0).color(TEXT),
-                                                )
-                                                .fill(CARD_HOVER)
-                                                .stroke(Stroke::new(
-                                                    1.0,
-                                                    Color32::from_rgb(127, 29, 29),
-                                                ))
-                                                .corner_radius(CornerRadius::same(10)),
+                                        let cancel = ui.add_sized(
+                                            [68.0, 26.0],
+                                            egui::Button::new(
+                                                RichText::new("Cancel").size(12.0).color(TEXT),
                                             )
-                                            .clicked()
-                                        {
+                                            .fill(CARD_HOVER)
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                Color32::from_rgb(127, 29, 29),
+                                            ))
+                                            .corner_radius(CornerRadius::same(10)),
+                                        );
+                                        super::theme::hover_polish(
+                                            ui,
+                                            ("hub-jdk-cancel", row.major),
+                                            &cancel,
+                                            10,
+                                        );
+                                        if cancel.clicked() {
                                             actions.push(Action::CancelJdk(row.major));
                                         }
+                                        ui.add_space(8.0);
                                         let (done, total) = state.runtimes.progress;
                                         let fraction = match total {
-                                            Some(t) if t > 0 => done as f32 / t as f32,
+                                            Some(t) if t > 0 => {
+                                                (done as f32 / t as f32).clamp(0.0, 1.0)
+                                            }
                                             _ => 0.0,
                                         };
-                                        // Whole megabytes, zero-padded, in a
-                                        // monospace face: the readout grows
-                                        // 6 MB → 105 MB without reflowing.
+                                        let shown = super::theme::anim_f32(
+                                            ui,
+                                            ("hub-temurin-bar", row.major),
+                                            fraction,
+                                            super::theme::ANIM_SLIDE,
+                                        );
+                                        let pct = (fraction * 100.0).round() as u32;
                                         let readout = match total {
-                                            Some(t) => {
-                                                format!("{:>3} MB / {:>3} MB", done >> 20, t >> 20)
-                                            }
-                                            None => format!("{:>3} MB", done >> 20),
+                                            Some(t) => format!(
+                                                "{}%  ·  {} MB / {} MB",
+                                                pct,
+                                                done >> 20,
+                                                t >> 20
+                                            ),
+                                            None => format!("{} MB", done >> 20),
                                         };
-                                        ui.add_space(8.0);
-                                        // Fixed 112px, right-aligned: the
-                                        // byte counter can never nudge the
-                                        // bar left as the digits grow.
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(112.0, 20.0),
-                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            egui::vec2(186.0, 30.0),
+                                            egui::Layout::top_down(egui::Align::Max),
                                             |ui| {
+                                                ui.set_width(186.0);
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(readout)
                                                             .monospace()
-                                                            .size(11.0)
+                                                            .size(10.5)
                                                             .color(TEXT_MUTED),
                                                     )
                                                     .truncate(),
                                                 );
+                                                ui.add_space(4.0);
+                                                let (bar_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(186.0, 9.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                let painter = ui.painter();
+                                                painter.rect_filled(
+                                                    bar_rect,
+                                                    CornerRadius::same(5),
+                                                    WELL,
+                                                );
+                                                let fill_w = bar_rect.width()
+                                                    * shown.clamp(0.0, 1.0);
+                                                if fill_w > 0.0 {
+                                                    painter.rect_filled(
+                                                        egui::Rect::from_min_size(
+                                                            bar_rect.min,
+                                                            egui::vec2(
+                                                                fill_w,
+                                                                bar_rect.height(),
+                                                            ),
+                                                        ),
+                                                        CornerRadius::same(5),
+                                                        TEAL,
+                                                    );
+                                                }
+                                                painter.rect_stroke(
+                                                    bar_rect,
+                                                    CornerRadius::same(5),
+                                                    Stroke::new(1.0, CARD_BORDER),
+                                                    egui::StrokeKind::Inside,
+                                                );
                                             },
-                                        );
-                                        ui.add_space(8.0);
-                                        ui.add(
-                                            egui::ProgressBar::new(fraction)
-                                                .animate(true)
-                                                .desired_width(160.0),
                                         );
                                         // Keep the pulse animating while
                                         // the download runs.
@@ -3367,94 +3877,56 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                             std::time::Duration::from_millis(16),
                                         );
                                     } else if row.installed {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Remove").size(12.0),
-                                                )
+                                        let remove = ui.add(
+                                            egui::Button::new(RichText::new("Remove").size(12.0))
                                                 .corner_radius(CornerRadius::same(10)),
-                                            )
-                                            .clicked()
-                                        {
+                                        );
+                                        super::theme::hover_polish(
+                                            ui,
+                                            ("hub-jdk-remove", row.major),
+                                            &remove,
+                                            10,
+                                        );
+                                        if remove.clicked() {
                                             actions.push(Action::RemoveJdk(row.major));
                                         }
-                                        ui.add_space(10.0);
-                                        pill(
-                                            ui,
-                                            &format!("✓ Installed • {}", bytes_label(row.bytes)),
-                                            EMERALD,
-                                            Color32::from_rgb(6, 46, 34),
-                                            Color32::from_rgb(16, 110, 78),
-                                        );
-                                    } else if let Some(sys) = &system_rt {
-                                        let free = state.runtimes.busy_major.is_none();
-                                        if ui
-                                            .add_enabled(
-                                                free,
-                                                egui::Button::new(
-                                                    RichText::new("Download Temurin")
-                                                        .size(12.0)
-                                                        .strong(),
-                                                )
-                                                .fill(CARD_HOVER)
-                                                .stroke(Stroke::new(1.0, CARD_BORDER))
-                                                .corner_radius(CornerRadius::same(10)),
-                                            )
-                                            .on_hover_text(
-                                                "Optional — downloads a workspace copy of Temurin",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(Action::DownloadJdk(row.major));
-                                        }
-                                        ui.add_space(10.0);
-                                        if java::is_temurin(sys, &managed_root) {
-                                            pill(
-                                                ui,
-                                                "✓ Installed on system",
-                                                EMERALD,
-                                                Color32::from_rgb(6, 46, 34),
-                                                Color32::from_rgb(16, 110, 78),
-                                            );
-                                        } else {
-                                            pill(
-                                                ui,
-                                                &format!("✓ System Java {}", row.major),
-                                                TEAL,
-                                                WELL,
-                                                CARD_BORDER,
-                                            );
-                                        }
+                                    } else if system_rt.is_some() {
+                                        // Satisfied by a system JDK: the inline
+                                        // badge carries the state, right side
+                                        // stays clean with no Download action.
                                     } else {
                                         let free = state.runtimes.busy_major.is_none();
-                                        if ui
-                                            .add_enabled(
-                                                free,
-                                                egui::Button::new(
-                                                    RichText::new("Download Temurin")
-                                                        .size(12.0)
-                                                        .strong(),
-                                                )
-                                                .fill(TEAL)
-                                                .corner_radius(CornerRadius::same(10)),
+                                        let download = ui.add_enabled(
+                                            free,
+                                            egui::Button::new(
+                                                RichText::new("Download Temurin")
+                                                    .size(12.0)
+                                                    .strong(),
                                             )
-                                            .clicked()
-                                        {
+                                            .fill(TEAL)
+                                            .corner_radius(CornerRadius::same(10)),
+                                        );
+                                        super::theme::hover_polish(
+                                            ui,
+                                            ("hub-jdk-download", row.major),
+                                            &download,
+                                            10,
+                                        );
+                                        if download.clicked() {
                                             actions.push(Action::DownloadJdk(row.major));
                                         }
-                                        ui.add_space(10.0);
-                                        pill(ui, "Not Installed", TEXT_MUTED, WELL, CARD_BORDER);
                                     }
                                 },
                             );
                         });
                     });
-                ui.add_space(10.0);
+                ui.add_space(CARD_GAP);
             }
 
             if !state.runtimes.error.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color, &state.runtimes.error);
             }
+            });
         });
     actions
 }
@@ -3470,11 +3942,12 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .id_salt("hub-pane-tunnels")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            pane_column(ui, |ui| {
             pane_title(ui, HubTab::Tunnels);
             let card_w = ui.available_width();
 
             // Bounded 32px status row, same rhythm as the other panes'
-            // header toolbars.
+            // header toolbars: status pill left, Refresh right.
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), 32.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -3491,14 +3964,15 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                         pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !state.refreshing,
-                                egui::Button::new(RichText::new("⟳ Refresh").size(12.0))
-                                    .corner_radius(CornerRadius::same(10)),
-                            )
-                            .on_hover_text("Re-check the playit agent and tunnels")
-                            .clicked()
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if hub_refresh_button(
+                            ui,
+                            "hub-tunnels-refresh",
+                            "Refresh",
+                            !state.refreshing,
+                        )
+                        .on_hover_text("Re-check the playit agent and tunnels")
+                        .clicked()
                         {
                             actions.push(Action::Refresh);
                         }
@@ -3506,7 +3980,7 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     });
                 },
             );
-            ui.add_space(14.0);
+            ui.add_space(CARD_GAP);
 
             // Until the agent is in tools/ *and* the account is linked, a
             // guided 3-step card replaces the bare "drop it in tools/"
@@ -3523,13 +3997,13 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     .fill(CARD)
                     .stroke(Stroke::new(1.0, CARD_BORDER))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(16))
+                    .inner_margin(Margin::same(CARD_PAD))
                     .show(ui, |ui| {
-                        // 16px margins each side + the hairline.
-                        ui.set_width((card_w - 34.0).max(200.0));
+                        ui.set_width(card_inner_width(card_w));
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             icons::tile(ui, &card.icon, 30.0);
-                            ui.add_space(10.0);
+                            ui.add_space(2.0);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&card.name).size(14.0).strong().color(TEXT));
                                 let endpoint = if card.tunnel.is_empty() {
@@ -3539,49 +4013,50 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                 };
                                 ui.label(RichText::new(endpoint).size(11.5).color(TEXT_DIM));
                             });
-                            ui.add_space(20.0);
+                            ui.add_space(12.0);
                             let live = card.online() && !card.tunnel.is_empty();
                             if live {
-                                pill(
+                                pill_dot(
                                     ui,
-                                    "● Tunnel Active",
+                                    "Tunnel Active",
                                     EMERALD,
                                     Color32::from_rgb(6, 46, 34),
                                     Color32::from_rgb(16, 110, 78),
+                                    matches!(
+                                        card.state,
+                                        ServerState::Starting | ServerState::Online
+                                    ),
                                 );
                             } else {
                                 pill(ui, "○ Standby", TEXT_MUTED, WELL, CARD_BORDER);
                             }
-                            ui.add_space(10.0);
-                            if ui
-                                .add_enabled(
-                                    !card.tunnel.is_empty(),
-                                    egui::Button::new(RichText::new("Copy Address").size(11.5))
-                                        .corner_radius(CornerRadius::same(10)),
-                                )
-                                .clicked()
-                            {
+                            let copy = ui.add_enabled(
+                                !card.tunnel.is_empty(),
+                                egui::Button::new(RichText::new("Copy Address").size(11.5))
+                                    .corner_radius(CornerRadius::same(10)),
+                            );
+                            super::theme::hover_polish(ui, ("tunnel-copy", &card.slug), &copy, 10);
+                            if copy.clicked() {
                                 ui.ctx().copy_text(card.tunnel.clone());
                             }
-                            ui.add_space(6.0);
                             let toggle = if card.playit {
                                 "Playit: on"
                             } else {
                                 "Playit: off"
                             };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(toggle).size(11.5))
-                                        .corner_radius(CornerRadius::same(10)),
-                                )
-                                .clicked()
-                            {
+                            let playit = ui.add(
+                                egui::Button::new(RichText::new(toggle).size(11.5))
+                                    .corner_radius(CornerRadius::same(10)),
+                            );
+                            super::theme::hover_polish(ui, ("tunnel-playit", &card.slug), &playit, 10);
+                            if playit.clicked() {
                                 actions.push(Action::SetPlayit(card.slug.clone(), !card.playit));
                             }
                         });
                     });
-                ui.add_space(10.0);
+                ui.add_space(CARD_GAP);
             }
+            });
         });
     actions
 }
@@ -3594,11 +4069,21 @@ fn playit_setup_card(
     state: &mut HubState,
     actions: &mut Vec<Action>,
 ) {
-    let button = |text: &str| {
-        egui::Button::new(RichText::new(text).size(11.5))
-            .fill(CARD_HOVER)
-            .stroke(Stroke::new(1.0, CARD_BORDER))
-            .corner_radius(CornerRadius::same(8))
+    let button = |ui: &mut egui::Ui, id: &'static str, text: &str, enabled: bool| {
+        let response = ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(text).size(11.5))
+                .fill(CARD_HOVER)
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(8)),
+        );
+        let response = if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        super::theme::hover_polish(ui, ("playit-step", id), &response, 8);
+        response
     };
     section(ui, width, "Set up Playit.gg tunnels", |ui| {
         // Step 1 — Get playit.exe (Windows x64)
@@ -3621,16 +4106,17 @@ fn playit_setup_card(
         );
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add(button("Download playit Agent (exe)")).clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if button(ui, "download-agent", "Download playit Agent (exe)", true).clicked() {
                 actions.push(Action::OpenUrl(
                     "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64.exe"
                         .to_string(),
                 ));
             }
-            if ui.add(button("Scan & Import playit.exe")).clicked() {
+            if button(ui, "scan-import", "⟳ Scan & Import playit.exe", true).clicked() {
                 actions.push(Action::ScanImportPlayit);
             }
-            if ui.add(button("Browse for playit.exe...")).clicked() {
+            if button(ui, "browse-agent", "Browse for playit.exe...", true).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("playit agent", &["exe"])
                     .pick_file()
@@ -3638,7 +4124,7 @@ fn playit_setup_card(
                     actions.push(Action::ImportPlayit(path.display().to_string()));
                 }
             }
-            if ui.add(button("Open tools folder")).clicked() {
+            if button(ui, "open-tools", "Open tools folder", true).clicked() {
                 let tools = win_path(&state.workspace.tools_dir().display().to_string());
                 actions.push(Action::RevealPath(tools));
             }
@@ -3659,9 +4145,14 @@ fn playit_setup_card(
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(state.playit_installed, button("Link Playit Account"))
-                .clicked()
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if button(
+                ui,
+                "link-account",
+                "Link Playit Account",
+                state.playit_installed,
+            )
+            .clicked()
             {
                 actions.push(Action::ClaimPlayit);
             }
@@ -3683,7 +4174,7 @@ fn playit_setup_card(
                 );
             }
             if let Some(url) = state.playit.claim_url.clone() {
-                if ui.add(button("Open Claim URL in Browser")).clicked() {
+                if button(ui, "open-claim", "Open Claim URL in Browser", true).clicked() {
                     actions.push(Action::OpenUrl(url));
                 }
             }
@@ -3709,7 +4200,7 @@ fn playit_setup_card(
                 .color(TEXT_MUTED),
         );
         ui.add_space(8.0);
-        if ui.add(button("Open Playit Tunnels Page")).clicked() {
+        if button(ui, "open-tunnels-page", "Open Playit Tunnels Page", true).clicked() {
             actions.push(Action::OpenUrl(
                 "https://playit.gg/account/tunnels".to_string(),
             ));
@@ -3738,130 +4229,127 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .id_salt("hub-pane-backups")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            pane_title(ui, HubTab::Backups);
-            let card_w = ui.available_width();
+            pane_column(ui, |ui| {
+                pane_title(ui, HubTab::Backups);
+                let card_w = ui.available_width();
 
-            // The spinner tracks the real worker round-trip: it turns from
-            // the click until the re-walked rows arrive, instead of running
-            // a fixed window over a synchronous scan.
-            let loading = state.backups_loading;
-            // Bounded 32px toolbar row: `horizontal_centered` allocates the
-            // full remaining pane height and pushes the snapshot list into a
-            // giant black gap below.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    if ui
-                        .add_enabled(
+                // The spinner tracks the real worker round-trip: it turns from
+                // the click until the re-walked rows arrive, instead of running
+                // a fixed window over a synchronous scan.
+                let loading = state.backups_loading;
+                // Bounded 32px toolbar row: `horizontal_centered` allocates the
+                // full remaining pane height and pushes the snapshot list into a
+                // giant black gap below.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 32.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let refresh = hub_refresh_button(
+                            ui,
+                            "hub-backups-refresh",
+                            "Refresh",
                             !loading,
-                            egui::Button::new(RichText::new("Refresh").size(12.0))
-                                .corner_radius(CornerRadius::same(10)),
                         )
-                        .clicked()
-                    {
-                        actions.push(Action::RescanBackups);
-                    }
+                        .on_hover_text("Re-walk every server's backup snapshots");
+                        if refresh.clicked() {
+                            actions.push(Action::RescanBackups);
+                        }
+                        super::theme::refresh_indicator(ui, loading, "Refreshing…");
+                    },
+                );
+                ui.add_space(CARD_GAP);
+
+                let rows = state.backups.clone().unwrap_or_default();
+                if rows.is_empty() {
                     if loading {
-                        ui.spinner();
-                        ui.label(RichText::new("Refreshing…").size(11.5).color(TEXT_MUTED));
-                        // Keep the spinner turning for the whole walk.
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(16));
-                    }
-                },
-            );
-            ui.add_space(16.0);
-
-            let rows = state.backups.clone().unwrap_or_default();
-            if rows.is_empty() {
-                Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        // 24px margins each side + the hairline.
-                        ui.set_width((card_w - 50.0).max(200.0));
-                        ui.set_min_height(160.0);
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(36.0);
-                            if loading {
-                                // First open: the walk is still on the
-                                // worker — a spinner, not an instant
-                                // "nothing here" flash.
-                                ui.spinner();
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("Loading snapshots…")
-                                        .size(14.0)
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_millis(16));
-                            } else {
-                                ui.label(
-                                    RichText::new("No snapshots yet")
-                                        .size(16.0)
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(
-                                        "World snapshots taken before version switches and \
-                                         restores land here, one folder per server.",
-                                    )
-                                    .size(12.5)
-                                    .color(TEXT_MUTED),
-                                );
-                            }
-                        });
-                    });
-                return;
-            }
-
-            for row in &rows {
-                Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(16))
-                    .show(ui, |ui| {
-                        // 16px margins each side + the hairline.
-                        ui.set_width((card_w - 34.0).max(200.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&row.name).size(14.0).strong().color(TEXT),
-                                    );
+                        Frame::new()
+                            .fill(CARD)
+                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::same(CARD_PAD))
+                            .show(ui, |ui| {
+                                ui.set_width(card_inner_width(card_w));
+                                ui.set_min_height(160.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(36.0);
+                                    // First open: the walk is still on the
+                                    // worker — a spinner, not an instant
+                                    // "nothing here" flash.
+                                    ui.spinner();
                                     ui.add_space(8.0);
-                                    Frame::new()
-                                        .fill(WELL)
-                                        .stroke(Stroke::new(1.0, CARD_BORDER))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(RichText::new(&row.id).size(10.5).color(TEAL));
-                                        });
+                                    ui.label(
+                                        RichText::new("Loading snapshots…")
+                                            .size(14.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(16),
+                                    );
                                 });
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} • {} • {}",
-                                        row.reason,
-                                        relative_time(row.created_unix),
-                                        bytes_label(row.bytes)
-                                    ))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                                );
+                            });
+                    } else {
+                        hub_empty_state(
+                            ui,
+                            card_w,
+                            icons::NavIcon::SnapshotClock,
+                            "No snapshots yet",
+                            "World snapshots taken before version switches and \
+                             restores land here, one folder per server.",
+                        );
+                    }
+                    return;
+                }
+
+                for row in &rows {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(CARD_PAD))
+                        .show(ui, |ui| {
+                            ui.set_width(card_inner_width(card_w));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&row.name)
+                                                .size(14.0)
+                                                .strong()
+                                                .color(TEXT),
+                                        );
+                                        ui.add_space(8.0);
+                                        Frame::new()
+                                            .fill(WELL)
+                                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&row.id)
+                                                        .size(10.5)
+                                                        .color(TEAL),
+                                                );
+                                            });
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} • {} • {}",
+                                            row.reason,
+                                            relative_time(row.created_unix),
+                                            bytes_label(row.bytes)
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
                             });
                         });
-                    });
-                ui.add_space(10.0);
-            }
+                    ui.add_space(CARD_GAP);
+                }
+            });
         });
     actions
 }
@@ -3877,131 +4365,246 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .id_salt("hub-pane-settings")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            pane_title(ui, HubTab::Settings);
-            // All three cards share this column width, so their right-hand
-            // edges align exactly.
-            let card_w = ui.available_width();
+            pane_column(ui, |ui| {
+                pane_title(ui, HubTab::Settings);
+                // All three cards share this column width, so their right-hand
+                // edges align exactly.
+                let card_w = ui.available_width();
 
-            section(ui, card_w, "Active Workspace Root", |ui| {
-                ui.label(
-                    RichText::new(win_path(&state.workspace.path.display().to_string()))
-                        .size(12.0)
-                        .color(TEAL),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Subdirectories: servers/, tools/, runtimes/, cache/jars/, backups/",
-                    )
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.settings.root_edit)
-                            .hint_text("D:\\Minecraft\\workspace")
-                            .desired_width(380.0),
+                section(ui, card_w, "Active Workspace Root", |ui| {
+                    ui.label(
+                        RichText::new("servers/ · tools/ · runtimes/ · cache/jars/ · backups/")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                     );
-                    // Browse… fills the input with a picked folder.
-                    if ui
-                        .add(
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let field_w = (ui.available_width() - 316.0).max(160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.settings.root_edit)
+                                .hint_text("D:\\Minecraft\\workspace")
+                                .desired_width(field_w),
+                        );
+                        ui.add_space(8.0);
+                        let has_root = !state.workspace.path.as_os_str().is_empty();
+                        let open = ui
+                            .add_enabled(
+                                has_root,
+                                egui::Button::new(RichText::new("Open Folder").size(12.0))
+                                    .fill(CARD_HOVER)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text("Open the active workspace folder in Explorer");
+                        super::theme::hover_polish(ui, "hub-settings-open", &open, 10);
+                        if open.clicked() {
+                            actions.push(Action::RevealPath(win_path(
+                                &state.workspace.path.display().to_string(),
+                            )));
+                        }
+                        ui.add_space(8.0);
+                        // Browse… fills the input with a picked folder.
+                        let browse = ui.add(
                             egui::Button::new(RichText::new("Browse…").size(12.0))
                                 .fill(CARD_HOVER)
                                 .stroke(Stroke::new(1.0, CARD_BORDER))
                                 .corner_radius(CornerRadius::same(10)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            state.settings.root_edit = folder.to_string_lossy().into_owned();
-                            state.settings.error.clear();
+                        );
+                        super::theme::hover_polish(ui, "hub-settings-browse", &browse, 10);
+                        if browse.clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                state.settings.root_edit = folder.to_string_lossy().into_owned();
+                                state.settings.error.clear();
+                            }
                         }
-                    }
-                    // Move Root only lights up when the typed path actually
-                    // differs from the current root.
-                    let changed = win_path(state.settings.root_edit.trim())
-                        != win_path(&state.workspace.path.display().to_string());
-                    if ui
-                        .add_enabled(
-                            changed && !state.settings.root_edit.trim().is_empty(),
+                        ui.add_space(8.0);
+                        // Move Root only lights up when the typed path actually
+                        // differs from the current root.
+                        let changed = win_path(state.settings.root_edit.trim())
+                            != win_path(&state.workspace.path.display().to_string());
+                        let can_move =
+                            changed && !state.settings.root_edit.trim().is_empty();
+                        let move_root = ui.add_enabled(
+                            can_move,
                             egui::Button::new(RichText::new("Move Root").size(12.0).strong())
-                                .fill(TEAL)
+                                .fill(if can_move { TEAL } else { CARD_HOVER })
+                                .stroke(if can_move {
+                                    Stroke::NONE
+                                } else {
+                                    Stroke::new(1.0, CARD_BORDER)
+                                })
                                 .corner_radius(CornerRadius::same(10)),
-                        )
-                        .clicked()
-                    {
-                        state.settings.error.clear();
-                        actions.push(Action::RelocateWorkspace(
-                            state.settings.root_edit.trim().to_string(),
-                        ));
+                        );
+                        super::theme::hover_polish(ui, "hub-settings-move-root", &move_root, 10);
+                        if move_root.clicked() {
+                            state.settings.error.clear();
+                            actions.push(Action::RelocateWorkspace(
+                                state.settings.root_edit.trim().to_string(),
+                            ));
+                        }
+                    });
+                    if !state.settings.error.is_empty() {
+                        ui.add_space(8.0);
+                        ui.colored_label(ui.visuals().error_fg_color, &state.settings.error);
                     }
                 });
-                if !state.settings.error.is_empty() {
-                    ui.add_space(6.0);
-                    ui.colored_label(ui.visuals().error_fg_color, &state.settings.error);
-                }
-            });
 
-            let limits = state.limits;
-            section(ui, card_w, "Free Edition Limits", |ui| {
-                for (label, value) in [
-                    ("Servers per workspace", format!("{}", limits.max_servers)),
-                    (
-                        "RAM per server",
-                        format!("{}–{} MB", limits.min_ram_mb, limits.max_ram_mb),
-                    ),
-                    ("Max players cap", format!("{}", limits.max_players_cap)),
-                    (
-                        "Remote servers",
-                        if limits.allow_remote_servers {
-                            "Allowed".to_string()
-                        } else {
-                            "Local-only".to_string()
-                        },
-                    ),
-                ] {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(label).size(12.5).color(TEXT_MUTED));
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(value).size(12.5).strong().color(TEXT));
-                    });
-                }
-            });
-
-            section(ui, card_w, "Behavior", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Keep Servers Running When Returning to Projects Hub")
-                            .size(12.5)
-                            .color(TEXT),
+                let limits = state.limits;
+                section(ui, card_w, "Free Edition Limits", |ui| {
+                    let inner_w = ui.available_width();
+                    let col_w = ((inner_w - 12.0) * 0.5).max(150.0);
+                    let row = |ui: &mut egui::Ui,
+                                   left: (&str, String),
+                                   right: (&str, String)| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            stat_tile(ui, col_w, left.0, &left.1);
+                            stat_tile(ui, col_w, right.0, &right.1);
+                        });
+                    };
+                    row(
+                        ui,
+                        ("Servers per workspace", format!("{}", limits.max_servers)),
+                        (
+                            "RAM per server",
+                            format!("{}–{} MB", limits.min_ram_mb, limits.max_ram_mb),
+                        ),
                     );
                     ui.add_space(12.0);
-                    pill(
+                    row(
                         ui,
-                        "Enabled",
-                        EMERALD,
-                        Color32::from_rgb(6, 46, 34),
-                        Color32::from_rgb(16, 110, 78),
+                        (
+                            "Max players cap",
+                            format!("{}", limits.max_players_cap),
+                        ),
+                        (
+                            "Remote servers",
+                            if limits.allow_remote_servers {
+                                "Allowed"
+                            } else {
+                                "Local-only"
+                            }
+                            .to_string(),
+                        ),
                     );
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Allows switching between dashboards or managing multiple \
-                         servers concurrently.",
-                    )
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                );
+
+                section(ui, card_w, "Behavior", |ui| {
+                    ui.horizontal(|ui| {
+                        let pill_w = 96.0;
+                        let text_w = (ui.available_width() - pill_w - 12.0).max(140.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(text_w);
+                            ui.label(
+                                RichText::new(
+                                    "Keep Servers Running When Returning to Projects Hub",
+                                )
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Allows switching between dashboards or managing multiple \
+                                         servers concurrently.",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                // Static read-only badge (matching the Java
+                                // Runtimes status pills), not a toggle: keeping
+                                // servers alive while navigating is the product
+                                // invariant.
+                                pill(
+                                    ui,
+                                    "Always Active",
+                                    EMERALD,
+                                    Color32::from_rgb(6, 46, 34),
+                                    Color32::from_rgb(16, 110, 78),
+                                );
+                            },
+                        );
+                    });
+                });
             });
         });
     actions
 }
 
+/// One static stat tile in the Free Edition Limits 2×2 grid.
+fn stat_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str) {
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width((width - 30.0).max(80.0));
+            ui.label(RichText::new(label).size(11.0).color(TEXT_MUTED));
+            ui.add_space(4.0);
+            ui.label(RichText::new(value).size(15.0).strong().color(TEXT));
+        });
+}
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+/// Outer edge shared by preset tiles, the custom icon preview, and the
+/// `Custom...` action so the whole icon row sits on one uniform baseline.
+const ICON_TILE_SIZE: f32 = 44.0;
+
+/// Fixed 44×44 icon tile. The inner image gives up the selected stroke's
+/// extra half-pixel so selecting a tile never changes its outer footprint.
+fn icon_tile(
+    ui: &mut egui::Ui,
+    selected: bool,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    add: impl FnOnce(&mut egui::Ui, f32),
+) -> egui::Response {
+    let stroke_w = if selected { 1.5 } else { 1.0 };
+    let inner = ICON_TILE_SIZE - 6.0 - 2.0 * stroke_w;
+    let tile = Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(
+            stroke_w,
+            if selected { TEAL } else { CARD_BORDER },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| add(ui, inner));
+    let response = tile
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    super::theme::hover_polish(ui, id, &response, 8);
+    response
+}
+
+/// Keep a picked icon's extension while squeezing a long stem to `max_stem`
+/// characters (including the ellipsis), e.g. `Gemini_Generated_Im….png`.
+fn truncate_icon_filename(name: &str, max_stem: usize) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 6 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    if stem.chars().count() <= max_stem {
+        return name.to_string();
+    }
+    let kept: String = stem
+        .chars()
+        .take(max_stem.saturating_sub(1))
+        .collect();
+    format!("{kept}…{ext}")
+}
 
 /// Rounded pill used for status, players and the Managed/Linked badge.
 fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, fill: Color32, border: Color32) {
@@ -4013,6 +4616,32 @@ fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, fill: Color32, border: Color
         .show(ui, |ui| {
             // truncate: pills appear in both row and column flows; never wrap.
             ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(fg)).truncate());
+        });
+}
+
+/// [`pill`] with the leading status dot split out so the live pulse halo
+/// can breathe around it while the server runs or starts.
+fn pill_dot(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: Color32,
+    fill: Color32,
+    border: Color32,
+    active: bool,
+) {
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(128))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let dot = ui.label(RichText::new("●").size(10.5).strong().color(fg));
+                super::theme::pulse_halo(ui, &dot, fg, active);
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(10.5).strong().color(fg)).truncate(),
+                );
+            });
         });
 }
 
@@ -4400,7 +5029,7 @@ mod tests {
             "Playit.gg lets friends join your server over the internet",
             "not the Playit desktop app",
             "Download playit Agent (exe)",
-            "Scan & Import playit.exe",
+            "⟳ Scan & Import playit.exe",
             "Browse for playit.exe...",
             "Step 2 — Link Your Playit Account (One-Click Claim)",
             "Link Playit Account",
@@ -4567,7 +5196,7 @@ mod tests {
         };
 
         let texts = render(&mut state);
-        let out = click(&mut state, button_at(&texts, "Scan & Import playit.exe"));
+        let out = click(&mut state, button_at(&texts, "⟳ Scan & Import playit.exe"));
         assert_eq!(out, vec![Action::ScanImportPlayit], "scan button wiring");
 
         let out = click(&mut state, button_at(&texts, "Link Playit Account"));
@@ -4834,6 +5463,85 @@ mod tests {
             });
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn re_clicking_the_active_sidebar_tab_is_a_no_op() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0));
+        let mut state = HubState::default();
+
+        let render = |state: &mut HubState,
+                      events: Vec<egui::Event>|
+         -> (Option<Action>, Vec<(egui::Pos2, egui::Vec2, String)>) {
+            let mut action = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        action = sidebar(ui, state, 0);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            (action, texts)
+        };
+
+        let (action, texts) = render(&mut state, Vec::new());
+        assert!(action.is_none(), "rendering alone never picks a tab");
+        let pos = {
+            let (p, size, _) = texts
+                .iter()
+                .find(|(_, _, t)| t == "Java Runtimes")
+                .expect("sidebar paints the Java Runtimes item");
+            *p + *size * 0.5
+        };
+
+        let click = |state: &mut HubState| -> Option<Action> {
+            let mut action = None;
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let (picked, _) = render(state, events);
+                if picked.is_some() {
+                    action = picked;
+                }
+            }
+            action
+        };
+
+        assert_eq!(
+            click(&mut state),
+            Some(Action::SetTab(HubTab::Runtimes)),
+            "clicking Java Runtimes from another tab requests the switch"
+        );
+        state.tab = HubTab::Runtimes;
+        assert_eq!(
+            click(&mut state),
+            None,
+            "clicking the already-active Java Runtimes tab is a no-op"
+        );
     }
 
     #[test]
@@ -5194,11 +5902,17 @@ mod tests {
         state.runtimes.loading = true;
         let texts = render(&mut state, runtimes);
         assert!(
-            texts
-                .iter()
-                .any(|t| t.2.contains("Scanning Eclipse Temurin")),
-            "the runtimes pane spins while the catalog is walked, got {:?}",
+            texts.iter().any(|t| t.2 == "Scanning..."),
+            "the runtimes pane spins beside the section header while the catalog is walked, \
+             got {:?}",
             texts.iter().map(|t| &t.2).collect::<Vec<_>>()
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.2.contains("Scanning installed Java")
+                    || t.2.contains("Scanning Eclipse Temurin")),
+            "the old full-width scan bars are gone"
         );
 
         // Backups: the first open must not flash "No snapshots yet"
@@ -5532,6 +6246,420 @@ mod tests {
     }
 
     #[test]
+    fn the_create_panel_fills_the_projects_column_and_shows_the_target_caption() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+        state.create.name = "Creative Builders".to_string();
+        state
+            .create
+            .on_versions("paper".to_string(), vec![group(&["1.21.11"])]);
+        state.create.on_builds("1.21.11", vec![build(132)]);
+
+        let render = |state: &mut HubState, width: f32| {
+            let mut avail = 0.0f32;
+            let mut avail_right = 0.0f32;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        avail = ui.available_width();
+                        avail_right = ui.max_rect().right();
+                        create_panel(ui, state, &mut Vec::new());
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let panel: Vec<egui::Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.fill == CARD => Some(shape.rect),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            (texts, panel, avail, avail_right)
+        };
+
+        let (texts, panels, avail, avail_right) = render(&mut state, 1400.0);
+        let panel = panels
+            .iter()
+            .copied()
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("create panel must paint its outer card");
+        assert!(
+            (panel.width() - avail).abs() <= 2.0,
+            "create panel must use the full available width ({panel:?} vs {avail}px)"
+        );
+        assert!(
+            (panel.right() - avail_right).abs() <= 2.0,
+            "create panel's right border must sit flush with the Projects column ({panel:?} vs {avail_right})"
+        );
+        assert!(
+            panel.width() > 1200.0,
+            "panel expands on a wide window, got {}px",
+            panel.width()
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2 == "Target: C:\\ws\\servers\\creative-builders"),
+            "the live target path sits under the name field, got {:?}",
+            texts
+                .iter()
+                .filter(|t| t.2.contains("Target:"))
+                .map(|t| &t.2)
+                .collect::<Vec<_>>()
+        );
+        assert!(texts.iter().any(|t| t.2 == "Custom..."));
+        assert!(texts
+            .iter()
+            .any(|t| t.2 == "saved as 64×64 server-icon.png"));
+        assert!(texts.iter().any(|t| t.2 == "Gameplay & Network"));
+        assert!(texts.iter().any(|t| t.2 == "Connectivity & Legal"));
+        assert!(!texts.iter().any(|t| t.2 == "Managed Workspace Directory"));
+
+        let (_, narrow_panels, narrow_avail, _) = render(&mut state, 1000.0);
+        let narrow = narrow_panels
+            .iter()
+            .copied()
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("narrow create panel paints");
+        assert!(
+            (narrow.width() - narrow_avail).abs() <= 2.0 && narrow.width() < panel.width(),
+            "panel shrinks with the column ({narrow:?} vs {narrow_avail}px)"
+        );
+
+        state.create.name.clear();
+        let (texts, _, _, _) = render(&mut state, 1400.0);
+        assert!(
+            texts.iter().any(|t| t.2 == "Target: C:\\ws\\servers\\server"),
+            "an empty name falls back to the server slug"
+        );
+    }
+
+    #[test]
+    fn custom_icon_selection_previews_and_presets_clear_it() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("avatar.png");
+        let pixels = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, // red, green
+            0, 0, 255, 255, 255, 255, 0, 255, // blue, yellow
+        ];
+        std::fs::write(&src, crate::png::encode_rgba_8(2, 2, &pixels)).unwrap();
+        let bad = dir.path().join("broken.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+        state.create.name = "Custom".to_string();
+        state
+            .create
+            .on_versions("paper".to_string(), vec![group(&["1.21.11"])]);
+        state.create.on_builds("1.21.11", vec![build(132)]);
+
+        state.create.set_custom_icon(&src).expect("valid PNG accepted");
+        assert_eq!(state.create.icon, "custom");
+        assert_eq!(state.create.custom_icon_name, "avatar.png");
+        assert_eq!(
+            state.create.custom_preview.as_ref().map(Vec::len),
+            Some(64 * 64 * 4),
+            "a 64x64 RGBA preview is decoded immediately"
+        );
+        assert!(state
+            .create
+            .custom_icon
+            .as_ref()
+            .is_some_and(|png| !png.is_empty()));
+
+        let render = |state: &mut HubState| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 1000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        create_panel(ui, state, &mut Vec::new());
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let mut tiles: Vec<(egui::Rect, egui::Stroke)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.fill == CARD
+                            && (shape.rect.width() - ICON_TILE_SIZE).abs() < 0.01
+                            && (shape.rect.height() - ICON_TILE_SIZE).abs() < 0.01 =>
+                    {
+                        Some((shape.rect, shape.stroke))
+                    }
+                    _ => None,
+                })
+                .collect();
+            tiles.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+            output.drop_without_applying_deltas();
+            (texts, tiles)
+        };
+        let (texts, tiles) = render(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2 == "✓ Custom icon loaded (avatar.png · saved as 64×64 server-icon.png)"),
+            "custom selection caption confirms the preview, got {:?}",
+            texts
+                .iter()
+                .filter(|t| t.2.contains("Custom icon"))
+                .map(|t| &t.2)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tiles.len(),
+            8,
+            "six presets, the custom preview, and Custom... all share the 44px footprint"
+        );
+        let teal: Vec<_> = tiles
+            .iter()
+            .filter(|(_, stroke)| stroke.color == TEAL)
+            .collect();
+        assert_eq!(
+            teal.len(),
+            1,
+            "only the selected icon tile gets the teal border"
+        );
+        assert!(
+            (teal[0].0.center().x - tiles[6].0.center().x).abs() < 0.01,
+            "the custom preview tile is the selected tile, not a preset"
+        );
+        assert_ne!(
+            tiles[7].1.color, TEAL,
+            "the Custom... action button keeps a neutral border"
+        );
+        assert_eq!(
+            truncate_icon_filename("Gemini_Generated_Image.png", 20),
+            "Gemini_Generated_Im….png",
+            "long filenames keep their extension while the stem is ellipsized"
+        );
+        state.create.custom_icon_name = "Gemini_Generated_Image.png".to_string();
+        let (texts, _) = render(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.contains("Gemini_Generated_Im….png")),
+            "the confirmation caption truncates long filenames, got {:?}",
+            texts
+                .iter()
+                .filter(|t| t.2.contains("Custom icon"))
+                .map(|t| &t.2)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.2.contains("Gemini_Generated_Image.png")),
+            "the untruncated long filename is never painted"
+        );
+        state.create.custom_icon_name = "avatar.png".to_string();
+
+        // A broken replacement keeps the last good selection and surfaces
+        // the decode failure inline.
+        assert!(state.create.set_custom_icon(&bad).is_err());
+        assert_eq!(state.create.icon, "custom");
+        assert_eq!(state.create.custom_icon_name, "avatar.png");
+        assert!(!state.create.custom_icon_error.is_empty());
+        let (texts, _) = render(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.2.starts_with("Custom icon failed:")),
+            "decode failure is shown inline"
+        );
+
+        // Picking a preset clears the custom bytes, preview and caption.
+        state.create.select_preset("grass");
+        assert_eq!(state.create.icon, "grass");
+        assert!(state.create.custom_icon.is_none());
+        assert!(state.create.custom_preview.is_none());
+        assert!(state.create.custom_icon_name.is_empty());
+        assert!(state.create.custom_icon_error.is_empty());
+        state.create.eula = true;
+        let request = state.create.request(0, &PlanLimits::free()).unwrap();
+        assert_eq!(request.icon, "grass");
+        assert!(request.icon_png.is_none());
+        let (texts, tiles) = render(&mut state);
+        assert_eq!(
+            tiles.len(),
+            7,
+            "the custom preview tile disappears once a preset is picked"
+        );
+        let teal: Vec<_> = tiles
+            .iter()
+            .filter(|(_, stroke)| stroke.color == TEAL)
+            .collect();
+        assert_eq!(teal.len(), 1);
+        assert!(
+            (teal[0].0.center().x - tiles[0].0.center().x).abs() < 0.01,
+            "only the picked preset is highlighted"
+        );
+        assert_ne!(
+            tiles[6].1.color, TEAL,
+            "Custom... remains a neutral secondary button"
+        );
+        assert!(texts
+            .iter()
+            .any(|t| t.2 == "saved as 64×64 server-icon.png"));
+        assert!(!texts.iter().any(|t| t.2.contains("Custom icon loaded")));
+    }
+
+    #[test]
+    fn create_stays_disabled_until_the_eula_is_accepted() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.create.open = true;
+        state.create.name = "Gated".to_string();
+        state
+            .create
+            .on_versions("paper".to_string(), vec![group(&["1.21.11"])]);
+        state.create.on_builds("1.21.11", vec![build(132)]);
+        let required = java::required_java("1.21.11");
+        state.create.runtimes_scanned = true;
+        state.create.runtimes = vec![java::Runtime {
+            java_exe: PathBuf::from(format!(
+                "C:/ws/runtimes/jdk-{required}/bin/java.exe"
+            )),
+            major: required,
+        }];
+
+        let run = |state: &mut HubState,
+                   actions: &mut Vec<Action>,
+                   events: Vec<egui::Event>| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        create_panel(ui, state, actions);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let click = |state: &mut HubState, actions: &mut Vec<Action>, at: egui::Pos2| {
+            run(
+                state,
+                actions,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run(
+                state,
+                actions,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+
+        let mut actions = Vec::new();
+        let texts = run(&mut state, &mut actions, Vec::new());
+        let create_at = texts
+            .iter()
+            .find(|(_, _, t)| t == "Create & Open Server")
+            .map(|(p, s, _)| *p + *s * 0.5)
+            .expect("create button painted");
+
+        assert!(!state.create.eula);
+        click(&mut state, &mut actions, create_at);
+        assert!(
+            actions.is_empty(),
+            "Create must stay disabled until the EULA is accepted"
+        );
+
+        state.create.eula = true;
+        // One frame so the button's hit rect registers as enabled.
+        run(&mut state, &mut actions, Vec::new());
+        click(&mut state, &mut actions, create_at);
+        assert!(
+            matches!(actions.as_slice(), [Action::Create(req)] if req.name == "Gated"),
+            "accepting the EULA enables Create, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_custom_icon_travels_as_64px_png_bytes() {
+        let mut panel = CreatePanel::default();
+        panel.on_versions("paper".to_string(), vec![group(&["1.21.11"])]);
+        panel.on_builds("1.21.11", vec![build(132)]);
+        panel.name = "Custom".to_string();
+        panel.eula = true;
+        panel.icon = "custom".to_string();
+        let bytes = icons::write_png("gold");
+        panel.custom_icon = Some(bytes.clone());
+
+        let request = panel.request(0, &PlanLimits::free()).unwrap();
+        assert_eq!(request.icon, "custom");
+        assert_eq!(request.icon_png.as_deref(), Some(bytes.as_slice()));
+
+        panel.icon = "grass".to_string();
+        assert!(
+            panel.request(0, &PlanLimits::free()).unwrap().icon_png.is_none(),
+            "a preset ignores stale custom bytes"
+        );
+    }
+
+    #[test]
     fn the_create_panel_requires_the_exact_runtime_major() {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
@@ -5663,33 +6791,41 @@ mod tests {
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
 
         assert!(
-            all.iter().any(|t| *t == "Eclipse Temurin 21"),
-            "the system Eclipse Adoptium JDK is named as Temurin, got {all:?}"
+            all.iter().filter(|t| **t == "Eclipse Temurin 21").count() == 1,
+            "the system-satisfied row is listed once, got {all:?}"
         );
         assert!(
-            all.iter().any(|t| *t == "✓ Installed on system"),
-            "a system Temurin matching a managed row is labeled installed on system, got {all:?}"
+            all.iter().filter(|t| **t == "Installed on system").count() == 2,
+            "both system-satisfied managed rows carry the Installed on system badge, got {all:?}"
         );
         assert!(
-            all.iter().filter(|t| **t == "Installed on system").count() >= 2,
-            "both detected system JDKs are labeled installed on system, got {all:?}"
+            !all.iter().any(|t| *t == "System JDK Active"),
+            "the old System JDK Active badge is gone, got {all:?}"
         );
         assert!(
-            all.iter().any(|t| *t == "✓ System Java 17"),
-            "a non-Temurin system JDK is labeled by its generic vendor, got {all:?}"
+            !all.iter().any(|t| *t == "Detected on this computer"),
+            "the duplicate top section is gone, got {all:?}"
         );
         assert!(
             all.iter().any(|t| t.contains("Eclipse Adoptium")),
             "the system Temurin row points at the system install, got {all:?}"
         );
         assert!(
+            all.iter().any(|t| t.contains("Microsoft")),
+            "the non-Temurin system JDK row points at its system install, got {all:?}"
+        );
+        assert!(
             !all.iter().any(|t| t.contains("Not Installed")),
             "system-satisfied rows must not read as missing, got {all:?}"
+        );
+        assert!(
+            !all.iter().any(|t| *t == "Download Temurin"),
+            "system-satisfied managed rows hide Download Temurin, got {all:?}"
         );
     }
 
     #[test]
-    fn the_runtimes_pane_offers_download_scan_and_browse_per_section() {
+    fn the_runtimes_pane_offers_download_scan_and_browse_in_one_header() {
         let ctx = egui::Context::default();
         crate::gui::theme::apply(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
@@ -5769,41 +6905,80 @@ mod tests {
                 .unwrap_or_else(|| panic!("button label not painted: {needle:?}"));
             pos + size * 0.5
         };
+        let header_y = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> f32 {
+            texts
+                .iter()
+                .find(|(_, _, t)| t == needle)
+                .unwrap_or_else(|| panic!("section header missing: {needle:?}"))
+                .0
+                .y
+        };
 
         let texts = render(&mut state);
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
         assert!(
             all.iter()
-                .any(|t| t.contains("No system-wide Java installation found")),
-            "empty Java state explains there is no system Java, got {all:?}"
+                .any(|t| *t == "Managed Runtimes (downloaded by MC-Supervisor)"),
+            "the single unified section header is shown, got {all:?}"
         );
         assert!(
-            all.iter().any(|t| *t == "Download Temurin 21"),
-            "no Java installed offers a download button, got {all:?}"
+            !all.iter().any(|t| *t == "Detected on this computer"),
+            "the duplicate top section is gone, got {all:?}"
+        );
+        assert!(
+            all.iter().filter(|t| **t == "⟳ Scan System").count() == 1,
+            "exactly one Scan System button drives the scan, got {all:?}"
+        );
+        assert!(
+            all.iter().filter(|t| **t == "Browse…").count() == 1,
+            "exactly one Browse… button is shown, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| *t == "Not Installed"),
+            "the missing runtime row reads as Not Installed, got {all:?}"
         );
 
-        let out = click(&mut state, button_at(&texts, "Download Temurin 21"));
+        let out = click(&mut state, button_at(&texts, "Download Temurin"));
         assert_eq!(out, vec![Action::DownloadJdk(21)]);
-        let out = click(&mut state, button_at(&texts, "Scan Java"));
-        assert_eq!(out, vec![Action::ScanJava]);
-        let out = click(&mut state, button_at(&texts, "Scan Temurin"));
+        let out = click(&mut state, button_at(&texts, "⟳ Scan System"));
         assert_eq!(out, vec![Action::ScanTemurin]);
-        let out = click(&mut state, button_at(&texts, "Browse Java…"));
-        assert_eq!(out, vec![Action::BrowseJava]);
-        let out = click(&mut state, button_at(&texts, "Browse Temurin…"));
+        let out = click(&mut state, button_at(&texts, "Browse…"));
         assert_eq!(out, vec![Action::BrowseTemurin]);
+
+        state.runtimes.busy_major = Some(21);
+        state.runtimes.progress = (64 << 20, Some(128 << 20));
+        let texts = render(&mut state);
+        let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
+        assert!(
+            all.iter()
+                .any(|t| t.contains("50%") && t.contains("64 MB / 128 MB")),
+            "download progress shows percentage and MB / MB readout, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| *t == "Cancel"),
+            "download progress keeps the Cancel action, got {all:?}"
+        );
+        state.runtimes.busy_major = None;
+        state.runtimes.progress = (0, None);
+
+        let scanning_beside = |texts: &[(egui::Pos2, egui::Vec2, String)], header: &str| -> bool {
+            let hy = header_y(texts, header);
+            texts
+                .iter()
+                .any(|(pos, _, t)| t == "Scanning..." && (pos.y - hy).abs() < 12.0)
+        };
 
         state.runtimes.scanning_java = true;
         let texts = render(&mut state);
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
         assert!(
-            all.iter().any(|t| t.contains("Scanning installed Java")),
-            "Java scan shows its own loading bar, got {all:?}"
+            scanning_beside(&texts, "Managed Runtimes (downloaded by MC-Supervisor)"),
+            "a system scan shows its inline indicator beside the section header, got {all:?}"
         );
+        let out = click(&mut state, button_at(&texts, "⟳ Scan System"));
         assert!(
-            !all.iter()
-                .any(|t| t.contains("Scanning Eclipse Temurin")),
-            "Temurin scan status stays idle while only Java scans, got {all:?}"
+            out.is_empty(),
+            "Scan System is disabled while scanning, got {out:?}"
         );
 
         state.runtimes.scanning_java = false;
@@ -5811,13 +6986,18 @@ mod tests {
         let texts = render(&mut state);
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
         assert!(
-            all.iter()
-                .any(|t| t.contains("Scanning Eclipse Temurin")),
-            "Temurin scan shows its own loading bar, got {all:?}"
+            scanning_beside(&texts, "Managed Runtimes (downloaded by MC-Supervisor)"),
+            "a managed scan shows its inline indicator beside the section header, got {all:?}"
+        );
+        let out = click(&mut state, button_at(&texts, "⟳ Scan System"));
+        assert!(
+            out.is_empty(),
+            "Scan System is disabled while scanning, got {out:?}"
         );
         assert!(
-            !all.iter().any(|t| t.contains("Scanning installed Java")),
-            "Java scan status stays idle while only Temurin scans, got {all:?}"
+            !all.iter().any(|t| t.contains("Scanning installed Java")
+                || t.contains("Scanning Eclipse Temurin")),
+            "no old full-width scan bar labels remain, got {all:?}"
         );
     }
 
@@ -5942,13 +7122,23 @@ mod tests {
         for title in [
             "Online Mode (Mojang Auth)",
             "Auto-Link Playit.gg Tunnel",
-            "I agree to the Minecraft EULA (aka.ms/MinecraftEULA)",
+            "I agree to the Minecraft EULA",
         ] {
             assert!(
                 texts.iter().any(|t| t.2 == title),
                 "missing stacked option {title:?}"
             );
         }
+        assert!(
+            texts.iter().any(|t| t.2 == "aka.ms/MinecraftEULA"),
+            "the EULA link stays clickable"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.2 == "Managed Workspace Directory"),
+            "the old separate directory row is gone"
+        );
         // …with a concise description directly underneath.
         assert!(
             texts
@@ -6037,7 +7227,7 @@ mod tests {
                 }],
             );
         };
-        let title_at = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
+        let pos_of = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
             let (pos, size) = texts
                 .iter()
                 .find(|(_, _, t)| t.as_str() == needle)
@@ -6045,14 +7235,38 @@ mod tests {
                 .unwrap_or_else(|| panic!("option title not painted: {needle:?}"));
             pos + size * 0.5
         };
+        let toggle_at =
+            |texts: &[(egui::Pos2, egui::Vec2, String)], caption: &str, near_y: f32| -> egui::Pos2 {
+                let (pos, size) = texts
+                    .iter()
+                    .filter(|(_, _, t)| t.as_str() == caption)
+                    .min_by(|(a, _, _), (b, _, _)| {
+                        (a.y - near_y)
+                            .abs()
+                            .partial_cmp(&(b.y - near_y).abs())
+                            .unwrap()
+                    })
+                    .map(|(p, s, _)| (*p, *s))
+                    .unwrap_or_else(|| panic!("toggle caption not painted: {caption:?}"));
+                pos + size * 0.5
+            };
 
         let texts = run(&mut state, vec![]);
-        let online = title_at(&texts, "Online Mode (Mojang Auth)");
-        let playit = title_at(&texts, "Auto-Link Playit.gg Tunnel");
-        let eula = title_at(
-            &texts,
-            "I agree to the Minecraft EULA (aka.ms/MinecraftEULA)",
-        );
+        let online_y = texts
+            .iter()
+            .find(|(_, _, t)| t == "Online Mode (Mojang Auth)")
+            .expect("online title painted")
+            .0
+            .y;
+        let playit_y = texts
+            .iter()
+            .find(|(_, _, t)| t == "Auto-Link Playit.gg Tunnel")
+            .expect("playit title painted")
+            .0
+            .y;
+        let online = toggle_at(&texts, "Enabled", online_y);
+        let playit = toggle_at(&texts, "Disabled", playit_y);
+        let eula = pos_of(&texts, "I agree to the Minecraft EULA");
 
         assert!(state.create.online_mode, "online mode defaults to on");
         click(&mut state, online);
@@ -6143,6 +7357,282 @@ mod tests {
         assert_eq!(request.name, "Old Factions");
         panel.import = false;
         assert!(panel.request(0, &limits).unwrap().link, "Link is zero copy");
+    }
+
+    #[derive(Debug)]
+    struct DroppedPath(PathBuf);
+
+    impl egui::DroppedFile for DroppedPath {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("test stub".to_string())
+        }
+    }
+
+    fn run_migration(
+        ctx: &egui::Context,
+        state: &mut HubState,
+        input: egui::RawInput,
+    ) -> (Vec<String>, Vec<Action>) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..input
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    actions = migration(ui, state);
+                });
+            },
+        );
+        let texts = painted_texts(&output)
+            .into_iter()
+            .map(|(_, _, t)| t)
+            .collect();
+        output.drop_without_applying_deltas();
+        (texts, actions)
+    }
+
+    #[test]
+    fn dragging_a_folder_over_migration_shows_the_drop_zone() {
+        let ctx = egui::Context::default();
+        let hovered = || egui::RawInput {
+            hovered_files: vec![egui::HoveredFile {
+                path: Some(PathBuf::from("C:/Servers/Old")),
+                mime: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let mut state = HubState::default();
+        let (texts, actions) = run_migration(&ctx, &mut state, hovered());
+        assert!(actions.is_empty());
+        assert!(
+            texts.iter().any(|t| t == "Drop server folder here"),
+            "drag hover shows the primary drop label, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Release to scan this folder"),
+            "drag hover shows the secondary hint, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Scan Folder"),
+            "the picker controls yield to the drop zone while hovering"
+        );
+
+        // At the Free Edition cap the drop zone still explains why import
+        // is gated instead of silently hiding.
+        let mut capped = HubState::default();
+        capped.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 0)],
+        ));
+        assert!(capped.at_cap());
+        let (texts, _) = run_migration(&ctx, &mut capped, hovered());
+        assert!(texts.iter().any(|t| t == "Drop server folder here"));
+        assert!(
+            texts.iter().any(|t| t.contains("Workspace limit reached")),
+            "capped drop zone explains the limit, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_folder_scans_it_and_a_file_warns() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("OldServer");
+        std::fs::create_dir(&folder).unwrap();
+
+        // Directory drop: path is filled and the scan starts immediately.
+        let mut state = HubState::default();
+        let (_, actions) = run_migration(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                dropped_files: vec![std::sync::Arc::new(DroppedPath(folder.clone()))],
+                ..Default::default()
+            },
+        );
+        let expected = folder.to_string_lossy().into_owned();
+        assert_eq!(state.migration.path, expected);
+        assert!(state.migration.scanning);
+        assert!(state.migration.error.is_empty());
+        assert_eq!(actions, vec![Action::ScanFolder(expected.clone())]);
+
+        // At the cap a drop still test-scans; only the import stays gated.
+        let mut capped = HubState::default();
+        capped.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 0)],
+        ));
+        assert!(capped.at_cap());
+        let (_, actions) = run_migration(
+            &ctx,
+            &mut capped,
+            egui::RawInput {
+                dropped_files: vec![std::sync::Arc::new(DroppedPath(folder.clone()))],
+                ..Default::default()
+            },
+        );
+        assert_eq!(actions, vec![Action::ScanFolder(expected)]);
+        assert!(capped.migration.scanning);
+
+        // Single-file drop: inline warning, no silent failure, no scan.
+        let file = dir.path().join("server.jar");
+        std::fs::write(&file, b"stub").unwrap();
+        let mut state = HubState::default();
+        state.migration.scan = Some(scan("C:\\Old"));
+        let (texts, actions) = run_migration(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                dropped_files: vec![std::sync::Arc::new(DroppedPath(file))],
+                ..Default::default()
+            },
+        );
+        assert!(actions.is_empty());
+        assert_eq!(
+            state.migration.error,
+            "Please drop a server folder, not an individual file"
+        );
+        assert!(state.migration.scan.is_none());
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Please drop a server folder")),
+            "the warning is painted inline, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn migration_picker_is_a_drop_hero_with_collapsible_manual_path() {
+        let ctx = egui::Context::default();
+        let mut state = HubState::default();
+        let (texts, _) = run_migration(&ctx, &mut state, egui::RawInput::default());
+        for needle in [
+            "Drag & drop an existing Minecraft server folder here",
+            "Browse Folder…",
+            "Scan Folder",
+            "▾ Hide manual path",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == needle),
+                "missing {needle:?}, got {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|t| t == "▸ Enter path manually"));
+
+        state.migration.manual_open = false;
+        let (texts, _) = run_migration(&ctx, &mut state, egui::RawInput::default());
+        assert!(texts.iter().any(|t| t == "▸ Enter path manually"));
+        assert!(
+            !texts.iter().any(|t| t == "Scan Folder"),
+            "collapsed manual path hides the inline Scan Folder action"
+        );
+    }
+
+    #[test]
+    fn settings_renders_limit_tiles_and_right_aligned_behavior_pill() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            ..Default::default()
+        };
+        state.settings.root_edit = "C:\\ws".to_string();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let actions = settings(ui, &mut state);
+                    assert!(actions.is_empty());
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        let all: Vec<&str> = texts.iter().map(|(_, _, t)| t.as_str()).collect();
+        for needle in [
+            "servers/ · tools/ · runtimes/ · cache/jars/ · backups/",
+            "Open Folder",
+            "Browse…",
+            "Move Root",
+            "Servers per workspace",
+            "RAM per server",
+            "1024–4096 MB",
+            "Max players cap",
+            "Remote servers",
+            "Local-only",
+            "Behavior",
+            "Always Active",
+        ] {
+            assert!(
+                all.contains(&needle),
+                "settings missing {needle:?}, got {all:?}"
+            );
+        }
+        assert_eq!(
+            texts.iter().filter(|(_, _, t)| t == "C:\\ws").count(),
+            1,
+            "the workspace path is shown only inside the input, not duplicated above it"
+        );
+
+        let pos = |name: &str| {
+            texts
+                .iter()
+                .find(|(_, _, t)| t == name)
+                .map(|(p, _, _)| *p)
+                .unwrap_or_else(|| panic!("painted text not found: {name:?}"))
+        };
+        assert!((pos("Open Folder").y - pos("Browse…").y).abs() < 2.0);
+        assert!((pos("Browse…").y - pos("Move Root").y).abs() < 2.0);
+
+        let servers = pos("Servers per workspace");
+        let ram = pos("RAM per server");
+        let players = pos("Max players cap");
+        let remote = pos("Remote servers");
+        assert!(
+            (servers.y - ram.y).abs() < 2.0,
+            "tiles form a 2x2 grid (servers {servers:?}, ram {ram:?})"
+        );
+        assert!(
+            (players.y - remote.y).abs() < 2.0,
+            "tiles form a 2x2 grid (players {players:?}, remote {remote:?})"
+        );
+        assert!(ram.x > servers.x + 100.0, "RAM tile sits in the right column");
+        assert!(players.y > servers.y + 20.0, "players tile sits in row two");
+
+        let title = pos("Keep Servers Running When Returning to Projects Hub");
+        let enabled = pos("Always Active");
+        assert!(
+            enabled.x > title.x + 400.0,
+            "Always Active badge sits at the far right of the behavior row (title x {}, badge x {})",
+            title.x,
+            enabled.x
+        );
+        assert!(
+            (enabled.y - title.y).abs() < 40.0,
+            "Always Active badge shares the behavior row (title y {}, badge y {})",
+            title.y,
+            enabled.y
+        );
+        assert!(enabled.x < 1300.0, "settings column stays constrained at 1600px");
+        assert!(
+            !all.contains(&"Enabled"),
+            "the behavior row uses a static read-only badge, not a toggle label"
+        );
     }
 
     #[test]
@@ -6413,9 +7903,9 @@ mod tests {
         output.drop_without_applying_deltas();
     }
 
-    /// Every pane's cards use the full window width instead of a 760px
-    /// design cap (item 5): at 1600px the widest card must stretch well
-    /// past the old cap.
+    /// Every secondary Hub pane (Migration, Runtimes, Tunnels, Backups and
+    /// Settings) shares the centered ~940px reading column with 14px gaps and
+    /// 18px card padding so cards don't stretch across a 16:9 widescreen.
     #[test]
     fn cards_stretch_across_the_full_pane() {
         let ctx = egui::Context::default();
@@ -6490,10 +7980,17 @@ mod tests {
                 .filter(|(_, rad, fill)| *rad == 14 && *fill == CARD)
                 .map(|(r, _, _)| r.width())
                 .fold(0.0f32, f32::max);
-            assert!(
-                widest >= 1300.0,
-                "{tab:?} cards stretch across the pane (widest {widest}px, the old cap would cap them at 760px)"
-            );
+            match tab {
+                HubTab::Migration
+                | HubTab::Runtimes
+                | HubTab::Tunnels
+                | HubTab::Backups
+                | HubTab::Settings => assert!(
+                    (800.0..=960.0).contains(&widest),
+                    "{tab:?} cards sit in the centered ~940px column (widest {widest}px)"
+                ),
+                HubTab::Projects => {}
+            }
             output.drop_without_applying_deltas();
         }
     }

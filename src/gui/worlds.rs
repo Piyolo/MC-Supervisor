@@ -4,6 +4,7 @@
 //! shell work (native pickers) through [`WorldsAction`].
 
 use super::hub::{bytes_label, relative_time};
+use super::icons;
 use super::theme;
 use super::versions::Toast;
 use super::worker::{EngineCmd, WorldsCmd, WorldsEvent};
@@ -141,28 +142,13 @@ pub fn worlds_tab(
                     ui.add_space(6.0);
                 }
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(egui::Button::new(
-                            RichText::new("Import world .zip…").size(12.0),
-                        ))
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::action_button(ui, "worlds-import", "Import world .zip…", true)
                         .clicked()
                     {
                         action = Some(WorldsAction::Import);
                     }
-                    if ui
-                        .add_enabled(
-                            !state.loading,
-                            egui::Button::new(RichText::new("⟳ Refresh").size(12.0)),
-                        )
-                        .on_hover_text("Re-scan the server folder for worlds")
-                        .clicked()
-                    {
-                        state.error = None;
-                        state.loading = true;
-                        commands.push(EngineCmd::Worlds(WorldsCmd::List));
-                    }
-                    theme::refresh_indicator(ui, state.loading, "Refreshing…");
                     if online {
                         ui.label(
                             RichText::new("Stop the server to reset a world.")
@@ -170,25 +156,41 @@ pub fn worlds_tab(
                                 .color(theme::MUTED),
                         );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::refresh_button(
+                            ui,
+                            "worlds-refresh",
+                            "Refresh",
+                            !state.loading,
+                        )
+                        .on_hover_text("Re-scan the server folder for worlds")
+                        .clicked()
+                        {
+                            state.error = None;
+                            state.loading = true;
+                            commands.push(EngineCmd::Worlds(WorldsCmd::List));
+                        }
+                        theme::refresh_indicator(ui, state.loading, "Refreshing…");
+                    });
                 });
                 ui.add_space(12.0);
 
                 if !state.loaded {
-                    ui.label(
-                        RichText::new("Scanning worlds…")
-                            .size(12.0)
-                            .color(theme::MUTED),
+                    theme::empty_state(
+                        ui,
+                        icons::NavIcon::Globe,
+                        "Scanning worlds…",
+                        "Looking for folders with a level.dat in the server directory.",
+                        120.0,
                     );
                 } else if state.rows.is_empty() {
-                    ui.label(
-                        RichText::new("No worlds yet.")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                    ui.label(
-                        RichText::new("They appear here the first time the server generates one.")
-                            .size(11.0)
-                            .color(theme::MUTED),
+                    theme::empty_state(
+                        ui,
+                        icons::NavIcon::Globe,
+                        "No worlds yet",
+                        "They appear here the first time the server generates one.",
+                        132.0,
                     );
                 }
 
@@ -271,41 +273,43 @@ fn world_row(
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
                     let confirming = state.pending_reset.as_deref() == Some(row.name.as_str());
                     if confirming {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Confirm Reset").color(egui::Color32::WHITE),
-                                )
-                                .fill(theme::RED),
+                        let confirm = ui.add(
+                            egui::Button::new(
+                                RichText::new("Confirm Reset").color(egui::Color32::WHITE),
                             )
-                            .clicked()
-                        {
+                            .fill(theme::RED),
+                        );
+                        let confirm = confirm.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        theme::hover_polish(ui, ("worlds-confirm", &row.name), &confirm, 8);
+                        if confirm.clicked() {
                             if let Some(cmd) = state.confirm_reset() {
                                 commands.push(EngineCmd::Worlds(cmd));
                             }
                         }
-                        if ui.add(egui::Button::new("Cancel")).clicked() {
+                        if theme::action_button(ui, ("worlds-cancel", &row.name), "Cancel", true)
+                            .clicked()
+                        {
                             state.cancel_reset();
                         }
                     } else {
-                        if ui
-                            .add_enabled(
-                                !online,
-                                egui::Button::new(RichText::new("Reset").size(12.0)),
-                            )
+                        if theme::action_button(ui, ("worlds-reset", &row.name), "Reset", !online)
                             .on_disabled_hover_text("Stop the server before resetting a world")
                             .clicked()
                         {
                             state.request_reset(&row.name);
                         }
-                        if ui
-                            .add(egui::Button::new(RichText::new("Export .zip").size(12.0)))
-                            .clicked()
+                        if theme::action_button(
+                            ui,
+                            ("worlds-export", &row.name),
+                            "Export .zip",
+                            true,
+                        )
+                        .clicked()
                         {
                             *action = Some(WorldsAction::Export(row.name.clone()));
                         }

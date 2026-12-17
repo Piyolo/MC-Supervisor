@@ -69,6 +69,76 @@ pub fn write_png(key: &str) -> Vec<u8> {
     crate::png::encode_rgba_8(64, 64, &rgba(key))
 }
 
+/// Decoded custom server icon: the encoded `server-icon.png`, the 64×64
+/// RGBA raster for live previews, and the picked file's display name.
+pub struct CustomIcon {
+    pub png: Vec<u8>,
+    pub rgba: Vec<u8>,
+    pub name: String,
+}
+
+/// Decode a user-picked PNG/JPG, scale it to 64×64, and return both its
+/// RGBA preview raster and its encoded `server-icon.png` bytes.
+pub fn custom_icon(path: &std::path::Path) -> Result<CustomIcon, String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("Could not open icon: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("Could not read icon: {e}"))?;
+    let decoded = reader
+        .decode()
+        .map_err(|e| format!("Unsupported image — pick a PNG or JPG ({e})"))?;
+    let resized = decoded
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let rgba = resized.as_raw().clone();
+    let png = crate::png::encode_rgba_8(64, 64, &rgba);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "custom icon".to_string());
+    Ok(CustomIcon { png, rgba, name })
+}
+
+/// Decode a user-picked PNG/JPG, scale it to 64×64 and encode it as an RGBA
+/// `server-icon.png` using the same PNG encoder as the presets.
+pub fn custom_png(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    custom_icon(path).map(|icon| icon.png)
+}
+
+/// Draw a custom icon's 64×64 RGBA raster at `size` px, caching the texture
+/// in egui's temp store by raster hash.
+pub fn custom_tile(ui: &mut Ui, rgba: &[u8], size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let texture = custom_texture(ui.ctx(), rgba);
+    ui.painter().image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    response
+}
+
+fn custom_texture(ctx: &egui::Context, rgba: &[u8]) -> TextureHandle {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in rgba {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    let id = egui::Id::unique(("mc-supervisor-custom-preview", hash));
+    if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
+        return texture;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], rgba);
+    let texture = ctx.load_texture(
+        format!("server-icon-custom-{hash:016x}"),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
 /// The 64×64 RGBA raster: every 16×16 art cell scaled 4×, alpha opaque.
 fn rgba(key: &str) -> Vec<u8> {
     const SIZE: usize = 64;
@@ -587,5 +657,37 @@ mod tests {
             vec![egui::vec2(44.0, 44.0), egui::vec2(64.0, 64.0)],
             "each tile is drawn at exactly the size it was asked for"
         );
+    }
+
+    #[test]
+    fn custom_png_scales_picked_images_to_64() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("avatar.png");
+        let pixels = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, // red, green
+            0, 0, 255, 255, 255, 255, 0, 255, // blue, yellow
+        ];
+        std::fs::write(&src, crate::png::encode_rgba_8(2, 2, &pixels)).unwrap();
+        let bytes = custom_png(&src).expect("a small PNG is accepted");
+        let decoded = image::load_from_memory(&bytes)
+            .expect("output is a valid PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (64, 64));
+        let tl = decoded.get_pixel(0, 0);
+        assert!(
+            tl[0] > 200 && tl[1] < 60 && tl[2] < 60,
+            "top-left stays red, got {:?}",
+            tl
+        );
+        let br = decoded.get_pixel(63, 63);
+        assert!(
+            br[0] > 200 && br[1] > 200 && br[2] < 80,
+            "bottom-right stays yellow, got {:?}",
+            br
+        );
+
+        let bad = dir.path().join("broken.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        assert!(custom_png(&bad).is_err());
     }
 }

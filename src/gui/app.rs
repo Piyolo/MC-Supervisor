@@ -515,8 +515,11 @@ impl App {
         }
     }
 
-    /// Re-scan system Java installations (Java Runtimes pane Scan Java).
+    /// Re-scan system Java installations (Java Runtimes pane Scan System).
     fn scan_java(&mut self) {
+        if self.hub.runtimes.scanning_java {
+            return;
+        }
         self.hub.runtimes.scanning_java = true;
         self.hub.runtimes.error.clear();
         if self
@@ -532,6 +535,9 @@ impl App {
 
     /// Re-scan Eclipse Temurin + the workspace JDK catalog on the worker.
     fn scan_temurin(&mut self) {
+        if self.hub.runtimes.loading {
+            return;
+        }
         self.hub.runtimes.loading = true;
         self.hub.runtimes.error.clear();
         if self
@@ -1143,10 +1149,21 @@ impl App {
                 .corner_radius(egui::CornerRadius::same(7))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.checkbox(
-                        &mut next,
-                        egui::RichText::new("Minecraft Authentication (Online Mode)").strong(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Minecraft Authentication (Online Mode)")
+                                .strong(),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if theme::toggle_switch(ui, "server-settings-auth", online).clicked()
+                                {
+                                    next = !online;
+                                }
+                            },
+                        );
+                    });
                     ui.label(
                         egui::RichText::new(
                             "Disable this if you or your friends are playing on a cracked / \
@@ -1342,11 +1359,18 @@ impl App {
     /// Switch hub panes, refreshing whichever disk-derived state the pane
     /// shows first (the panes themselves stay free of filesystem access).
     fn open_tab(&mut self, tab: hub::HubTab) {
+        if tab == self.hub.tab {
+            return;
+        }
         self.hub.tab = tab;
         match tab {
             hub::HubTab::Runtimes => {
-                self.scan_java();
-                self.request_jdk_rows();
+                if !self.hub.runtimes.scanning_java {
+                    self.scan_java();
+                }
+                if !self.hub.runtimes.loading {
+                    self.request_jdk_rows();
+                }
             }
             hub::HubTab::Tunnels => {
                 self.hub.playit_installed = self.hub.workspace.shared_playit().is_some();
@@ -1953,6 +1977,44 @@ mod tests {
         );
     }
 
+    /// Re-clicking the active Runtimes tab must be a no-op: opening it once
+    /// kicks the Java + catalog scans, but a second selection while already
+    /// active must not respawn them.
+    #[test]
+    fn re_clicking_the_active_runtimes_tab_does_not_retrigger_scans() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        // Let the startup one-shot ScanJava land first so its state does not
+        // blur the pane-entry assertion below.
+        pump(&mut app, |a| a.hub.runtimes.scanned);
+        assert_eq!(app.hub.tab, hub::HubTab::Projects);
+        assert!(!app.hub.runtimes.scanning_java);
+        assert!(!app.hub.runtimes.loading);
+
+        app.dispatch_hub(hub::Action::SetTab(hub::HubTab::Runtimes));
+        assert_eq!(app.hub.tab, hub::HubTab::Runtimes);
+        assert!(
+            app.hub.runtimes.scanning_java,
+            "the first activation triggers the initial Java auto-scan"
+        );
+        assert!(
+            app.hub.runtimes.loading,
+            "the first activation asks the worker for the runtime catalog"
+        );
+        pump(&mut app, |a| {
+            !a.hub.runtimes.scanning_java && !a.hub.runtimes.loading
+        });
+
+        // Re-clicking the active sidebar item emits no SetTab action (covered
+        // headlessly in hub.rs), and even a repeated SetTab is ignored here.
+        app.dispatch_hub(hub::Action::SetTab(hub::HubTab::Runtimes));
+        assert_eq!(app.hub.tab, hub::HubTab::Runtimes);
+        assert!(
+            !app.hub.runtimes.scanning_java && !app.hub.runtimes.loading,
+            "re-clicking Java Runtimes while active must not spawn another scan"
+        );
+    }
+
     /// The same round trip for the Workspace Backups pane: the snapshot
     /// walk (recursive sizes + `snapshot.json` reads) belongs to the
     /// worker, and the pane's spinner tracks the real reply.
@@ -2460,6 +2522,7 @@ mod tests {
         crate::workspace::CreateRequest {
             name: "A Fresh Start".to_string(),
             icon: "grass".to_string(),
+            icon_png: None,
             target: crate::versions::Target {
                 project: "paper".to_string(),
                 mc: "1.21.11".to_string(),

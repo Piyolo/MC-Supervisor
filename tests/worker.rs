@@ -423,6 +423,7 @@ fn create_request(name: &str, target: Target) -> CreateRequest {
     CreateRequest {
         name: name.to_string(),
         icon: "diamond".to_string(),
+        icon_png: None,
         target,
         port: 25570,
         gamemode: "creative".to_string(),

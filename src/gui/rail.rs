@@ -7,6 +7,7 @@
 //! a `FetchLists` refresh so the cards reflect what the server wrote to disk.
 
 use super::dashboard::DashboardState;
+use super::icons;
 use super::theme;
 use super::ui_state::controls_for;
 use super::worker::EngineCmd;
@@ -102,7 +103,14 @@ pub fn players_card(
         ui.add_space(6.0);
 
         if players.is_empty() {
-            ui.label(RichText::new("No players online").color(theme::MUTED));
+            theme::empty_state(
+                ui,
+                icons::NavIcon::Shield,
+                "No players online",
+                "Players appear here as soon as they join the server.",
+                96.0,
+            );
+            ui.add_space(8.0);
         }
         for name in players {
             let whitelisted = state.lists.whitelist.iter().any(|w| w == name);
@@ -116,6 +124,8 @@ pub fn players_card(
                 [ui.available_width(), 27.0],
                 egui::Button::new(RichText::new(label).monospace().size(12.5)).selected(selected),
             );
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            theme::hover_polish(ui, ("rail-player", name.as_str()), &response, 6);
             if response.clicked() {
                 state.selected_player = Some(name.clone());
             }
@@ -145,32 +155,33 @@ pub fn players_card(
                 let can_act = enabled;
                 let mut clicked: Option<ModAction> = None;
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(can_act, egui::Button::new("Kick")).clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::action_button(ui, "mod-kick", "Kick", can_act).clicked() {
                         clicked = Some(ModAction::Kick);
                     }
-                    if ui
-                        .add_enabled(
-                            can_act,
-                            egui::Button::new("Ban").fill(theme::RED.gamma_multiply(0.18)),
-                        )
-                        .clicked()
-                    {
+                    let ban = ui.add_enabled(
+                        can_act,
+                        egui::Button::new("Ban").fill(theme::RED.gamma_multiply(0.18)),
+                    );
+                    let ban = if can_act {
+                        ban.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        ban
+                    };
+                    theme::hover_polish(ui, "mod-ban", &ban, 6);
+                    if ban.clicked() {
                         clicked = Some(ModAction::Ban);
                     }
-                    if ui.add_enabled(can_act, egui::Button::new("Op")).clicked() {
+                    if theme::action_button(ui, "mod-op", "Op", can_act).clicked() {
                         clicked = Some(ModAction::Op);
                     }
-                    if ui.add_enabled(can_act, egui::Button::new("Deop")).clicked() {
+                    if theme::action_button(ui, "mod-deop", "Deop", can_act).clicked() {
                         clicked = Some(ModAction::Deop);
                     }
-                    if ui
-                        .add_enabled(can_act, egui::Button::new("Whitelist +"))
-                        .clicked()
-                    {
+                    if theme::action_button(ui, "mod-wl-add", "Whitelist +", can_act).clicked() {
                         clicked = Some(ModAction::WhitelistAdd);
                     }
-                    if ui
-                        .add_enabled(can_act, egui::Button::new("Whitelist −"))
+                    if theme::action_button(ui, "mod-wl-remove", "Whitelist −", can_act)
                         .clicked()
                     {
                         clicked = Some(ModAction::WhitelistRemove);
@@ -207,10 +218,7 @@ pub fn whitelist_card(
                 } else {
                     "Turn on"
                 };
-                if ui
-                    .add_enabled(enabled, egui::Button::new(toggle_label))
-                    .clicked()
-                {
+                if theme::action_button(ui, "whitelist-toggle", toggle_label, enabled).clicked() {
                     commands.push(EngineCmd::Raw(whitelist_toggle(state.lists.on).to_string()));
                     commands.push(EngineCmd::FetchLists);
                 }
@@ -231,17 +239,28 @@ pub fn whitelist_card(
 
         let entries = state.lists.whitelist.clone();
         if entries.is_empty() {
-            ui.label(RichText::new("No whitelisted players").color(theme::MUTED));
+            theme::empty_state(
+                ui,
+                icons::NavIcon::Shield,
+                "No whitelisted players",
+                "Add a player above to allow them to join.",
+                96.0,
+            );
         }
         for name in &entries {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(name).monospace().size(12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
+                    let remove = ui
                         .add_enabled(enabled, egui::Button::new("✕"))
-                        .on_hover_text("Remove from whitelist")
-                        .clicked()
-                    {
+                        .on_hover_text("Remove from whitelist");
+                    let remove = if enabled {
+                        remove.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        remove
+                    };
+                    theme::hover_polish(ui, ("whitelist-remove", name.as_str()), &remove, 6);
+                    if remove.clicked() {
                         commands.push(EngineCmd::Raw(ModAction::WhitelistRemove.command(name)));
                         commands.push(EngineCmd::FetchLists);
                     }
@@ -278,17 +297,28 @@ pub fn bans_card(
 
         let entries = state.lists.banned.clone();
         if entries.is_empty() {
-            ui.label(RichText::new("No banned players").color(theme::MUTED));
+            theme::empty_state(
+                ui,
+                icons::NavIcon::Shield,
+                "No banned players",
+                "Ban a player above to keep them off the server.",
+                96.0,
+            );
         }
         for name in &entries {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(name).monospace().size(12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
+                    let unban = ui
                         .add_enabled(enabled, egui::Button::new("✕"))
-                        .on_hover_text("Unban")
-                        .clicked()
-                    {
+                        .on_hover_text("Unban");
+                    let unban = if enabled {
+                        unban.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        unban
+                    };
+                    theme::hover_polish(ui, ("bans-remove", name.as_str()), &unban, 6);
+                    if unban.clicked() {
                         commands.push(EngineCmd::Raw(ModAction::Pardon.command(name)));
                         commands.push(EngineCmd::FetchLists);
                     }
@@ -309,16 +339,21 @@ fn add_entry_row(
     build: impl Fn(&str) -> String,
 ) {
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - 70.0).max(100.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let width = (ui.available_width() - 78.0).max(100.0);
         ui.add(
             egui::TextEdit::singleline(input)
                 .hint_text(hint)
                 .desired_width(width),
         );
         let name = input.trim().to_string();
-        if ui
-            .add_enabled(enabled && !name.is_empty(), egui::Button::new(button))
-            .clicked()
+        if theme::action_button(
+            ui,
+            ("rail-add-entry", hint),
+            button,
+            enabled && !name.is_empty(),
+        )
+        .clicked()
         {
             commands.push(EngineCmd::Raw(build(&name)));
             commands.push(EngineCmd::FetchLists);

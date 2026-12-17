@@ -1025,53 +1025,56 @@ fn build_row(ui: &mut egui::Ui, build: &Build, layout: &TableLayout, flags: RowF
             .max_rect(actions_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    actions.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
-    actions.spacing_mut().item_spacing.x = 6.0;
+    actions.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+    actions.spacing_mut().item_spacing.x = 8.0;
     let mut hit = RowHit::None;
     if flags.current {
         actions
             .add_enabled(false, egui::Button::new("Current"))
             .on_disabled_hover_text("This build is already installed");
     } else if flags.confirming {
-        if actions
-            .add(
-                egui::Button::new(RichText::new("Confirm Delete").color(egui::Color32::WHITE))
-                    .fill(theme::RED),
-            )
-            .clicked()
-        {
+        let confirm = actions.add(
+            egui::Button::new(RichText::new("Confirm Delete").color(egui::Color32::WHITE))
+                .fill(theme::RED),
+        );
+        let confirm = confirm.on_hover_cursor(egui::CursorIcon::PointingHand);
+        theme::hover_polish(&actions, "versions-confirm-delete", &confirm, 6);
+        if confirm.clicked() {
             hit = RowHit::ConfirmDelete;
         }
-        if actions.add(egui::Button::new("Cancel")).clicked() {
+        if theme::action_button(&mut actions, "versions-cancel-delete", "Cancel", true).clicked() {
             hit = RowHit::CancelDelete;
         }
     } else if flags.cached {
-        if actions
-            .add_enabled(
-                flags.delete_enabled,
-                egui::Button::new(RichText::new("Delete").size(12.0)),
-            )
-            .clicked()
+        if theme::action_button(
+            &mut actions,
+            ("versions-delete", build.id),
+            "Delete",
+            flags.delete_enabled,
+        )
+        .clicked()
         {
             hit = RowHit::Delete;
         }
-        if actions
-            .add_enabled(
-                flags.install_enabled,
-                egui::Button::new(RichText::new(flags.install_label).size(12.0)),
-            )
-            .on_disabled_hover_text(flags.install_hint)
-            .clicked()
-        {
-            hit = RowHit::Install;
-        }
-    } else if actions
-        .add_enabled(
+        if theme::action_button(
+            &mut actions,
+            ("versions-install", build.id),
+            flags.install_label,
             flags.install_enabled,
-            egui::Button::new(flags.install_label),
         )
         .on_disabled_hover_text(flags.install_hint)
         .clicked()
+        {
+            hit = RowHit::Install;
+        }
+    } else if theme::action_button(
+        &mut actions,
+        ("versions-install", build.id),
+        flags.install_label,
+        flags.install_enabled,
+    )
+    .on_disabled_hover_text(flags.install_hint)
+    .clicked()
     {
         hit = RowHit::Install;
     }
@@ -1130,7 +1133,9 @@ pub fn versions_tab(
                         } else {
                             ui.colored_label(theme::AMBER, format!("Java {required} missing"));
                             let can = !state.busy && state.java_download.is_none();
-                            if ui.add_enabled(can, egui::Button::new("Download")).clicked() {
+                            if theme::action_button(ui, "versions-download-jdk", "Download", can)
+                                .clicked()
+                            {
                                 commands.push(EngineCmd::Versions(VersionsCmd::DownloadJdk {
                                     major: required,
                                 }));
@@ -1141,6 +1146,7 @@ pub fn versions_tab(
             }
             // The old header action is gone: every row owns its own button.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 theme::caption(
                     ui,
                     &format!(
@@ -1149,14 +1155,14 @@ pub fn versions_tab(
                         state.cache.len()
                     ),
                 );
-                ui.add_space(8.0);
-                if ui
-                    .add_enabled(
-                        !state.refreshing,
-                        egui::Button::new(RichText::new("⟳ Refresh").size(12.0)),
-                    )
-                    .on_hover_text("Re-check targets, versions, cache and Java")
-                    .clicked()
+                if theme::refresh_button(
+                    ui,
+                    "versions-refresh",
+                    "Refresh",
+                    !state.refreshing,
+                )
+                .on_hover_text("Re-check targets, versions, cache and Java")
+                .clicked()
                 {
                     for cmd in state.refresh() {
                         commands.push(EngineCmd::Versions(cmd));
@@ -1176,6 +1182,7 @@ pub fn versions_tab(
         // --- staged banner + cancel ---------------------------------------
         if let Some(s) = &state.staged {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
                     RichText::new(format!(
                         "Staged: {} — applies on next start/restart",
@@ -1183,8 +1190,7 @@ pub fn versions_tab(
                     ))
                     .color(theme::ACCENT_SOFT),
                 );
-                if ui
-                    .add_enabled(!state.busy, egui::Button::new("Cancel"))
+                if theme::action_button(ui, "versions-cancel-staged", "Cancel", !state.busy)
                     .clicked()
                 {
                     commands.push(EngineCmd::Versions(VersionsCmd::CancelStaged));
@@ -1450,7 +1456,14 @@ pub fn versions_tab(
                             .color(theme::MUTED),
                         );
                         ui.add_space(4.0);
-                        if ui.button("Show experimental builds").clicked() {
+                        if theme::action_button(
+                            ui,
+                            "versions-show-experimental",
+                            "Show experimental builds",
+                            true,
+                        )
+                        .clicked()
+                        {
                             state.show_experimental = true;
                             ui.ctx().request_repaint();
                         }
