@@ -138,13 +138,18 @@ pub fn backups_tab(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let can_snapshot = !online && !state.busy;
-                    if theme::action_button(ui, "backups-snapshot-now", "Snapshot now", can_snapshot)
-                        .on_disabled_hover_text(if state.busy {
-                            "A snapshot job is already running"
-                        } else {
-                            "Stop the server to take a snapshot"
-                        })
-                        .clicked()
+                    if theme::action_button(
+                        ui,
+                        "backups-snapshot-now",
+                        "Snapshot now",
+                        can_snapshot,
+                    )
+                    .on_disabled_hover_text(if state.busy {
+                        "A snapshot job is already running"
+                    } else {
+                        "Stop the server to take a snapshot"
+                    })
+                    .clicked()
                     {
                         state.busy = true;
                         state.error = None;

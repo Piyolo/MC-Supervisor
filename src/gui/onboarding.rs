@@ -57,7 +57,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut Onboarding) -> Option<Action> {
             state.report = None;
             state.picked_jar = None;
         }
-        if ui.button("Browse…").clicked() {
+        let browse = ui.button("Browse…");
+        super::theme::hover_polish(ui, "onboarding-browse", &browse, 6);
+        if browse.clicked() {
             // Synchronous native picker: acceptable here, it only ever runs
             // from a click handler (never per-frame).
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -66,10 +68,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut Onboarding) -> Option<Action> {
                 state.picked_jar = None;
             }
         }
-        if ui
-            .add_enabled(!state.busy, egui::Button::new("Validate"))
-            .clicked()
-        {
+        let validate = ui.add_enabled(!state.busy, egui::Button::new("Validate"));
+        super::theme::hover_polish(ui, "onboarding-validate", &validate, 6);
+        if validate.clicked() {
             state.busy = true;
             state.report = None;
             state.picked_jar = None;
@@ -132,27 +133,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut Onboarding) -> Option<Action> {
             }
             ui.horizontal(|ui| {
                 ui.label("Server jar:");
-                egui::ComboBox::from_id_salt("onboarding-jar")
-                    .selected_text(state.picked_jar.clone().unwrap_or_default())
-                    .show_ui(ui, |ui| {
-                        for candidate in &report.jar_candidates {
-                            ui.selectable_value(
-                                &mut state.picked_jar,
-                                Some(candidate.clone()),
-                                candidate,
-                            );
-                        }
-                    });
+                let selected_text = state.picked_jar.clone().unwrap_or_default();
+                let options = report
+                    .jar_candidates
+                    .iter()
+                    .map(|c| (Some(c.clone()), c.clone()));
+                if let Some(picked) = super::theme::dropdown(
+                    ui,
+                    "onboarding-jar",
+                    0.0,
+                    &selected_text,
+                    &state.picked_jar,
+                    options,
+                ) {
+                    state.picked_jar = picked;
+                }
             });
         }
 
-        if ui
-            .add_enabled(
-                continue_enabled(Some(report)),
-                egui::Button::new("Continue"),
-            )
-            .clicked()
-        {
+        let cont = ui.add_enabled(
+            continue_enabled(Some(report)),
+            egui::Button::new("Continue"),
+        );
+        super::theme::hover_polish(ui, "onboarding-continue", &cont, 6);
+        if cont.clicked() {
             action = Some(Action::Continue);
         }
     }

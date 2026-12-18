@@ -151,6 +151,16 @@ impl WorkspaceBook {
             })
     }
 
+    /// Drop a workspace by name. The caller persists the book and is
+    /// responsible for checking that the workspace is not in use.
+    pub fn remove(&mut self, name: &str) -> Option<Workspace> {
+        let idx = self
+            .workspaces
+            .iter()
+            .position(|w| w.name.eq_ignore_ascii_case(name))?;
+        Some(self.workspaces.remove(idx))
+    }
+
     /// Register a new workspace at `path`. Duplicate names and duplicate
     /// paths are refused so the switcher never shows two identical rows.
     pub fn add(&mut self, name: &str, path: &Path) -> Result<Workspace, String> {
@@ -402,6 +412,64 @@ impl WorkspaceIndex {
             n += 1;
         }
     }
+
+    /// Drop entries whose resolved folder lies inside a different workspace's
+    /// root. Legacy auto-linking could copy one workspace's server into
+    /// whichever workspace happened to be active; pruning keeps every
+    /// workspace strictly to its own servers (plus external linked folders).
+    /// Returns `true` when anything was removed.
+    pub fn retain_workspace_owned_entries(
+        &mut self,
+        workspace: &Workspace,
+        workspaces: &[Workspace],
+    ) -> bool {
+        let before = self.servers.len();
+        self.servers.retain(|entry| {
+            !belongs_to_other_workspace(&workspace.server_path(entry), workspace, workspaces)
+        });
+        before != self.servers.len()
+    }
+}
+
+/// Normalized path string for containment checks: canonicalized when the
+/// folder exists, lowercase (Windows paths are case-insensitive), no `\\?\`
+/// prefix and no trailing separators.
+fn comparable_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().to_ascii_lowercase();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+    text.trim_end_matches(['\\', '/']).to_string()
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    let path = comparable_path(path);
+    let root = comparable_path(root);
+    if path.is_empty() || root.is_empty() {
+        return false;
+    }
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with(['\\', '/']))
+}
+
+/// The workspace whose root most specifically contains `path` (the longest
+/// root wins, so a workspace nested inside another root owns its folders).
+pub fn owner_workspace<'a>(path: &Path, workspaces: &'a [Workspace]) -> Option<&'a Workspace> {
+    workspaces
+        .iter()
+        .filter(|w| path_within(path, &w.path))
+        .max_by_key(|w| comparable_path(&w.path).len())
+}
+
+/// True when `path` belongs to a known workspace other than `active`.
+pub fn belongs_to_other_workspace(
+    path: &Path,
+    active: &Workspace,
+    workspaces: &[Workspace],
+) -> bool {
+    owner_workspace(path, workspaces)
+        .is_some_and(|owner| comparable_path(&owner.path) != comparable_path(&active.path))
 }
 
 // -- Plan limits ------------------------------------------------------------
@@ -1281,6 +1349,67 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Guard the permanent workspace deletion: the target must be an absolute,
+/// concrete folder (never a drive root, the user profile, the app config
+/// folder, or one of their ancestors) and must not be a symlink.
+pub fn validate_workspace_root_for_delete(path: &Path, config_dir: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
+        return Err("workspace root path is empty".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("workspace root must be an absolute folder".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("workspace root must not contain '..'".to_string());
+    }
+    if path.file_name().is_none() || path.parent().is_none() {
+        return Err("refusing to delete a drive or filesystem root".to_string());
+    }
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+    };
+    if let Some(meta) = &meta {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to delete a workspace root that is a symlink".to_string());
+        }
+        if !meta.is_dir() {
+            return Err(format!("{} is not a folder", path.display()));
+        }
+    }
+
+    let resolved = if meta.is_some() {
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    if resolved.parent().is_none()
+        || !resolved
+            .components()
+            .any(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("refusing to delete a drive or filesystem root".to_string());
+    }
+
+    let config_resolved =
+        std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    if config_resolved.starts_with(&resolved) {
+        return Err("refusing to delete a folder that contains the app configuration".to_string());
+    }
+    if let Some(home) = home_dir() {
+        let home_resolved = std::fs::canonicalize(&home).unwrap_or(home);
+        if resolved == home_resolved {
+            return Err("refusing to delete the user profile folder".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Link the pre-workspace server (from `app_settings.toml` / `supervisor.toml`)
 /// into the workspace exactly once. Returns `true` when an entry was added.
 ///
@@ -1302,6 +1431,14 @@ pub fn auto_link_once(
     if !server_dir.is_dir() {
         book.auto_link_done = true;
         return false;
+    }
+    // A remembered folder owned by another workspace must never be linked
+    // into the active one.
+    if let Some(active) = book.active_workspace().or_else(|| book.workspaces.first()) {
+        if belongs_to_other_workspace(&server_dir, active, &book.workspaces) {
+            book.auto_link_done = true;
+            return false;
+        }
     }
 
     let slug = index.unique_slug(&name);
@@ -1829,6 +1966,123 @@ mod tests {
         assert!(!auto_link_once(&config_dir, &mut book, &mut index));
         assert_eq!(index.servers.len(), 1);
         assert_eq!(index.servers[0].slug, "kept");
+    }
+
+    #[test]
+    fn nested_workspace_roots_are_owned_by_the_innermost_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let default_ws = Workspace {
+            name: "Default".into(),
+            path: tmp.path().join("root"),
+        };
+        let other_ws = Workspace {
+            name: "Other".into(),
+            path: default_ws.path.join("other"),
+        };
+        let workspaces = vec![default_ws.clone(), other_ws.clone()];
+
+        let default_server = default_ws.server_dir("alpha");
+        let other_server = other_ws.server_dir("beta");
+        let external = tmp.path().join("elsewhere");
+        assert_eq!(
+            owner_workspace(&default_server, &workspaces).map(|w| w.name.as_str()),
+            Some("Default")
+        );
+        assert_eq!(
+            owner_workspace(&other_server, &workspaces).map(|w| w.name.as_str()),
+            Some("Other"),
+            "the nested root wins over the enclosing Default root"
+        );
+        assert_eq!(owner_workspace(&external, &workspaces), None);
+        assert!(belongs_to_other_workspace(
+            &other_server,
+            &default_ws,
+            &workspaces
+        ));
+        assert!(!belongs_to_other_workspace(
+            &default_server,
+            &default_ws,
+            &workspaces
+        ));
+        assert!(!belongs_to_other_workspace(
+            &external,
+            &default_ws,
+            &workspaces
+        ));
+    }
+
+    #[test]
+    fn retaining_owned_entries_drops_another_workspaces_servers_only() {
+        let tmp = TempDir::new().unwrap();
+        let default_ws = Workspace {
+            name: "Default".into(),
+            path: tmp.path().join("root"),
+        };
+        let other_ws = Workspace {
+            name: "Other".into(),
+            path: default_ws.path.join("other"),
+        };
+        let workspaces = vec![default_ws.clone(), other_ws.clone()];
+        let external = tmp.path().join("external-server");
+
+        let mut default_index = WorkspaceIndex::default();
+        default_index.upsert(ServerEntry::managed("alpha", "Alpha"));
+        default_index.upsert(ServerEntry::linked("external", "External", external));
+        default_index.upsert(ServerEntry::linked(
+            "leaked",
+            "Other Server",
+            other_ws.server_dir("other-srv"),
+        ));
+
+        assert!(default_index.retain_workspace_owned_entries(&default_ws, &workspaces));
+        let slugs: Vec<&str> = default_index
+            .servers
+            .iter()
+            .map(|e| e.slug.as_str())
+            .collect();
+        assert_eq!(slugs, ["alpha", "external"]);
+        assert!(
+            !default_index.retain_workspace_owned_entries(&default_ws, &workspaces),
+            "a clean index reports no change"
+        );
+
+        let mut other_index = WorkspaceIndex::default();
+        other_index.upsert(ServerEntry::managed("other-srv", "Other Server"));
+        assert!(
+            !other_index.retain_workspace_owned_entries(&other_ws, &workspaces),
+            "Other keeps its own managed server"
+        );
+        assert_eq!(other_index.servers.len(), 1);
+    }
+
+    #[test]
+    fn auto_link_never_pulls_in_a_folder_owned_by_another_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let config_dir = tmp.path().join("app");
+        fs::create_dir_all(&config_dir).unwrap();
+        let mut book = WorkspaceBook::fresh(&config_dir);
+        let other_root = default_root(&config_dir).join("other");
+        let other_ws = book.add("Other", &other_root).expect("add Other");
+        // The active workspace is still Default; Other's server folder is
+        // remembered as the legacy pre-workspace server.
+        let other_server = other_ws.server_dir("other-srv");
+        fs::create_dir_all(&other_server).unwrap();
+        fs::write(
+            config_dir.join("supervisor.toml"),
+            format!(
+                "server_name = \"Other Server\"\nserver_dir = \"{}\"\njar_name = \"server.jar\"\n",
+                other_server.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        let mut index = WorkspaceIndex::default();
+        assert!(
+            !auto_link_once(&config_dir, &mut book, &mut index),
+            "Other's folder must not be linked into Default"
+        );
+        assert!(index.servers.is_empty());
+        assert!(book.auto_link_done);
     }
 
     #[test]
@@ -2490,5 +2744,50 @@ mod tests {
         let got = ws.import_playit_with(None, Some(&downloads)).unwrap();
         assert_eq!(got, dest);
         assert_eq!(fs::read(&dest).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn workspace_delete_guard_rejects_dangerous_roots() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // A concrete folder outside the app config is allowed, even when it
+        // no longer exists (nothing to delete).
+        assert!(validate_workspace_root_for_delete(&ws, &config).is_ok());
+        assert!(validate_workspace_root_for_delete(&tmp.path().join("gone"), &config).is_ok());
+
+        assert!(validate_workspace_root_for_delete(Path::new(""), &config).is_err());
+        assert!(validate_workspace_root_for_delete(Path::new("ws"), &config).is_err());
+        assert!(
+            validate_workspace_root_for_delete(&ws.join("..").join("ws"), &config).is_err(),
+            "parent-dir traversal is refused"
+        );
+        let root = if cfg!(windows) {
+            PathBuf::from("C:\\")
+        } else {
+            PathBuf::from("/")
+        };
+        assert!(validate_workspace_root_for_delete(&root, &config).is_err());
+
+        // Never the app config folder or one of its ancestors.
+        assert!(validate_workspace_root_for_delete(&config, &config).is_err());
+        assert!(
+            validate_workspace_root_for_delete(tmp.path(), &config).is_err(),
+            "an ancestor of the config folder is refused"
+        );
+        if let Some(home) = home_dir() {
+            assert!(
+                validate_workspace_root_for_delete(&home, &config).is_err(),
+                "the user profile folder is refused"
+            );
+        }
+
+        // Not a regular file masquerading as a workspace root.
+        let file = tmp.path().join("ws-file");
+        fs::write(&file, b"x").unwrap();
+        assert!(validate_workspace_root_for_delete(&file, &config).is_err());
     }
 }

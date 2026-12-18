@@ -311,6 +311,14 @@ pub struct AppSettings {
     /// (Attribute documents intent — serde already defaults a missing Option.)
     #[serde(default)]
     pub java_override: Option<u32>,
+    /// Preferred width (px) of the Versions tab's left rail, saved after a
+    /// divider drag. Missing/None uses the built-in default width.
+    #[serde(default)]
+    pub versions_rail_width: Option<u32>,
+    /// Preferred width (px) of the left sidebar, saved after a divider drag.
+    /// Missing/None uses the built-in default width.
+    #[serde(default)]
+    pub sidebar_width: Option<u32>,
 }
 
 /// `<config_dir>/app_settings.toml`.
@@ -503,6 +511,8 @@ mod tests {
             jar_name: "paper-1.21.11.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
             java_override: None,
+            versions_rail_width: Some(236),
+            sidebar_width: None,
         };
         save_settings(&path, &s).unwrap();
 
@@ -524,6 +534,8 @@ mod tests {
             jar_name: "server.jar".to_string(),
             validated_at: "2026-12-09T00:00:00Z".to_string(),
             java_override: Some(17),
+            versions_rail_width: None,
+            sidebar_width: None,
         };
         save_settings(&path, &s).unwrap();
         assert_eq!(
@@ -542,6 +554,8 @@ mod tests {
         .unwrap();
         let old = load_settings(&path).expect("old settings should load");
         assert_eq!(old.java_override, None);
+        assert_eq!(old.versions_rail_width, None);
+        assert_eq!(old.sidebar_width, None);
         assert_eq!(old.jar_name, "old.jar");
 
         // Load → modify → save preserves the override.
@@ -583,6 +597,8 @@ mod tests {
             jar_name: "custom.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
             java_override: None,
+            versions_rail_width: None,
+            sidebar_width: None,
         });
 
         // changed:
@@ -625,6 +641,8 @@ mod tests {
             jar_name: "overlay.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
             java_override: None,
+            versions_rail_width: None,
+            sidebar_width: None,
         });
 
         let after = std::fs::read(&cfg_path).unwrap();

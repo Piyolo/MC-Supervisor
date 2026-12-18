@@ -99,6 +99,12 @@ pub enum EngineCmd {
     HubStop {
         slug: String,
     },
+    /// Run a lifecycle action on one server from a hub card without leaving
+    /// the hub (restart, pause, resume, drain-restart).
+    HubLifecycle {
+        slug: String,
+        action: Lifecycle,
+    },
     /// Stop every running server (close dialog "Stop all & exit").
     StopAll,
     /// Ask for a [`WorkerMsg::Hub`] snapshot right now.
@@ -190,6 +196,14 @@ pub enum EngineCmd {
     /// while servers are running.
     RelocateWorkspace {
         path: String,
+    },
+    /// Drop the active workspace from the workspace list. With
+    /// `delete_files`, permanently delete the confirmed workspace root
+    /// folder (and every server inside it) from disk first. Refused while
+    /// any server is running and guarded by strict path boundaries.
+    RemoveWorkspace {
+        path: PathBuf,
+        delete_files: bool,
     },
 }
 
@@ -797,7 +811,11 @@ fn handle(
         },
         EngineCmd::RefreshHub => {
             // Pick up workspace.json edits made outside the app too.
-            reg.index = WorkspaceIndex::load(&reg.ws.path);
+            let (index, pruned) = load_workspace_index(&reg.ws, &reg.book.workspaces);
+            if pruned {
+                let _ = index.save(&reg.ws.path);
+            }
+            reg.index = index;
             reg.refresh_usage();
             push_hub(msg_tx, ctx, reg);
             None
@@ -818,6 +836,11 @@ fn handle(
         EngineCmd::HubStop { slug } => hub_stop(runtime, reg, &slug)
             .err()
             .map(|e| WorkerMsg::Error(e.to_string())),
+        EngineCmd::HubLifecycle { slug, action } => {
+            hub_lifecycle(runtime, reg, &slug, action, ctx, msg_tx)
+                .err()
+                .map(|e| WorkerMsg::Error(e.to_string()))
+        }
         EngineCmd::StopAll => stop_all(runtime, reg),
         EngineCmd::SwitchWorkspace { name } => match reg.switch_workspace(&name) {
             Ok(name) => {
@@ -978,6 +1001,18 @@ fn handle(
             }
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
+        EngineCmd::RemoveWorkspace { path, delete_files } => {
+            match reg.remove_workspace(&path, delete_files) {
+                Ok(note) => {
+                    let _ = msg_tx.send(WorkerMsg::WorkspaceChanged {
+                        name: reg.ws.name.clone(),
+                    });
+                    let _ = msg_tx.send(WorkerMsg::Info(note));
+                    Some(WorkerMsg::Hub(reg.snapshot()))
+                }
+                Err(e) => Some(WorkerMsg::Error(e.to_string())),
+            }
+        }
         // The Settings slider edits the *focused* server's heap, but the
         // write touches `workspace.json`, so it runs here where the registry
         // is mutable (not in `handle_focused`).
@@ -1026,8 +1061,7 @@ fn handle(
                     )));
                 }
                 Err(e) => {
-                    let _ =
-                        msg_tx.send(WorkerMsg::Versions(VersionsEvent::JavaImportFailed(e)));
+                    let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::JavaImportFailed(e)));
                 }
             }
             ctx.request_repaint();
@@ -1356,6 +1390,54 @@ fn hub_start(
     runtime.block_on(Arc::clone(&sup).start())
 }
 
+/// Resolve and attach the Java launch command for `sup`'s next start.
+fn resolve_hub_launch(reg: &Registry, slug: &str, sup: &Arc<Supervisor>) -> anyhow::Result<()> {
+    let override_major = reg
+        .runtimes
+        .get(slug)
+        .and_then(|r| r.java_override)
+        .or_else(|| reg.java.override_major());
+    let runtimes = reg.java.scan(sup.config());
+    let required = java::required_for_server(sup.config());
+    let Some(launch) = java::resolve_launch(sup.config(), override_major, &runtimes) else {
+        anyhow::bail!(
+            "Java {required} is not installed — download Eclipse Temurin {required} \
+             in Java Runtimes first"
+        );
+    };
+    sup.set_java_launch(Some(launch));
+    Ok(())
+}
+
+/// Run a lifecycle action (restart/pause/resume/…) on one hub-card server.
+fn hub_lifecycle(
+    runtime: &tokio::runtime::Runtime,
+    reg: &mut Registry,
+    slug: &str,
+    action: Lifecycle,
+    ctx: &egui::Context,
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) -> anyhow::Result<()> {
+    if action == Lifecycle::Stop {
+        return hub_stop(runtime, reg, slug);
+    }
+    reg.ensure_runtime(slug, runtime, ctx, msg_tx)?;
+    let sup = {
+        let r = reg
+            .runtimes
+            .get(slug)
+            .expect("ensure_runtime just created it");
+        Arc::clone(&r.sup)
+    };
+    if matches!(
+        action,
+        Lifecycle::Start | Lifecycle::Restart | Lifecycle::DrainRestart
+    ) {
+        resolve_hub_launch(reg, slug, &sup)?;
+    }
+    runtime.block_on(lifecycle(&sup, action))
+}
+
 /// Stop one server from a hub card. An offline server is a no-op.
 fn hub_stop(runtime: &tokio::runtime::Runtime, reg: &Registry, slug: &str) -> anyhow::Result<()> {
     let Some(r) = reg.runtimes.get(slug) else {
@@ -1510,9 +1592,14 @@ impl Registry {
             .cloned()
             .unwrap_or_else(|| WorkspaceBook::fresh(&config_dir).workspaces[0].clone());
         let _ = ws.ensure_layout();
-        let mut index = WorkspaceIndex::load(&ws.path);
+        let (mut index, mut dirty) = load_workspace_index(&ws, &book.workspaces);
+        if dirty {
+            let _ = index.save(&ws.path);
+        }
 
-        let mut dirty = workspace::auto_link_once(&config_dir, &mut book, &mut index);
+        if workspace::auto_link_once(&config_dir, &mut book, &mut index) {
+            dirty = true;
+        }
         // Drop `api.playit.gg` join addresses an older parser auto-saved —
         // the API host is not a player endpoint (see `tunnel::is_api_playit_host`).
         if index.purge_api_playit_domains() {
@@ -1531,8 +1618,15 @@ impl Registry {
             match find_by_dir(&index, &ws, &cfg.server_dir) {
                 Some(entry) => entry.slug.clone(),
                 // Only adopt the pre-workspace folder when it actually exists:
-                // a deleted server must never be resurrected as a ghost card.
-                None if cfg.server_dir.is_dir() => {
+                // a deleted server must never be resurrected as a ghost card,
+                // and a folder owned by another workspace must stay there.
+                None if cfg.server_dir.is_dir()
+                    && !workspace::belongs_to_other_workspace(
+                        &cfg.server_dir,
+                        &ws,
+                        &book.workspaces,
+                    ) =>
+                {
                     let entry = legacy_entry(&index, cfg);
                     let slug = entry.slug.clone();
                     index.upsert(entry);
@@ -1851,14 +1945,15 @@ impl Registry {
                 self.base_slug.clear();
             }
             let file = crate::config::settings_path(&self.config_dir);
-            let mut s = crate::config::load_settings(&file).unwrap_or_else(|| {
-                crate::config::AppSettings {
+            let mut s =
+                crate::config::load_settings(&file).unwrap_or_else(|| crate::config::AppSettings {
                     server_dir: PathBuf::new(),
                     jar_name: self.base_cfg.jar_name.clone(),
                     validated_at: String::new(),
                     java_override: None,
-                }
-            });
+                    versions_rail_width: None,
+                    sidebar_width: None,
+                });
             s.server_dir = PathBuf::new();
             let _ = crate::config::save_settings(&file, &s);
         }
@@ -1924,7 +2019,17 @@ impl Registry {
         self.book.save(&self.config_dir)?;
         let _ = ws.ensure_layout();
         self.ws = ws;
-        self.index = WorkspaceIndex::load(&self.ws.path);
+        let (index, pruned) = load_workspace_index(&self.ws, &self.book.workspaces);
+        if pruned {
+            let _ = index.save(&self.ws.path);
+        }
+        self.index = index;
+        // The GUI's remembered legacy server belongs to one workspace only;
+        // forget the association when switching away so its config never
+        // carries into another workspace's servers.
+        self.base_slug = find_by_dir(&self.index, &self.ws, &self.base_cfg.server_dir)
+            .map(|entry| entry.slug.clone())
+            .unwrap_or_default();
         self.refresh_usage();
         self.runtimes.clear();
         self.focused = None;
@@ -2078,7 +2183,14 @@ impl Registry {
         self.book.save(&self.config_dir)?;
         updated.ensure_layout()?;
         self.ws = updated;
-        self.index = WorkspaceIndex::load(&self.ws.path);
+        let (index, pruned) = load_workspace_index(&self.ws, &self.book.workspaces);
+        if pruned {
+            let _ = index.save(&self.ws.path);
+        }
+        self.index = index;
+        self.base_slug = find_by_dir(&self.index, &self.ws, &self.base_cfg.server_dir)
+            .map(|entry| entry.slug.clone())
+            .unwrap_or_default();
         self.refresh_usage();
         self.runtimes.clear();
         self.focused = None;
@@ -2088,6 +2200,119 @@ impl Registry {
             "Workspace root moved to {}",
             self.ws.path.display()
         ))
+    }
+
+    /// Remove the active workspace from the registry. When `delete_files` is
+    /// true the confirmed workspace root is deleted from disk first (after
+    /// validating that it is a safe, concrete folder). Refused while any
+    /// server is running. A fresh default workspace is created when the
+    /// removed one was the last entry; otherwise the first remaining
+    /// workspace becomes active.
+    fn remove_workspace(
+        &mut self,
+        expected_path: &Path,
+        delete_files: bool,
+    ) -> anyhow::Result<String> {
+        if self.any_running() {
+            anyhow::bail!("stop every running server before removing this workspace");
+        }
+        if !same_dir(expected_path, &self.ws.path) {
+            anyhow::bail!("the active workspace changed — reopen App Settings and try again");
+        }
+
+        let removed = self.ws.clone();
+        let server_count = self.index.servers.len();
+
+        let mut next_book = self.book.clone();
+        if next_book.remove(&removed.name).is_none() {
+            anyhow::bail!(
+                "workspace '{}' is no longer in the workspace list",
+                removed.name
+            );
+        }
+
+        if delete_files {
+            workspace::validate_workspace_root_for_delete(&removed.path, &self.config_dir)
+                .map_err(anyhow::Error::msg)?;
+            match std::fs::symlink_metadata(&removed.path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    anyhow::bail!("refusing to delete a workspace root that is a symlink");
+                }
+                Ok(meta) if meta.is_dir() => {
+                    std::fs::remove_dir_all(&removed.path).map_err(|e| {
+                        anyhow::anyhow!(
+                            "could not delete workspace folder {}: {e}",
+                            removed.path.display()
+                        )
+                    })?;
+                }
+                Ok(_) => {
+                    anyhow::bail!("{} is not a folder", removed.path.display());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    anyhow::bail!("cannot inspect {}: {e}", removed.path.display());
+                }
+            }
+        }
+
+        let next = if next_book.workspaces.is_empty() {
+            let mut fresh = WorkspaceBook::fresh(&self.config_dir);
+            // The removed root (and its app_settings server_dir) must never
+            // be auto-linked back into the fresh workspace on next launch.
+            fresh.auto_link_done = true;
+            let ws = fresh.workspaces[0].clone();
+            next_book = fresh;
+            ws
+        } else {
+            next_book.active = next_book.workspaces[0].name.clone();
+            next_book
+                .active_workspace()
+                .cloned()
+                .expect("workspaces non-empty")
+        };
+        next_book.save(&self.config_dir)?;
+        self.book = next_book;
+
+        // Forget the legacy GUI server dir so the deleted/removed workspace's
+        // servers cannot reappear as a phantom entry after restart.
+        self.base_cfg.server_dir = PathBuf::new();
+        self.base_slug.clear();
+        let file = crate::config::settings_path(&self.config_dir);
+        if let Some(mut settings) = crate::config::load_settings(&file) {
+            if !settings.server_dir.as_os_str().is_empty() {
+                settings.server_dir = PathBuf::new();
+                let _ = crate::config::save_settings(&file, &settings);
+            }
+        }
+
+        let _ = next.ensure_layout();
+        self.ws = next;
+        let (index, pruned) = load_workspace_index(&self.ws, &self.book.workspaces);
+        if pruned {
+            let _ = index.save(&self.ws.path);
+        }
+        self.index = index;
+        self.refresh_usage();
+        self.runtimes.clear();
+        self.focused = None;
+        let _ = self.focus_tx.send(None);
+        self.java.invalidate();
+
+        let plural = if server_count == 1 { "" } else { "s" };
+        let note = if delete_files {
+            format!(
+                "Deleted workspace '{}' and {server_count} server{plural} from disk",
+                removed.name
+            )
+        } else {
+            format!(
+                "Removed workspace '{}' — files kept at {}",
+                removed.name,
+                removed.path.display()
+            )
+        };
+        Ok(format!("{note}. Active workspace: {}", self.ws.name))
     }
 }
 
@@ -2110,12 +2335,10 @@ async fn watch_playit(
                     let needs_lookup = {
                         let mut state = info.lock().unwrap_or_else(|e| e.into_inner());
                         state.observe(&line.text);
-                        let body =
-                            crate::tunnel::playit_body(&line.text).to_ascii_lowercase();
+                        let body = crate::tunnel::playit_body(&line.text).to_ascii_lowercase();
                         state.connected
                             && !state.has_tunnel_hostname()
-                            && (body.contains("playit connected")
-                                || body.contains("tunnel_count="))
+                            && (body.contains("playit connected") || body.contains("tunnel_count="))
                     };
                     if needs_lookup {
                         tokio::spawn(resolve_playit_address(
@@ -2307,6 +2530,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/'])),
         _ => a == b,
     }
+}
+
+/// Load `workspace.json` for `ws`, dropping any entry owned by a different
+/// workspace root. Returns the index plus whether leaked entries were pruned.
+fn load_workspace_index(ws: &Workspace, workspaces: &[Workspace]) -> (WorkspaceIndex, bool) {
+    let mut index = WorkspaceIndex::load(&ws.path);
+    let pruned = index.retain_workspace_owned_entries(ws, workspaces);
+    (index, pruned)
 }
 
 fn find_by_dir<'a>(
@@ -3381,8 +3612,7 @@ mod tests {
         let rt = engine();
         let ctx = egui::Context::default();
         let (tx, _rx) = mpsc::channel();
-        reg.index.entry_mut("alpha").unwrap().playit_domain =
-            Some("144.185.221.217:25565".into());
+        reg.index.entry_mut("alpha").unwrap().playit_domain = Some("144.185.221.217:25565".into());
         reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
         let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
         assert_eq!(sup.join_address(), "144.185.221.217:25565");
@@ -3553,6 +3783,133 @@ mod tests {
     }
 
     #[test]
+    fn switching_workspaces_keeps_nested_workspaces_isolated() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let default_root = reg.ws.path.clone();
+        reg.book.workspaces[0].path = default_root.clone();
+        let other_ws = Workspace {
+            name: "Other".to_string(),
+            path: default_root.join("other"),
+        };
+        reg.book.workspaces.push(other_ws.clone());
+
+        // Other owns a server in its nested root.
+        let other_server = other_ws.server_dir("other-srv");
+        std::fs::create_dir_all(&other_server).unwrap();
+        other_ws.ensure_layout().unwrap();
+        let mut other_index = WorkspaceIndex::default();
+        other_index.upsert(ServerEntry::managed("other-srv", "Other Server"));
+        other_index.save(&other_ws.path).unwrap();
+
+        // Default's workspace.json has its own server plus a leaked link into
+        // Other's folder (what the old auto-link/adoption bug produced).
+        let mut default_index = WorkspaceIndex::default();
+        default_index.upsert(ServerEntry::managed("alpha", "Alpha"));
+        default_index.upsert(ServerEntry::linked(
+            "leaked",
+            "Other Server",
+            other_server.clone(),
+        ));
+        default_index.save(&default_root).unwrap();
+        reg.index = default_index;
+        // The GUI's remembered server points into Other's folder.
+        reg.base_cfg.server_dir = other_server.clone();
+        reg.base_slug = "leaked".to_string();
+
+        reg.switch_workspace("Other").expect("switch to Other");
+        assert_eq!(reg.index.servers.len(), 1);
+        assert_eq!(reg.index.servers[0].slug, "other-srv");
+
+        reg.switch_workspace("Default")
+            .expect("switch back to Default");
+        assert_eq!(
+            reg.index.servers.len(),
+            1,
+            "Other's server must not leak into Default: {:?}",
+            reg.index.servers
+        );
+        assert_eq!(reg.index.servers[0].slug, "alpha");
+        let persisted = WorkspaceIndex::load(&default_root);
+        assert_eq!(
+            persisted
+                .servers
+                .iter()
+                .map(|e| e.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha"],
+            "pruning is written back to Default's workspace.json"
+        );
+        assert!(
+            reg.base_slug.is_empty(),
+            "the remembered legacy server must not carry across workspaces"
+        );
+    }
+
+    #[test]
+    fn opening_default_does_not_adopt_or_keep_another_workspaces_server() {
+        let tmp = TempDir::new().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut book = WorkspaceBook::fresh(&config_dir);
+        let default_root = workspace::default_root(&config_dir);
+        let other_ws = book
+            .add("Other", &default_root.join("other"))
+            .expect("add Other");
+        book.save(&config_dir).unwrap();
+
+        let other_server = other_ws.server_dir("other-srv");
+        std::fs::create_dir_all(&other_server).unwrap();
+        std::fs::write(
+            other_server.join("server.properties"),
+            "server-port=25570\n",
+        )
+        .unwrap();
+        // A leaked linked entry left in Default's workspace.json.
+        let mut default_index = WorkspaceIndex::default();
+        default_index.upsert(ServerEntry::linked(
+            "leaked",
+            "Other Server",
+            other_server.clone(),
+        ));
+        default_index.save(&default_root).unwrap();
+
+        // Legacy app settings still remember Other's server folder.
+        let file = crate::config::settings_path(&config_dir);
+        crate::config::save_settings(
+            &file,
+            &crate::config::AppSettings {
+                server_dir: other_server.clone(),
+                jar_name: "server.jar".to_string(),
+                validated_at: String::new(),
+                java_override: None,
+                versions_rail_width: None,
+                sidebar_width: None,
+            },
+        )
+        .expect("seed app_settings");
+        let mut cfg = Config::with_defaults(other_server.clone(), "server.jar".to_string());
+        cfg.config_dir = config_dir.clone();
+
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let (focus_tx, _focus_rx) = watch::channel(None);
+        let reg = Registry::open(&cfg, &rt, &ctx, &tx, focus_tx);
+
+        assert!(
+            reg.index.servers.is_empty(),
+            "Default must neither keep nor adopt Other's server: {:?}",
+            reg.index.servers
+        );
+        assert!(reg.base_slug.is_empty(), "no foreign server is focused");
+        assert!(
+            WorkspaceIndex::load(&default_root).servers.is_empty(),
+            "the leaked entry is pruned from disk"
+        );
+    }
+
+    #[test]
     fn switch_workspace_is_refused_while_a_server_runs() {
         let tmp = TempDir::new().unwrap();
         let mut reg = registry(&tmp);
@@ -3632,6 +3989,195 @@ mod tests {
         assert_eq!(reg.runtimes.len(), 1, "the live runtime is untouched");
     }
 
+    fn seed_legacy_settings(reg: &Registry, server_dir: &Path) {
+        let file = crate::config::settings_path(&reg.config_dir);
+        crate::config::save_settings(
+            &file,
+            &crate::config::AppSettings {
+                server_dir: server_dir.to_path_buf(),
+                jar_name: "server.jar".to_string(),
+                validated_at: String::new(),
+                java_override: None,
+                versions_rail_width: None,
+                sidebar_width: None,
+            },
+        )
+        .expect("seed app_settings");
+    }
+
+    #[test]
+    fn removing_workspace_keeps_files_and_clears_settings() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let old_path = reg.ws.path.clone();
+        let server_dir = old_path.join("servers").join("alpha");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        std::fs::write(server_dir.join("server.jar"), b"jar").unwrap();
+        reg.base_cfg.server_dir = server_dir.clone();
+        reg.base_slug = "alpha".to_string();
+        seed_legacy_settings(&reg, &server_dir);
+
+        let note = reg
+            .remove_workspace(&old_path, false)
+            .expect("keep-files removal");
+        assert!(note.contains("Removed workspace 'Default'"), "{note}");
+        assert!(note.contains("files kept at"), "{note}");
+        assert!(old_path.is_dir(), "keep-files removal leaves the folder");
+        assert!(
+            server_dir.join("server.jar").is_file(),
+            "servers stay intact"
+        );
+
+        // No workspaces remain: a fresh, auto-link-done Default replaces it
+        // so the removed root can never be re-linked on restart.
+        assert!(reg.book.auto_link_done);
+        assert_eq!(reg.book.active, "Default");
+        assert_eq!(reg.book.workspaces.len(), 1);
+        assert_ne!(reg.ws.path, old_path);
+        assert!(reg.ws.path.starts_with(&reg.config_dir));
+        assert!(reg.index.servers.is_empty(), "old server list is gone");
+        assert_eq!(reg.usage.server_count, 0);
+        assert!(reg.runtimes.is_empty());
+        assert!(reg.focused.is_none());
+        assert!(reg.base_cfg.server_dir.as_os_str().is_empty());
+        assert!(reg.base_slug.is_empty());
+
+        let file = crate::config::settings_path(&reg.config_dir);
+        let saved = crate::config::load_settings(&file).expect("app_settings still written");
+        assert!(
+            saved.server_dir.as_os_str().is_empty(),
+            "legacy server_dir is cleared"
+        );
+        let reloaded = WorkspaceBook::load(&reg.config_dir);
+        assert!(reloaded.auto_link_done);
+        assert_eq!(reloaded.workspaces.len(), 1);
+        assert_ne!(reloaded.workspaces[0].path, old_path);
+
+        let mut book = reloaded;
+        let mut index = WorkspaceIndex::load(&book.workspaces[0].path);
+        assert!(
+            !workspace::auto_link_once(&reg.config_dir, &mut book, &mut index),
+            "cleared app_settings cannot auto-link the removed servers back"
+        );
+        assert!(index.servers.is_empty());
+    }
+
+    #[test]
+    fn deleting_workspace_removes_folder_and_entries_permanently() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let removed_path = reg.ws.path.clone();
+        let server_dir = removed_path.join("servers").join("alpha");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        std::fs::write(server_dir.join("server.jar"), b"jar").unwrap();
+        let second_path = tmp.path().join("ws2");
+        reg.book.workspaces.push(Workspace {
+            name: "Second".to_string(),
+            path: second_path.clone(),
+        });
+        reg.base_cfg.server_dir = server_dir.clone();
+        reg.base_slug = "alpha".to_string();
+        seed_legacy_settings(&reg, &server_dir);
+
+        let note = reg
+            .remove_workspace(&removed_path, true)
+            .expect("permanent delete");
+        assert!(note.contains("Deleted workspace 'Default'"), "{note}");
+        assert!(note.contains("2 servers"), "{note}");
+        assert!(!removed_path.exists(), "the workspace root is deleted");
+        assert_eq!(reg.book.active, "Second");
+        assert_eq!(reg.book.workspaces.len(), 1);
+        assert_eq!(reg.ws.name, "Second");
+        assert_eq!(reg.ws.path, second_path);
+        assert!(
+            second_path.is_dir(),
+            "remaining workspace layout is ensured"
+        );
+        assert!(reg.index.servers.is_empty());
+        assert!(reg.base_cfg.server_dir.as_os_str().is_empty());
+        assert!(reg.base_slug.is_empty());
+
+        let reloaded = WorkspaceBook::load(&reg.config_dir);
+        assert_eq!(reloaded.active, "Second");
+        assert_eq!(reloaded.workspaces.len(), 1);
+        assert!(
+            reloaded
+                .workspaces
+                .iter()
+                .all(|w| w.name != "Default" && w.path != removed_path),
+            "the deleted workspace does not reappear from workspaces.toml"
+        );
+        let file = crate::config::settings_path(&reg.config_dir);
+        let saved = crate::config::load_settings(&file).unwrap();
+        assert!(saved.server_dir.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn removing_workspace_is_refused_while_a_server_runs() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let old_path = reg.ws.path.clone();
+        std::fs::create_dir_all(&old_path).unwrap();
+        let rt = engine();
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        reg.focus("alpha", &rt, &ctx, &tx).expect("focus alpha");
+        let sup = Arc::clone(&reg.runtimes.get("alpha").expect("runtime").sup);
+        sup.force_state_for_test(ServerState::Online);
+
+        for delete_files in [false, true] {
+            let err = reg
+                .remove_workspace(&old_path, delete_files)
+                .expect_err("a running server pins the workspace");
+            assert!(err.to_string().contains("stop"), "{err}");
+            assert!(old_path.is_dir(), "nothing was deleted");
+            assert!(reg.book.workspaces.iter().any(|w| w.name == "Default"));
+            assert_eq!(reg.index.servers.len(), 2);
+        }
+    }
+
+    #[test]
+    fn removing_workspace_refuses_a_mismatched_path() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        let old_path = reg.ws.path.clone();
+        std::fs::create_dir_all(&old_path).unwrap();
+        let other = tmp.path().join("other");
+
+        let err = reg
+            .remove_workspace(&other, true)
+            .expect_err("only the active workspace can be removed");
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert!(
+            old_path.is_dir(),
+            "the active workspace folder is untouched"
+        );
+        assert!(reg.book.workspaces.iter().any(|w| w.name == "Default"));
+    }
+
+    #[test]
+    fn deleting_workspace_refuses_config_or_parent_roots() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = registry(&tmp);
+        std::fs::create_dir_all(&reg.config_dir).unwrap();
+        let config_dir = reg.config_dir.clone();
+        let parent = tmp.path().to_path_buf();
+
+        for dangerous in [config_dir, parent] {
+            reg.ws.path = dangerous.clone();
+            let err = reg
+                .remove_workspace(&dangerous, true)
+                .expect_err("config folder and its ancestors are refused");
+            let msg = err.to_string();
+            assert!(msg.contains("refus") || msg.contains("config"), "{msg}");
+            assert!(dangerous.is_dir(), "dangerous target is left intact");
+            assert!(
+                reg.book.workspaces.iter().any(|w| w.name == "Default"),
+                "the workspace entry stays when the guard refuses"
+            );
+        }
+    }
+
     #[test]
     fn deleting_an_unknown_slug_is_refused() {
         let tmp = TempDir::new().unwrap();
@@ -3693,6 +4239,8 @@ mod tests {
                 jar_name: "server.jar".to_string(),
                 validated_at: String::new(),
                 java_override: None,
+                versions_rail_width: None,
+                sidebar_width: None,
             },
         )
         .expect("seed app_settings");
@@ -3713,8 +4261,7 @@ mod tests {
     fn reopening_never_resurrects_a_missing_server() {
         let tmp = TempDir::new().unwrap();
         let missing = tmp.path().join("deleted-server");
-        let mut cfg =
-            Config::with_defaults(missing.clone(), "server.jar".to_string());
+        let mut cfg = Config::with_defaults(missing.clone(), "server.jar".to_string());
         cfg.config_dir = tmp.path().join("config");
         assert!(!missing.exists());
 

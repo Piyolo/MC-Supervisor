@@ -54,6 +54,11 @@ pub struct VersionsState {
     pub java_progress: (u64, Option<u64>),
     /// Sidebar text filter.
     pub version_filter: String,
+    /// Preferred width of the left versions rail; the draggable divider
+    /// updates it. `None` uses the default width.
+    pub rail_width: Option<f32>,
+    /// A divider drag finished; the shell persists the width once.
+    rail_width_dirty: bool,
     /// Set by `select_mc`; consumed by the render's one-shot builds-scroll
     /// reset so switching versions never lands mid-list.
     pub reset_builds_scroll: bool,
@@ -65,6 +70,8 @@ pub struct VersionsState {
     pub refreshing: bool,
     /// How many of the four Refresh replies are still outstanding.
     refresh_pending: u8,
+    /// `(mc, build)` awaiting confirmation in the world-change modal.
+    pending_world_confirm: Option<(String, u64)>,
 }
 
 /// A short-lived confirmation bubble (install, switch, delete, JDK, seed).
@@ -79,6 +86,17 @@ const TOAST_SECS: f32 = 4.0;
 
 /// The tab's one-time startup commands: refresh targets and the version list.
 impl VersionsState {
+    /// One-shot handoff after a divider drag so the shell can save the width
+    /// without a disk write on every pointer-move frame.
+    pub fn take_rail_width_to_persist(&mut self) -> Option<f32> {
+        if self.rail_width_dirty {
+            self.rail_width_dirty = false;
+            self.rail_width
+        } else {
+            None
+        }
+    }
+
     pub fn initial_commands(&mut self) -> Vec<VersionsCmd> {
         if self.requested {
             return Vec::new();
@@ -141,6 +159,7 @@ impl VersionsState {
         self.builds_requested_for = None;
         self.acknowledge_world_change = false;
         self.pending_delete = None;
+        self.pending_world_confirm = None;
         self.reset_builds_scroll = true;
     }
 
@@ -191,6 +210,22 @@ impl VersionsState {
         )
     }
 
+    /// Whether a row's primary button can be clicked at all: not busy, not
+    /// the current build, not already staged, and a known build id. The
+    /// world-change acknowledgement is handled by the modal in the UI, so it
+    /// does not disable the row itself.
+    pub fn row_action_enabled(&self, mc: &str, build: u64) -> bool {
+        if self.busy || self.is_current(mc, build) {
+            return false;
+        }
+        if let Some(staged) = &self.staged {
+            if staged.mc == mc && staged.build == build {
+                return false;
+            }
+        }
+        self.target_for(mc, build).is_some()
+    }
+
     /// The command a row's install/switch/stage button emits, or `None`
     /// when it must be disabled: busy, the current build, already staged,
     /// or an unacknowledged cross-version change for *that row's* version.
@@ -200,7 +235,7 @@ impl VersionsState {
         build: u64,
         engine_state: ServerState,
     ) -> Option<VersionsCmd> {
-        if self.busy || self.is_current(mc, build) {
+        if !self.row_action_enabled(mc, build) {
             return None;
         }
         let target = self.target_for(mc, build)?;
@@ -555,19 +590,35 @@ const COL_GAP: f32 = 8.0;
 const CELL_PAD: f32 = 10.0;
 /// Right-pane width at which the table switches to its wide column set.
 const WIDE_MIN: f32 = 720.0;
-/// Right-pane width below which the toolbar hint is dropped.
-const HINT_MIN: f32 = 680.0;
 /// Extra padding reserved next to the scrollbar, on top of its bar width.
 const GUTTER_PAD: f32 = 8.0;
+/// Default left rail width and the bounds kept when the window or divider
+/// changes. The rail stays narrow enough to keep the builds table usable even
+/// on wide windows, while leaving every version label room to breathe.
+const DEFAULT_RAIL_W: f32 = 180.0;
+const MIN_RAIL_W: f32 = 150.0;
+const MAX_RAIL_W: f32 = 280.0;
+const MIN_BUILDS_W: f32 = 570.0;
+const DIVIDER_GAP: f32 = 12.0;
+const DIVIDER_HIT_W: f32 = 8.0;
+
+/// Clamp the rail width to its bounds, shrinking it automatically when the
+/// viewport is too narrow to leave the builds pane its minimum width.
+fn clamp_rail_width(requested: f32, total_width: f32) -> f32 {
+    let requested = if requested.is_finite() {
+        requested
+    } else {
+        DEFAULT_RAIL_W
+    };
+    let fit_max = (total_width - DIVIDER_GAP - MIN_BUILDS_W).max(MIN_RAIL_W);
+    let max_left = fit_max.min(MAX_RAIL_W).max(MIN_RAIL_W);
+    requested.clamp(MIN_RAIL_W, max_left)
+}
 
 /// Space to keep clear at the right edge of the table so the floating
 /// scrollbar never overlaps the action buttons.
 fn scroll_gutter(bar_width: f32) -> f32 {
     bar_width + GUTTER_PAD
-}
-
-fn toolbar_hint_visible(pane_width: f32) -> bool {
-    pane_width >= HINT_MIN
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,9 +718,9 @@ impl TableLayout {
                 .map(|(c, min)| min + extra * c.weight() / total_weight)
                 .collect()
         } else {
-            // Crushed below every minimum: scale down, never to zero.
-            let scale = usable / total_min.max(1.0);
-            mins.iter().map(|m| (m * scale).max(1.0)).collect()
+            // Narrower than the column minimums: keep them readable and let
+            // the table scroll horizontally instead of crushing headers.
+            mins
         };
         Self { columns, widths }
     }
@@ -1082,340 +1133,501 @@ fn build_row(ui: &mut egui::Ui, build: &Build, layout: &TableLayout, flags: RowF
 }
 /// The Versions tab: header chips, version rail, build table and the safety
 /// gate. Pure render — every side effect goes through `commands`.
+/// Java badge: green when the required major is installed, spinner while
+/// downloading, amber + one-click download when missing. Never blocks
+/// Install (warning + action only).
+fn versions_java_controls(ui: &mut egui::Ui, state: &VersionsState, commands: &mut Vec<EngineCmd>) {
+    let Some(required) = state.java_required() else {
+        return;
+    };
+    match crate::java::pick(required, &state.runtimes) {
+        Some(exe) => {
+            let major = state
+                .runtimes
+                .iter()
+                .find(|r| r.java_exe == exe)
+                .map(|r| r.major)
+                .unwrap_or(required);
+            ui.label(RichText::new(format!("Java {major} ✓")).color(theme::GREEN))
+                .on_hover_text(exe.display().to_string());
+        }
+        None => {
+            if state.java_download == Some(required) {
+                let (downloaded, _) = state.java_progress;
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(format!(
+                        "downloading Java {required} … {:.1} MiB",
+                        downloaded as f64 / 1_048_576.0
+                    ));
+                });
+            } else {
+                ui.colored_label(theme::AMBER, format!("Java {required} missing"));
+                let can = !state.busy && state.java_download.is_none();
+                if theme::action_button(ui, "versions-download-jdk", "Download", can).clicked() {
+                    commands.push(EngineCmd::Versions(VersionsCmd::DownloadJdk {
+                        major: required,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn versions_cache_text(state: &VersionsState) -> String {
+    format!(
+        "cache {:.0} MiB ({} JARs)",
+        state.cache_bytes as f64 / 1_048_576.0,
+        state.cache.len()
+    )
+}
+
+fn versions_refresh_controls(
+    ui: &mut egui::Ui,
+    state: &mut VersionsState,
+    commands: &mut Vec<EngineCmd>,
+    show_cache: bool,
+) {
+    let cache = versions_cache_text(state);
+    let tooltip = format!("Re-check targets, versions, cache and Java\n{cache}");
+    if show_cache {
+        theme::caption(ui, &cache);
+    }
+    theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
+    if theme::refresh_button(ui, "versions-refresh", "Refresh", !state.refreshing)
+        .on_hover_text(tooltip)
+        .clicked()
+    {
+        for cmd in state.refresh() {
+            commands.push(EngineCmd::Versions(cmd));
+        }
+    }
+}
+
+fn versions_refresh_block(
+    ui: &mut egui::Ui,
+    state: &mut VersionsState,
+    commands: &mut Vec<EngineCmd>,
+    show_cache: bool,
+    width: f32,
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 30.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            versions_refresh_controls(ui, state, commands, show_cache);
+        },
+    );
+}
+
+fn versions_java_controls_width(ui: &egui::Ui, state: &VersionsState) -> f32 {
+    let Some(required) = state.java_required() else {
+        return 0.0;
+    };
+    match crate::java::pick(required, &state.runtimes) {
+        Some(exe) => {
+            let major = state
+                .runtimes
+                .iter()
+                .find(|r| r.java_exe == exe)
+                .map(|r| r.major)
+                .unwrap_or(required);
+            super::sidebar::text_width(
+                ui,
+                &format!("Java {major} ✓"),
+                egui::FontId::proportional(14.0),
+            )
+        }
+        None => {
+            if state.java_download == Some(required) {
+                18.0 + 8.0
+                    + super::sidebar::text_width(
+                        ui,
+                        &format!("downloading Java {required} … 0.0 MiB"),
+                        egui::FontId::proportional(14.0),
+                    )
+            } else {
+                super::sidebar::text_width(
+                    ui,
+                    &format!("Java {required} missing"),
+                    egui::FontId::proportional(14.0),
+                ) + 8.0
+                    + super::sidebar::text_width(ui, "Download", egui::FontId::proportional(12.0))
+                    + 26.0
+            }
+        }
+    }
+}
+
 pub fn versions_tab(
     ui: &mut egui::Ui,
     state: &mut VersionsState,
     engine_state: ServerState,
     commands: &mut Vec<EngineCmd>,
 ) {
-    theme::card().show(ui, |ui| {
-        // The card spans the whole window; the panes below then have the
-        // full width to lay the table out in.
-        ui.set_min_width(ui.available_width());
+    // The Versions view sits directly on the main shell surface; a second
+    // nested card added no content and read as a doubled border.
+    ui.set_min_width(ui.available_width());
 
-        // --- pinned title row: heading, chips, cache readout ---------------
+    // --- pinned title row: heading, chips, cache readout ---------------
+    let current = match &state.installed {
+        Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
+        Some(t) => format!("{} (build unknown)", t.mc),
+        None => "unknown".to_string(),
+    };
+    let chip_w = |ui: &egui::Ui, label: &str, value: &str| {
+        super::sidebar::text_width(ui, label, egui::FontId::proportional(9.5))
+            + super::sidebar::text_width(ui, value, egui::FontId::monospace(12.0))
+            + 16.0
+            + 8.0
+    };
+    let mut left_w = super::sidebar::text_width(ui, "Versions", egui::FontId::proportional(18.0))
+        + 8.0
+        + chip_w(ui, "CURRENT TARGET", &current);
+    if let Some(s) = &state.staged {
+        left_w += 8.0 + chip_w(ui, "STAGED", &staged_label(s));
+    }
+    let java_w = versions_java_controls_width(ui, state);
+    left_w += 8.0 + java_w;
+    let refresh_w =
+        super::sidebar::text_width(ui, "⟳ Refresh", egui::FontId::proportional(12.0)) + 26.0;
+    let indicator_w = if state.refreshing {
+        8.0 + 18.0
+            + 8.0
+            + super::sidebar::text_width(ui, "Refreshing…", egui::FontId::proportional(11.5))
+    } else {
+        0.0
+    };
+    let right_w = refresh_w + indicator_w;
+    let cache_text = versions_cache_text(state);
+    let cache_w = super::sidebar::text_width(ui, &cache_text, egui::FontId::proportional(10.5));
+    let full_needed = left_w + 8.0 + right_w + 8.0 + cache_w;
+    let no_cache_needed = left_w + 8.0 + right_w;
+    let avail = ui.available_width();
+
+    if avail >= full_needed {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("Versions").size(18.0).strong());
-            let current = match &state.installed {
-                Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
-                Some(t) => format!("{} (build unknown)", t.mc),
-                None => "unknown".to_string(),
-            };
             theme::chip(ui, "CURRENT TARGET", current);
             if let Some(s) = &state.staged {
                 theme::chip(ui, "STAGED", staged_label(s));
             }
-            // Java badge: green when the required major is installed,
-            // spinner while downloading, amber + one-click download when
-            // missing. Never blocks Install (warning + action only).
-            if let Some(required) = state.java_required() {
-                match crate::java::pick(required, &state.runtimes) {
-                    Some(exe) => {
-                        let major = state
-                            .runtimes
-                            .iter()
-                            .find(|r| r.java_exe == exe)
-                            .map(|r| r.major)
-                            .unwrap_or(required);
-                        ui.label(RichText::new(format!("Java {major} ✓")).color(theme::GREEN))
-                            .on_hover_text(exe.display().to_string());
-                    }
-                    None => {
-                        if state.java_download == Some(required) {
-                            let (downloaded, _) = state.java_progress;
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new());
-                                ui.label(format!(
-                                    "downloading Java {required} … {:.1} MiB",
-                                    downloaded as f64 / 1_048_576.0
-                                ));
-                            });
-                        } else {
-                            ui.colored_label(theme::AMBER, format!("Java {required} missing"));
-                            let can = !state.busy && state.java_download.is_none();
-                            if theme::action_button(ui, "versions-download-jdk", "Download", can)
-                                .clicked()
-                            {
-                                commands.push(EngineCmd::Versions(VersionsCmd::DownloadJdk {
-                                    major: required,
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-            // The old header action is gone: every row owns its own button.
+            versions_java_controls(ui, state, commands);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                theme::caption(
-                    ui,
-                    &format!(
-                        "cache {:.0} MiB ({} JARs)",
-                        state.cache_bytes as f64 / 1_048_576.0,
-                        state.cache.len()
-                    ),
-                );
-                if theme::refresh_button(
-                    ui,
-                    "versions-refresh",
-                    "Refresh",
-                    !state.refreshing,
-                )
-                .on_hover_text("Re-check targets, versions, cache and Java")
-                .clicked()
-                {
-                    for cmd in state.refresh() {
-                        commands.push(EngineCmd::Versions(cmd));
-                    }
-                }
-                theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
+                versions_refresh_block(ui, state, commands, true, right_w + 8.0 + cache_w);
             });
         });
-        ui.add_space(6.0);
-
-        // --- pinned alert area: nothing here may scroll away --------------
-        if let Some(err) = &state.error {
-            ui.label(RichText::new(err.as_str()).color(theme::RED));
-            ui.add_space(6.0);
-        }
-
-        // --- staged banner + cancel ---------------------------------------
-        if let Some(s) = &state.staged {
+    } else if avail >= no_cache_needed {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("Versions").size(18.0).strong());
+            theme::chip(ui, "CURRENT TARGET", current);
+            if let Some(s) = &state.staged {
+                theme::chip(ui, "STAGED", staged_label(s));
+            }
+            versions_java_controls(ui, state, commands);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                versions_refresh_block(ui, state, commands, false, right_w);
+            });
+        });
+    } else {
+        let top_with_chips =
+            super::sidebar::text_width(ui, "Versions", egui::FontId::proportional(18.0))
+                + 8.0
+                + chip_w(ui, "CURRENT TARGET", &current)
+                + state
+                    .staged
+                    .as_ref()
+                    .map(|s| 8.0 + chip_w(ui, "STAGED", &staged_label(s)))
+                    .unwrap_or(0.0)
+                + 8.0
+                + right_w;
+        if avail >= top_with_chips {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    RichText::new(format!(
-                        "Staged: {} — applies on next start/restart",
-                        staged_label(s)
-                    ))
-                    .color(theme::ACCENT_SOFT),
-                );
-                if theme::action_button(ui, "versions-cancel-staged", "Cancel", !state.busy)
-                    .clicked()
-                {
-                    commands.push(EngineCmd::Versions(VersionsCmd::CancelStaged));
+                ui.label(RichText::new("Versions").size(18.0).strong());
+                theme::chip(ui, "CURRENT TARGET", current);
+                if let Some(s) = &state.staged {
+                    theme::chip(ui, "STAGED", staged_label(s));
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    versions_refresh_block(ui, state, commands, false, right_w);
+                });
             });
-            ui.add_space(6.0);
-        }
-
-        // --- safety gate, pinned under the header -------------------------
-        if state.selected_mc.is_some() && state.requires_ack() {
-            let target_mc = state.selected_mc.clone().unwrap_or_default();
-            let direction = state
-                .installed
-                .as_ref()
-                .map(|i| direction_from_order(&state.groups, &target_mc, &i.mc))
-                .unwrap_or(WorldChange::Unknown);
-            let warning = match direction {
-                WorldChange::Upgrade => {
-                    "Worlds will be upgraded to the new format and cannot be downgraded"
-                }
-                WorldChange::Downgrade => {
-                    "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
-                }
-                WorldChange::Same | WorldChange::Unknown => {
-                    "Current world version is unknown; confirm before installing"
-                }
-            };
-            ui.colored_label(theme::AMBER, warning);
-            // Extra detail: this world already booted on a newer version
-            // than the install target.
-            if let Some(extra) = state.downgrade_boot_warning() {
-                ui.colored_label(theme::AMBER, extra);
-            }
             ui.add_space(4.0);
-            ui.checkbox(&mut state.acknowledge_world_change, "I understand");
-            ui.add_space(6.0);
-        }
-
-        // --- download progress, next to the rows that started it ----------
-        if state.busy {
-            let (downloaded, total) = state.progress;
-            match total {
-                Some(total) if total > 0 => {
-                    ui.add(
-                        egui::ProgressBar::new(downloaded as f32 / total as f32)
-                            .show_percentage(),
-                    );
+            ui.horizontal(|ui| {
+                versions_java_controls(ui, state, commands);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("Versions").size(18.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    versions_refresh_block(ui, state, commands, false, right_w);
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                theme::chip(ui, "CURRENT TARGET", current);
+                if let Some(s) = &state.staged {
+                    theme::chip(ui, "STAGED", staged_label(s));
                 }
-                _ => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new());
-                        ui.label(format!(
-                            "{:.1} MiB downloaded",
-                            downloaded as f64 / 1_048_576.0
-                        ));
-                    });
-                }
-            }
-            ui.add_space(6.0);
+                versions_java_controls(ui, state, commands);
+            });
         }
+    }
+    ui.add_space(6.0);
 
-        // --- two panes, exactly the remaining viewport ---------------------
-        let (panes, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), ui.available_height().max(160.0)),
-            egui::Sense::hover(),
-        );
-        let left_w = 200.0;
-        let gap = 8.0;
-        let left_rect = egui::Rect::from_min_size(panes.min, egui::vec2(left_w, panes.height()));
-        let right_rect = egui::Rect::from_min_size(
-            panes.min + egui::vec2(left_w + gap, 0.0),
-            egui::vec2(panes.width() - left_w - gap, panes.height()),
-        );
-        // Thin separator between the panes.
-        ui.painter().vline(
-            left_rect.max.x + gap / 2.0,
-            left_rect.y_range(),
-            egui::Stroke::new(1.0, theme::BORDER),
-        );
+    // --- pinned alert area: nothing here may scroll away --------------
+    if let Some(err) = &state.error {
+        ui.label(RichText::new(err.as_str()).color(theme::RED));
+        ui.add_space(6.0);
+    }
 
-        // LEFT — pinned header + filter, then its own scroll area. The
-        // scroll area fills the rail (`auto_shrink` off) so the scrollbar
-        // mounts at the far-right edge and the wheel works anywhere.
-        let mut left = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(left_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        theme::caption(&mut left, "MINECRAFT VERSIONS");
-        left.add_space(4.0);
-        left.horizontal(|ui| {
-            let clear_w = if state.version_filter.is_empty() {
-                0.0
-            } else {
-                24.0
-            };
-            let w = (ui.available_width() - clear_w - ui.spacing().item_spacing.x).max(40.0);
-            ui.add_sized(
-                [w, 24.0],
-                egui::TextEdit::singleline(&mut state.version_filter).hint_text("filter…"),
+    // --- staged banner + cancel ---------------------------------------
+    if let Some(s) = &state.staged {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(format!(
+                    "Staged: {} — applies on next start/restart",
+                    staged_label(s)
+                ))
+                .color(theme::ACCENT_SOFT),
             );
-            if clear_w > 0.0 && ui.small_button("✕").clicked() {
-                state.version_filter.clear();
+            if theme::action_button(ui, "versions-cancel-staged", "Cancel", !state.busy).clicked() {
+                commands.push(EngineCmd::Versions(VersionsCmd::CancelStaged));
             }
         });
-        left.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("versions_rail_scroll")
-            .auto_shrink([false, false])
-            .max_height(left.available_height())
-            .show(&mut left, |ui| {
-                if state.groups.is_empty() {
-                    ui.label(RichText::new("Loading version list…").color(theme::MUTED));
-                }
-                let filter = state.version_filter.to_lowercase();
-                // Defer the selection until after the immutable walk.
-                let mut clicked: Option<String> = None;
-                for group in &state.groups {
-                    // Visible = experimental toggle + text filter.
-                    let versions: Vec<&String> = group
-                        .versions
-                        .iter()
-                        .filter(|v| {
-                            (state.show_experimental || !is_experimental_version(v))
-                                && (filter.is_empty() || v.to_lowercase().contains(&filter))
-                        })
-                        .collect();
-                    if versions.is_empty() {
-                        continue;
-                    }
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(group.major.as_str())
-                            .strong()
-                            .color(theme::MUTED),
-                    );
-                    for version in versions {
-                        let selected = state.selected_mc.as_deref() == Some(version.as_str());
-                        let installed_here = state
-                            .installed
-                            .as_ref()
-                            .is_some_and(|t| t.mc.as_str() == version.as_str());
-                        // Full-width hit area (click + wheel anywhere), but the
-                        // label stays left-aligned with a little padding.
-                        let (row_rect, row) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 22.0),
-                            egui::Sense::click(),
-                        );
-                        if ui.is_rect_visible(row_rect) {
-                            let painter = ui.painter_at(row_rect);
-                            if selected {
-                                painter.rect_filled(
-                                    row_rect,
-                                    egui::CornerRadius::same(4),
-                                    ui.visuals().selection.bg_fill.gamma_multiply(0.35),
-                                );
-                            } else if row.hovered() {
-                                painter.rect_filled(
-                                    row_rect,
-                                    egui::CornerRadius::same(4),
-                                    theme::SURFACE.gamma_multiply(0.55),
-                                );
-                            }
-                        }
-                        let mut text_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(row_rect.shrink2(egui::vec2(8.0, 0.0)))
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        if installed_here {
-                            text_ui.label(
-                                RichText::new(format!("● {version}")).color(theme::GREEN),
-                            );
-                        } else if selected {
-                            text_ui.label(RichText::new(version.as_str()).strong());
-                        } else {
-                            text_ui.label(RichText::new(version.as_str()));
-                        }
-                        if row.clicked() && !selected {
-                            clicked = Some(version.clone());
-                        }
-                    }
-                }
-                if let Some(mc) = clicked {
-                    state.select_mc(&mc);
-                }
-            });
+        ui.add_space(6.0);
+    }
 
-        // RIGHT — pinned toolbar + column header, then the table body.
-        let mut right = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(right_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        let pane_width = right.available_width();
-        right.horizontal(|ui| {
-            let toggled = ui.checkbox(&mut state.show_experimental, "Show experimental builds");
-            if toggled.changed() {
-                // The recommended/visible set changes in place.
-                ui.ctx().request_repaint();
+    // --- download progress, next to the rows that started it ----------
+    if state.busy {
+        let (downloaded, total) = state.progress;
+        match total {
+            Some(total) if total > 0 => {
+                ui.add(egui::ProgressBar::new(downloaded as f32 / total as f32).show_percentage());
             }
-            // The hint is the first thing to go when the pane narrows.
-            if toolbar_hint_visible(pane_width) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::caption(
-                        ui,
-                        "Active row highlighted in emerald · cached builds switch instantly",
-                    );
+            _ => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(format!(
+                        "{:.1} MiB downloaded",
+                        downloaded as f64 / 1_048_576.0
+                    ));
                 });
             }
+        }
+        ui.add_space(6.0);
+    }
+
+    // --- two panes, exactly the remaining viewport ---------------------
+    let (panes, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ui.available_height().max(160.0)),
+        egui::Sense::hover(),
+    );
+    let mut left_w = clamp_rail_width(state.rail_width.unwrap_or(DEFAULT_RAIL_W), panes.width());
+    let divider_x = panes.min.x + left_w + DIVIDER_GAP / 2.0;
+    let handle_rect = egui::Rect::from_center_size(
+        egui::pos2(divider_x, panes.center().y),
+        egui::vec2(DIVIDER_HIT_W, panes.height()),
+    );
+    let divider = ui.interact(
+        handle_rect,
+        ui.scope_id().with("versions-rail-divider"),
+        egui::Sense::drag(),
+    );
+    if divider.dragged() {
+        let delta = divider.drag_delta().x;
+        if delta != 0.0 {
+            left_w = clamp_rail_width(left_w + delta, panes.width());
+            state.rail_width = Some(left_w);
+        }
+    }
+    if divider.drag_stopped() && state.rail_width.is_some() {
+        state.rail_width_dirty = true;
+    }
+    let hot = divider.hovered() || divider.dragged();
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let divider_x = panes.min.x + left_w + DIVIDER_GAP / 2.0;
+    let left_rect = egui::Rect::from_min_size(panes.min, egui::vec2(left_w, panes.height()));
+    let right_rect = egui::Rect::from_min_size(
+        panes.min + egui::vec2(left_w + DIVIDER_GAP, 0.0),
+        egui::vec2(
+            (panes.width() - left_w - DIVIDER_GAP).max(0.0),
+            panes.height(),
+        ),
+    );
+    // Resizable divider: the hit area lives in the gap beyond the left
+    // rail's scrollbar gutter, so the scrollbar never fights the drag.
+    // The line itself stays a flat neutral hairline on hover and drag,
+    // matching the other resize dividers.
+    ui.painter().vline(
+        divider_x,
+        panes.y_range(),
+        egui::Stroke::new(1.0, theme::BORDER),
+    );
+
+    // LEFT — pinned header + filter, then its own scroll area. The
+    // scroll area fills the rail (`auto_shrink` off) so the scrollbar
+    // mounts at the far-right edge and the wheel works anywhere.
+    let mut left = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    theme::caption(&mut left, "MINECRAFT VERSIONS");
+    left.add_space(4.0);
+    left.horizontal(|ui| {
+        let clear_w = if state.version_filter.is_empty() {
+            0.0
+        } else {
+            24.0
+        };
+        let w = (ui.available_width() - clear_w - ui.spacing().item_spacing.x).max(40.0);
+        ui.add_sized(
+            [w, 24.0],
+            egui::TextEdit::singleline(&mut state.version_filter).hint_text("filter…"),
+        );
+        if clear_w > 0.0 {
+            let clear = ui.small_button("✕");
+            theme::hover_polish(ui, "versions-filter-clear", &clear, 6);
+            if clear.clicked() {
+                state.version_filter.clear();
+            }
+        }
+    });
+    left.add_space(4.0);
+    egui::ScrollArea::vertical()
+        .id_salt("versions_rail_scroll")
+        .auto_shrink([false, false])
+        .max_height(left.available_height())
+        .show(&mut left, |ui| {
+            if state.groups.is_empty() {
+                ui.label(RichText::new("Loading version list…").color(theme::MUTED));
+            }
+            let filter = state.version_filter.to_lowercase();
+            // Defer the selection until after the immutable walk.
+            let mut clicked: Option<String> = None;
+            for group in &state.groups {
+                // Visible = experimental toggle + text filter.
+                let versions: Vec<&String> = group
+                    .versions
+                    .iter()
+                    .filter(|v| {
+                        (state.show_experimental || !is_experimental_version(v))
+                            && (filter.is_empty() || v.to_lowercase().contains(&filter))
+                    })
+                    .collect();
+                if versions.is_empty() {
+                    continue;
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(group.major.as_str())
+                        .strong()
+                        .color(theme::MUTED),
+                );
+                for version in versions {
+                    let selected = state.selected_mc.as_deref() == Some(version.as_str());
+                    let installed_here = state
+                        .installed
+                        .as_ref()
+                        .is_some_and(|t| t.mc.as_str() == version.as_str());
+                    // Full-width hit area (click + wheel anywhere), but the
+                    // label stays left-aligned with a little padding.
+                    let (row_rect, row) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Sense::click(),
+                    );
+                    if ui.is_rect_visible(row_rect) {
+                        let painter = ui.painter_at(row_rect);
+                        if selected {
+                            painter.rect_filled(
+                                row_rect,
+                                egui::CornerRadius::same(4),
+                                ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                            );
+                        } else if row.hovered() {
+                            painter.rect_filled(
+                                row_rect,
+                                egui::CornerRadius::same(4),
+                                theme::SURFACE.gamma_multiply(0.55),
+                            );
+                        }
+                    }
+                    let mut text_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(row_rect.shrink2(egui::vec2(8.0, 0.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    if installed_here {
+                        text_ui.label(RichText::new(format!("● {version}")).color(theme::GREEN));
+                    } else if selected {
+                        text_ui.label(RichText::new(version.as_str()).strong());
+                    } else {
+                        text_ui.label(RichText::new(version.as_str()));
+                    }
+                    if row.clicked() && !selected {
+                        clicked = Some(version.clone());
+                    }
+                }
+            }
+            if let Some(mc) = clicked {
+                state.select_mc(&mc);
+            }
         });
-        right.add_space(4.0);
 
-        // One layout for the header and every row, with the scrollbar's
-        // gutter already subtracted so the actions column stops short of it.
-        let gutter = scroll_gutter(right.spacing().scroll.bar_width);
-        let layout = TableLayout::for_pane(pane_width, gutter);
-        table_header(&mut right, &layout);
-        right.add_space(2.0);
+    // RIGHT — pinned toolbar + column header, then the table body.
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let pane_width = right.available_width();
+    right.horizontal(|ui| {
+        ui.label(RichText::new("Show experimental builds").size(11.5));
+        if theme::toggle_switch(ui, "versions-experimental", state.show_experimental).clicked() {
+            state.show_experimental = !state.show_experimental;
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(8.0);
+        const HINT: &str = "Active row highlighted in emerald · cached builds switch instantly";
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(HINT).size(10.5).color(theme::MUTED)).truncate())
+                .on_hover_text(HINT);
+        });
+    });
+    right.add_space(4.0);
 
+    // One layout for the header and every row, with the scrollbar's
+    // gutter already subtracted so the actions column stops short of it.
+    // When the pane is narrower than the column minimums the table keeps
+    // readable headers and scrolls horizontally instead of crushing them.
+    let gutter = scroll_gutter(right.spacing().scroll.bar_width);
+    let layout = TableLayout::for_pane(pane_width, gutter);
+    let hscroll = egui::ScrollArea::horizontal()
+        .id_salt("builds_table_hscroll")
+        .auto_shrink([false, false])
+        .max_height(right.available_height().max(80.0));
+    hscroll.show(&mut right, |ui| {
+        ui.set_min_width(layout.content_width());
+        table_header(ui, &layout);
+        ui.add_space(2.0);
+        let body_h = ui.available_height().max(60.0);
         egui::ScrollArea::vertical()
             .id_salt("builds_table_scroll")
             .auto_shrink([false, false])
-            .max_height(right.available_height())
-            .show(&mut right, |ui| {
+            .max_height(body_h)
+            .show(ui, |ui| {
+                ui.set_min_width(layout.content_width());
                 // One-shot: a freshly selected version starts at the top.
                 if state.reset_builds_scroll {
                     state.reset_builds_scroll = false;
@@ -1451,7 +1663,7 @@ pub fn versions_tab(
                         ui.label(
                             RichText::new(format!(
                                 "All {hidden} builds for this version are \
-                                 experimental — none are stable yet."
+                                     experimental — none are stable yet."
                             ))
                             .color(theme::MUTED),
                         );
@@ -1501,8 +1713,6 @@ pub fn versions_tab(
                         .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
                     let install_hint = if state.busy {
                         "Waiting for the current download…"
-                    } else if state.requires_ack() && !state.acknowledge_world_change {
-                        "Confirm the world-change warning first"
                     } else if staged_here {
                         "This build is already staged"
                     } else {
@@ -1514,9 +1724,7 @@ pub fn versions_tab(
                         cached: cached_builds.contains(&build.id),
                         confirming: state.is_confirming_delete(&selected_mc, build.id),
                         install_label: state.row_label(&selected_mc, build.id, engine_state),
-                        install_enabled: state
-                            .row_install_command(&selected_mc, build.id, engine_state)
-                            .is_some(),
+                        install_enabled: state.row_action_enabled(&selected_mc, build.id),
                         install_hint,
                         delete_enabled: state.row_delete_enabled(&selected_mc, build.id),
                     };
@@ -1529,7 +1737,11 @@ pub fn versions_tab(
                 if let Some((hit, build)) = hit {
                     match hit {
                         RowHit::Install => {
-                            if let Some(cmd) =
+                            if requires_ack(state.installed.as_ref(), &selected_mc)
+                                && !state.acknowledge_world_change
+                            {
+                                state.pending_world_confirm = Some((selected_mc, build));
+                            } else if let Some(cmd) =
                                 state.row_install_command(&selected_mc, build, engine_state)
                             {
                                 commands.push(EngineCmd::Versions(cmd));
@@ -1547,6 +1759,7 @@ pub fn versions_tab(
                 }
             });
     });
+    world_change_modal(ui, state, engine_state, commands);
 
     // --- toast: bottom-right of the tab, newest wins, auto-expiring ------
     state.expire_toast();
@@ -1586,6 +1799,133 @@ pub fn versions_tab(
             theme::GREEN,
         );
         painter.galley(rect.min + pad, galley, theme::TEXT);
+    }
+}
+
+/// Confirmation modal shown when the operator clicks Install / Switch /
+/// Stage on a row whose Minecraft version differs from the installed jar.
+fn world_change_modal(
+    ui: &mut egui::Ui,
+    state: &mut VersionsState,
+    engine_state: ServerState,
+    commands: &mut Vec<EngineCmd>,
+) {
+    let Some((mc, build)) = state.pending_world_confirm.clone() else {
+        return;
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    let installed = state.installed.clone();
+    let direction = installed
+        .as_ref()
+        .map(|i| direction_from_order(&state.groups, &mc, &i.mc))
+        .unwrap_or(WorldChange::Unknown);
+    let warning = match direction {
+        WorldChange::Upgrade => {
+            "Worlds will be upgraded to the new format and cannot be downgraded"
+        }
+        WorldChange::Downgrade => {
+            "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
+        }
+        WorldChange::Same | WorldChange::Unknown => {
+            "Current world version is unknown; confirm before installing"
+        }
+    };
+    let boot_warning = if direction == WorldChange::Downgrade {
+        state.last_booted.as_deref().and_then(|last| {
+            (direction_from_order(&state.groups, last, &mc) == WorldChange::Upgrade).then(|| {
+                format!(
+                    "This world has already run on Minecraft {last}; downgrading to {mc} can corrupt it."
+                )
+            })
+        })
+    } else {
+        None
+    };
+    let target_line = format!(
+        "{} {}",
+        state.row_label(&mc, build, engine_state),
+        format_args!("Paper {mc} build {build}")
+    );
+    let response = if theme::modal_backdrop(ui.ctx()) {
+        Some(
+            egui::Modal::new(egui::Id::unique("versions-world-change"))
+                .backdrop_color(egui::Color32::TRANSPARENT)
+                .frame(theme::modal_frame())
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(420.0);
+                    theme::modal_title(ui, "Confirm version change");
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(target_line)
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    if let Some(inst) = &installed {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Installed: Paper {} build {}",
+                                inst.mc, inst.build
+                            ))
+                            .size(11.5)
+                            .color(theme::MUTED),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(warning).size(12.5).color(theme::AMBER))
+                            .wrap(),
+                    );
+                    if let Some(extra) = boot_warning {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(extra).size(12.5).color(theme::AMBER))
+                                .wrap(),
+                        );
+                    }
+                    let destructive = direction == WorldChange::Downgrade;
+                    theme::modal_actions(ui, |ui| {
+                        let kind = if destructive {
+                            theme::ModalButtonKind::Danger
+                        } else {
+                            theme::ModalButtonKind::Primary
+                        };
+                        let proceed = theme::modal_button(
+                            ui,
+                            "versions-world-continue",
+                            "I understand, continue",
+                            kind,
+                            true,
+                        );
+                        if proceed.clicked() {
+                            confirm = true;
+                        }
+                        let cancel_button = theme::modal_button(
+                            ui,
+                            "versions-world-cancel",
+                            "Cancel",
+                            theme::ModalButtonKind::Ghost,
+                            true,
+                        );
+                        if cancel_button.clicked() {
+                            cancel = true;
+                        }
+                    });
+                }),
+        )
+    } else {
+        None
+    };
+    if confirm {
+        state.pending_world_confirm = None;
+        state.acknowledge_world_change = true;
+        if let Some(cmd) = state.row_install_command(&mc, build, engine_state) {
+            commands.push(EngineCmd::Versions(cmd));
+        }
+    } else if cancel || response.as_ref().is_some_and(|r| r.should_close()) {
+        state.pending_world_confirm = None;
     }
 }
 
@@ -2150,7 +2490,227 @@ mod tests {
     fn a_crushed_pane_never_produces_zero_or_negative_widths() {
         let layout = TableLayout::for_pane(200.0, 16.0);
         assert!(layout.widths.iter().all(|w| *w >= 1.0));
-        assert!(layout.content_width() <= 200.0 + 0.5);
+        for (col, width) in layout.columns.iter().zip(&layout.widths) {
+            assert!(
+                *width >= col.min_width(),
+                "{col:?} keeps its readable minimum instead of crushing: {width}"
+            );
+        }
+        assert!(
+            layout.content_width() > 200.0,
+            "a crushed pane overflows into horizontal scrolling instead of shrinking columns"
+        );
+        let rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(layout.content_width(), 40.0));
+        let cells = layout.cells(rect);
+        for pair in cells.windows(2) {
+            assert!(pair[0].max.x < pair[1].min.x, "cells overlap");
+        }
+    }
+
+    fn text_and_rect_shapes(
+        output: &egui::FullOutput,
+    ) -> (Vec<(egui::Rect, String)>, Vec<egui::Rect>) {
+        fn walk_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    t.galley.rows.iter().map(|r| r.row.text()).collect(),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk_text(s, out)),
+                _ => {}
+            }
+        }
+        fn walk_rect(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk_rect(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk_text(&clipped.shape, &mut texts);
+            walk_rect(&clipped.shape, &mut rects);
+        }
+        (texts, rects)
+    }
+
+    #[test]
+    fn versions_header_hides_cache_and_keeps_refresh_on_top_row() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let cases = [
+            (1400.0f32, true, true, true),
+            (620.0, false, true, true),
+            (520.0, false, false, true),
+            (420.0, false, false, false),
+        ];
+        for (width, cache_shown, java_on_top, chip_on_top) in cases {
+            let mut state = selecting("1.21.11", 133);
+            state.groups = vec![VersionGroup {
+                major: "1.21".into(),
+                versions: vec!["1.21.11".into()],
+            }];
+            state.builds_for = Some("1.21.11".into());
+            state.installed = Some(target("1.21.11", 132));
+            let mut commands = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+                },
+            );
+            let (texts, rects) = text_and_rect_shapes(&output);
+            output.drop_without_applying_deltas();
+
+            let find = |needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(_, t)| t.contains(needle))
+                    .map(|(r, _)| *r)
+                    .unwrap_or_else(|| panic!("{needle:?} missing at {width}px"))
+            };
+            let refresh_text = texts
+                .iter()
+                .find(|(_, t)| t.ends_with("Refresh"))
+                .map(|(r, _)| r.center())
+                .unwrap_or_else(|| panic!("Refresh missing at {width}px"));
+            let refresh_rect = rects
+                .iter()
+                .filter(|r| r.contains(refresh_text))
+                .min_by(|a, b| a.area().partial_cmp(&b.area()).unwrap())
+                .copied()
+                .expect("Refresh button background painted");
+            let title = find("Versions");
+            let current = find("CURRENT TARGET");
+            let java = find("Java ");
+            let cache = texts
+                .iter()
+                .find(|(_, t)| t.starts_with("cache "))
+                .map(|(r, _)| *r);
+
+            assert!(refresh_rect.max.x <= width + 1.0);
+            assert!(
+                (title.center().y - refresh_rect.center().y).abs() <= 8.0,
+                "Refresh stays on the title header row at {width}px"
+            );
+            assert_eq!(
+                cache.is_some(),
+                cache_shown,
+                "cache label visibility at {width}px"
+            );
+            if let Some(cache_rect) = cache {
+                assert!(
+                    cache_rect.max.x <= refresh_rect.min.x + 1.0,
+                    "cache label sits beside Refresh at {width}px: {cache_rect:?} vs {refresh_rect:?}"
+                );
+            }
+            for (label, rect) in [("Java badge", java), ("current target", current)] {
+                let overlap = rect.intersect(refresh_rect);
+                assert!(
+                    overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                    "{label} overlaps Refresh at {width}px: {rect:?} vs {refresh_rect:?}"
+                );
+            }
+            if java_on_top {
+                assert!(
+                    (java.center().y - refresh_rect.center().y).abs() <= 8.0,
+                    "Java badge stays on the header row at {width}px"
+                );
+            } else {
+                assert!(
+                    java.min.y >= refresh_rect.max.y - 1.0,
+                    "Java badge drops below the header row at {width}px"
+                );
+            }
+            if chip_on_top {
+                assert!(
+                    (current.center().y - refresh_rect.center().y).abs() <= 8.0,
+                    "CURRENT TARGET stays on the header row at {width}px"
+                );
+            } else {
+                assert!(
+                    current.min.y >= refresh_rect.max.y - 1.0,
+                    "CURRENT TARGET drops below the header row at {width}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_build_table_keeps_full_headers_and_scrolls_horizontally() {
+        let layout = TableLayout::for_pane(300.0, 16.0);
+        assert_eq!(layout.columns, &COMPACT_COLUMNS);
+        for (col, width) in layout.columns.iter().zip(&layout.widths) {
+            assert!(
+                *width >= col.min_width(),
+                "{col:?} keeps its readable minimum in a narrow pane: {width}"
+            );
+        }
+        assert!(
+            layout.content_width() > 300.0,
+            "the table overflows into horizontal scroll instead of crushing headers"
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for (width, wide) in [(1200.0f32, true), (560.0, false)] {
+            let mut state = selecting("1.21.11", 133);
+            state.groups = vec![VersionGroup {
+                major: "1.21".into(),
+                versions: vec!["1.21.11".into()],
+            }];
+            state.builds_for = Some("1.21.11".into());
+            state.installed = Some(target("1.21.11", 132));
+            let mut commands = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+                },
+            );
+            let (texts, _) = text_and_rect_shapes(&output);
+            output.drop_without_applying_deltas();
+            let headers: &[&str] = if wide {
+                &[
+                    "BUILD",
+                    "RELEASE DATE",
+                    "FILE SIZE",
+                    "CHANNEL",
+                    "RECOMMENDED",
+                    "CACHE STATUS",
+                    "ACTIONS",
+                ]
+            } else {
+                &[
+                    "BUILD",
+                    "RELEASE DATE",
+                    "CHANNEL",
+                    "CACHE STATUS",
+                    "ACTIONS",
+                ]
+            };
+            for header in headers {
+                assert!(
+                    texts.iter().any(|(_, t)| t == header),
+                    "header {header:?} stays untruncated at {width}px: {texts:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2170,10 +2730,138 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_hint_hides_on_narrow_panes() {
-        assert!(toolbar_hint_visible(680.0));
-        assert!(!toolbar_hint_visible(679.0));
-        assert!(!toolbar_hint_visible(500.0));
+    fn the_toolbar_hint_stays_visible_in_narrow_panes() {
+        let ctx = egui::Context::default();
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![VersionGroup {
+            major: "1.21".into(),
+            versions: vec!["1.21.11".into()],
+        }];
+        state.builds_for = Some("1.21.11".into());
+        state.installed = Some(target("1.21.11", 132));
+        let mut commands = Vec::new();
+        for width in [900.0, 620.0, 500.0] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+                },
+            );
+            let found = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(t) => t
+                    .galley
+                    .text()
+                    .contains("Active row highlighted in emerald"),
+                _ => false,
+            });
+            assert!(
+                found,
+                "helper caption stays rendered (truncated if needed) at {width}px"
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn rail_width_clamps_to_both_panes_minimums() {
+        assert_eq!(DEFAULT_RAIL_W, 180.0);
+        assert_eq!(MIN_RAIL_W, 150.0);
+        assert_eq!(MAX_RAIL_W, 280.0);
+        assert_eq!(clamp_rail_width(50.0, 1200.0), MIN_RAIL_W);
+        assert_eq!(
+            clamp_rail_width(2000.0, 1200.0),
+            MAX_RAIL_W,
+            "wide windows cap the rail so it never crushes the builds table"
+        );
+        assert_eq!(clamp_rail_width(DEFAULT_RAIL_W, 900.0), DEFAULT_RAIL_W);
+        let narrow = clamp_rail_width(DEFAULT_RAIL_W, 600.0);
+        assert_eq!(narrow, MIN_RAIL_W, "narrow windows clamp to the rail floor");
+        let mid = clamp_rail_width(2000.0, 800.0);
+        assert_eq!(
+            mid,
+            800.0 - DIVIDER_GAP - MIN_BUILDS_W,
+            "the builds-pane minimum still binds before the hard cap"
+        );
+        let wide = clamp_rail_width(2000.0, 1200.0);
+        assert!(
+            1200.0 - wide - DIVIDER_GAP >= MIN_BUILDS_W - 0.01,
+            "the builds pane keeps its minimum width"
+        );
+        assert_eq!(clamp_rail_width(f32::NAN, 900.0), DEFAULT_RAIL_W);
+    }
+
+    fn shape_uses_colors(shape: &egui::Shape, colors: &[egui::Color32]) -> bool {
+        let hit = |c: egui::Color32| colors.contains(&c);
+        match shape {
+            egui::Shape::Vec(items) => items.iter().any(|s| shape_uses_colors(s, colors)),
+            egui::Shape::LineSegment { stroke, .. } => hit(stroke.color),
+            egui::Shape::Rect(rect) => hit(rect.fill) || hit(rect.stroke.color),
+            egui::Shape::Circle(circle) => hit(circle.fill) || hit(circle.stroke.color),
+            egui::Shape::Text(text) => hit(text.fallback_color),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn hovering_the_rail_divider_keeps_a_flat_neutral_line() {
+        let ctx = egui::Context::default();
+        let mut state = VersionsState::default();
+        let mut commands = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let divider_x = DEFAULT_RAIL_W + DIVIDER_GAP / 2.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(egui::pos2(divider_x, 300.0))],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+        });
+        let shapes = &output.shapes;
+        let forbidden = [
+            theme::ACCENT,
+            theme::ACCENT.gamma_multiply(0.12),
+            theme::ACCENT_SOFT,
+        ];
+        assert!(
+            !shapes
+                .iter()
+                .any(|s| shape_uses_colors(&s.shape, &forbidden)),
+            "hovered divider must not paint the accent glow or bright line"
+        );
+        assert!(
+            shapes.iter().any(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == theme::BORDER && (stroke.width - 1.0).abs() < 0.01
+                )
+            }),
+            "the neutral 1px divider line is still drawn"
+        );
+        output.drop_without_applying_deltas();
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn divider_width_is_persisted_once_after_a_drag() {
+        let mut state = VersionsState::default();
+        assert_eq!(state.take_rail_width_to_persist(), None);
+
+        state.rail_width = Some(260.0);
+        state.rail_width_dirty = true;
+        assert_eq!(state.take_rail_width_to_persist(), Some(260.0));
+        assert_eq!(
+            state.take_rail_width_to_persist(),
+            None,
+            "a completed drag saves once, not every frame"
+        );
     }
 
     #[test]
@@ -2319,5 +3007,139 @@ mod tests {
             size: 1,
             url: String::new(),
         }
+    }
+
+    fn find_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, needle))
+    }
+
+    #[test]
+    fn old_version_click_opens_confirmation_modal_instead_of_inline_warning() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut state = selecting("1.21.11", 133);
+        state.groups = vec![
+            VersionGroup {
+                major: "26.4".into(),
+                versions: vec!["26.4".into()],
+            },
+            VersionGroup {
+                major: "1.21".into(),
+                versions: vec!["1.21.11".into()],
+            },
+        ];
+        state.builds_for = Some("1.21.11".into());
+        // Installed on a newer MC version → switching is a downgrade.
+        state.installed = Some(target("26.4", 10));
+        state.pending_world_confirm = Some(("1.21.11".into(), 133));
+        let mut commands = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 720.0));
+        // Warm-up frame so the modal's fade-in animation reaches full opacity.
+        let warmup = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+            },
+        );
+        warmup.drop_without_applying_deltas();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ui| {
+                versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+            },
+        );
+        let confirm_pos = find_text_center(&output, "I understand, continue");
+        let warning_shown = output.shapes.iter().any(|clipped| {
+            let mut found = false;
+            fn walk(shape: &egui::Shape, found: &mut bool) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let normalized = t
+                            .galley
+                            .text()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if normalized.contains("Paper cannot load newer worlds") {
+                            *found = true;
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&clipped.shape, &mut found);
+            found
+        });
+        output.drop_without_applying_deltas();
+        assert!(warning_shown, "downgrade warning lives inside the modal");
+        let pos = confirm_pos.expect("modal confirm button painted");
+
+        for events in [
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    versions_tab(ui, &mut state, ServerState::Offline, &mut commands);
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert!(state.pending_world_confirm.is_none(), "modal dismissed");
+        assert!(state.acknowledge_world_change);
+        assert!(
+            commands.iter().any(|cmd| matches!(
+                cmd,
+                EngineCmd::Versions(VersionsCmd::Install {
+                    acknowledge_world_change: true,
+                    ..
+                })
+            )),
+            "confirming dispatches the acknowledged install: {commands:?}"
+        );
     }
 }

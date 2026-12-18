@@ -158,14 +158,9 @@ pub fn worlds_tab(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if theme::refresh_button(
-                            ui,
-                            "worlds-refresh",
-                            "Refresh",
-                            !state.loading,
-                        )
-                        .on_hover_text("Re-scan the server folder for worlds")
-                        .clicked()
+                        if theme::refresh_button(ui, "worlds-refresh", "Refresh", !state.loading)
+                            .on_hover_text("Re-scan the server folder for worlds")
+                            .clicked()
                         {
                             state.error = None;
                             state.loading = true;

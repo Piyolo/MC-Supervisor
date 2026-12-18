@@ -143,7 +143,8 @@ fn every_dashboard_card_stretches_to_the_window() {
         let rects = cards(pane_w, |ui| {
             dashboard::versions_tab(ui, &mut state.versions, ServerState::Offline, &mut cmds);
         });
-        assert_stretches("Versions", pane_w, &rects, Some(1));
+        // Versions was flattened onto the main shell surface — no nested card.
+        assert_stretches("Versions", pane_w, &rects, Some(0));
 
         // Console has no cards (terminal well + command box) — nothing may
         // stop midway there either, which the empty sweep asserts trivially.

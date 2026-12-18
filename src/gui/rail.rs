@@ -181,8 +181,7 @@ pub fn players_card(
                     if theme::action_button(ui, "mod-wl-add", "Whitelist +", can_act).clicked() {
                         clicked = Some(ModAction::WhitelistAdd);
                     }
-                    if theme::action_button(ui, "mod-wl-remove", "Whitelist −", can_act)
-                        .clicked()
+                    if theme::action_button(ui, "mod-wl-remove", "Whitelist −", can_act).clicked()
                     {
                         clicked = Some(ModAction::WhitelistRemove);
                     }

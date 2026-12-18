@@ -679,10 +679,7 @@ mod tests {
         );
         assert_eq!(
             got,
-            vec![
-                deep.join("bin/java.exe"),
-                custom.join("java.exe"),
-            ]
+            vec![deep.join("bin/java.exe"), custom.join("java.exe"),]
         );
     }
 
@@ -714,10 +711,7 @@ mod tests {
         let bogus = root.join("notes.exe");
         std::fs::write(&bogus, b"not java").unwrap();
         assert!(import_runtime_with(&runtimes, &bogus, |_| None).is_err());
-        assert!(import_runtime_with(&runtimes, &root.join("missing"), |_| {
-            Some(21)
-        })
-        .is_err());
+        assert!(import_runtime_with(&runtimes, &root.join("missing"), |_| { Some(21) }).is_err());
     }
 
     #[test]

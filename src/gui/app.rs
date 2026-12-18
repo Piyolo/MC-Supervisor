@@ -11,14 +11,20 @@ use crate::process::ServerState;
 use crate::server_files;
 use crate::validation::Report;
 
+use super::chrome;
 use super::dashboard::{self, CloseCommand, CloseFlow, CloseTick, DashboardState, StoppingChoice};
 use super::hub;
 use super::onboarding::{self, Action, Onboarding};
+use super::sidebar;
 use super::theme;
 use super::worker::{
     self, CreateEvent, EngineCmd, Lifecycle, MigrationEvent, PlayitEvent, VersionsCmd,
     VersionsEvent, WorkerHandles, WorkerMsg,
 };
+
+/// Unified shell gutter around the rounded main content panel.
+const SHELL_GAP: f32 = 8.0;
+const SHELL_TOP: f32 = 4.0;
 
 /// Which screen the shell is drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +33,17 @@ pub enum Screen {
     /// Home & Projects: the landing screen with the workspace sidebar.
     Hub,
     Dashboard,
+}
+
+/// One visited page: a Hub pane or a dashboard server/tab pair. Back and
+/// Forward walk this stack from the custom title bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Location {
+    Hub(hub::HubTab),
+    Dashboard {
+        slug: Option<String>,
+        tab: dashboard::Tab,
+    },
 }
 
 /// The eframe application: routing, message polling, alert, and the
@@ -48,6 +65,8 @@ pub struct App {
     dashboard: DashboardState,
     /// Home & Projects state: cards, search, active pane, confirmations.
     hub: hub::HubState,
+    /// Shared left-sidebar width and icon-rail state.
+    sidebar: sidebar::SidebarState,
     /// Whether the 500 ms hub snapshot ticker is currently switched on. The
     /// toggle fires once per screen transition, never once per frame (and
     /// never in tests, which do not render).
@@ -83,6 +102,196 @@ pub struct App {
     online_mode_restart_note: bool,
     /// Transient status line rendered inside the Settings card (its toast).
     settings_note: Option<String>,
+    /// Visited pages and the cursor into them, for title-bar Back/Forward.
+    nav_history: Vec<Location>,
+    nav_index: usize,
+    /// The location last reconciled with `nav_history`, so direct tab/screen
+    /// mutations only push once.
+    nav_last: Option<Location>,
+    /// Server slug the dashboard history location refers to.
+    nav_slug: Option<String>,
+}
+
+/// Custom slim memory slider: rounded dark track filled emerald up to the
+/// thumb, a light circular thumb that scales slightly on hover/drag, tick
+/// marks and 1–4 GB labels underneath, plus a right-aligned value pill.
+/// Returns `(changed, drag_stopped, dragged)`.
+fn ram_slider(
+    ui: &mut egui::Ui,
+    ram_mb: &mut u64,
+    min: u64,
+    max: u64,
+    step: u64,
+) -> (bool, bool, bool) {
+    let full_w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(full_w, 46.0), egui::Sense::hover());
+    let pill_w = 78.0;
+    let track_w = (full_w - pill_w - 12.0).max(120.0);
+    let track_left = rect.left() + 8.0;
+    let track_right = (rect.left() + track_w - 8.0).max(track_left + 1.0);
+    let track_y = rect.top() + 12.0;
+    let hit_rect = egui::Rect::from_min_size(rect.min, egui::vec2(track_w, 30.0));
+    let response = ui.interact(
+        hit_rect,
+        ui.scope_id().with("ram-slider-track"),
+        egui::Sense::click_and_drag(),
+    );
+    let range = (max.saturating_sub(min)) as f32;
+    let mut changed = false;
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
+            let raw = min as f32 + t * range;
+            let snapped = ((raw - min as f32) / step as f32).round() * step as f32 + min as f32;
+            let snapped = snapped.clamp(min as f32, max as f32) as u64;
+            if snapped != *ram_mb {
+                *ram_mb = snapped;
+                changed = true;
+            }
+        }
+    }
+    let value = (*ram_mb).clamp(min, max);
+    let ratio = if range > 0.0 {
+        (value.saturating_sub(min)) as f32 / range
+    } else {
+        0.0
+    };
+    let thumb_x = track_left + ratio * (track_right - track_left);
+    let active = response.hovered() || response.dragged();
+    let hover_t = theme::anim_bool(ui, "ram-slider-hover", active, theme::ANIM_SLIDE);
+    let painter = ui.painter();
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(track_left, track_y - 3.0),
+        egui::pos2(track_right, track_y + 3.0),
+    );
+    painter.rect_filled(
+        track_rect,
+        egui::CornerRadius::same(3),
+        egui::Color32::from_rgb(36, 43, 56),
+    );
+    if thumb_x > track_left {
+        let fill_rect = egui::Rect::from_min_max(
+            egui::pos2(track_left, track_y - 3.0),
+            egui::pos2(thumb_x, track_y + 3.0),
+        );
+        painter.rect_filled(fill_rect, egui::CornerRadius::same(3), theme::GREEN);
+    }
+    // Minor and major ticks with labels directly below the track.
+    let mut tick_mb = min;
+    while tick_mb <= max {
+        let x = track_left + ((tick_mb - min) as f32 / range) * (track_right - track_left);
+        let major = tick_mb % 1024 == 0;
+        let h = if major { 5.0 } else { 3.0 };
+        painter.line_segment(
+            [
+                egui::pos2(x, track_y + 7.0),
+                egui::pos2(x, track_y + 7.0 + h),
+            ],
+            egui::Stroke::new(
+                1.0,
+                theme::MUTED.gamma_multiply(if major { 0.8 } else { 0.45 }),
+            ),
+        );
+        if major {
+            let label = format!("{} GB", tick_mb / 1024);
+            let galley =
+                painter.layout_no_wrap(label, egui::FontId::proportional(10.5), theme::MUTED);
+            let min_x = rect.left() + galley.size().x * 0.5 + 2.0;
+            let max_x = rect.left() + track_w - galley.size().x * 0.5 - 2.0;
+            let cx = x.clamp(min_x, max_x.max(min_x));
+            painter.galley(
+                egui::pos2(cx - galley.size().x * 0.5, track_y + 14.0),
+                galley,
+                theme::MUTED,
+            );
+        }
+        tick_mb += step;
+    }
+    let thumb_r = 7.4 + hover_t * 1.2;
+    if hover_t > 0.01 {
+        painter.circle_stroke(
+            egui::pos2(thumb_x, track_y),
+            thumb_r + 2.5,
+            egui::Stroke::new(1.0, theme::GREEN.gamma_multiply(0.35 * hover_t)),
+        );
+    }
+    painter.circle_filled(
+        egui::pos2(thumb_x, track_y),
+        thumb_r,
+        egui::Color32::from_rgb(241, 245, 249),
+    );
+    painter.circle_stroke(
+        egui::pos2(thumb_x, track_y),
+        thumb_r,
+        egui::Stroke::new(1.8, theme::GREEN),
+    );
+    // Value pill right of the track.
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - pill_w, track_y - 12.0),
+        egui::vec2(pill_w, 24.0),
+    );
+    painter.rect_filled(pill_rect, egui::CornerRadius::same(7), theme::SURFACE);
+    painter.rect_stroke(
+        pill_rect,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let value_text = format!("{:.1} GB", value as f32 / 1024.0);
+    let galley = painter.layout_no_wrap(value_text, egui::FontId::monospace(12.0), theme::TEXT);
+    painter.galley(
+        egui::pos2(
+            pill_rect.center().x - galley.size().x * 0.5,
+            pill_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme::TEXT,
+    );
+    (changed, response.drag_stopped(), response.dragged())
+}
+
+fn ram_preset_chips(ui: &mut egui::Ui, ram_mb: u64, min: u64, max: u64) -> Option<u64> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for gb in 1u64..=4 {
+            let mb = gb * 1024;
+            if mb < min || mb > max {
+                continue;
+            }
+            let selected = ram_mb == mb;
+            let fill = if selected {
+                theme::GREEN.gamma_multiply(0.16)
+            } else {
+                theme::SURFACE
+            };
+            let stroke = if selected {
+                theme::GREEN.gamma_multiply(0.65)
+            } else {
+                theme::BORDER
+            };
+            let text_color = if selected {
+                egui::Color32::from_rgb(110, 231, 183)
+            } else {
+                theme::TEXT
+            };
+            let response = ui.add(
+                egui::Button::new(
+                    egui::RichText::new(format!("{gb} GB"))
+                        .size(11.0)
+                        .color(text_color),
+                )
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0, stroke))
+                .corner_radius(egui::CornerRadius::same(8)),
+            );
+            theme::hover_polish(ui, ("ram-preset", gb), &response, 8);
+            if response.clicked() {
+                picked = Some(mb);
+            }
+        }
+    });
+    picked
 }
 
 impl App {
@@ -96,6 +305,13 @@ impl App {
             cfg.apply_settings(settings);
         }
         let handles = worker::spawn(cfg.clone(), ctx.clone());
+        let mut dashboard = DashboardState::default();
+        if let Some(width) = settings.as_ref().and_then(|s| s.versions_rail_width) {
+            dashboard.versions.rail_width = Some(width as f32);
+        }
+        let sidebar = sidebar::SidebarState::with_restored_width(
+            settings.as_ref().and_then(|s| s.sidebar_width),
+        );
         let mut app = App {
             cfg,
             screen: Screen::Hub,
@@ -104,8 +320,9 @@ impl App {
             alert_deadline: None,
             alert_shown: None,
             onboarding: Onboarding::default(),
-            dashboard: DashboardState::default(),
+            dashboard,
             hub: hub::HubState::default(),
+            sidebar,
             hub_mode: false,
             last_info: None,
             close_flow: CloseFlow::default(),
@@ -118,6 +335,10 @@ impl App {
             online_mode: None,
             online_mode_restart_note: false,
             settings_note: None,
+            nav_history: vec![Location::Hub(hub::HubTab::Projects)],
+            nav_index: 0,
+            nav_last: Some(Location::Hub(hub::HubTab::Projects)),
+            nav_slug: None,
         };
         // No in-app brand logo: the SVG asset stays reserved for the
         // OS window/taskbar icon (see `super::run`).
@@ -198,6 +419,7 @@ impl App {
         self.online_mode = None;
         self.online_mode_restart_note = false;
         self.settings_note = None;
+        self.nav_slug = Some(slug.clone());
         // Per-server console history: swap buffers instead of clearing.
         self.dashboard.switch_console(&slug);
         // Snapshots and plugins belong to the previously focused server.
@@ -249,6 +471,8 @@ impl App {
             jar_name: self.cfg.jar_name.clone(),
             validated_at: now_rfc3339(),
             java_override: None,
+            versions_rail_width: self.dashboard.versions.rail_width.map(|w| w.round() as u32),
+            sidebar_width: Some(self.sidebar.preferred_width().round() as u32),
         });
         s.java_override = m;
         if let Err(err) = save_settings(&path, &s) {
@@ -263,6 +487,42 @@ impl App {
             .is_err()
         {
             self.alert = Some("Engine worker is not running".to_string());
+        }
+    }
+
+    /// Persist the dragged width of the Versions tab's left rail in
+    /// `app_settings.toml`, preserving every other setting.
+    pub fn set_versions_rail_width(&mut self, width: f32) {
+        let path = settings_path(&self.cfg.config_dir);
+        let mut s = load_settings(&path).unwrap_or_else(|| AppSettings {
+            server_dir: self.cfg.server_dir.clone(),
+            jar_name: self.cfg.jar_name.clone(),
+            validated_at: now_rfc3339(),
+            java_override: self.java_override,
+            versions_rail_width: None,
+            sidebar_width: Some(self.sidebar.preferred_width().round() as u32),
+        });
+        s.versions_rail_width = Some(width.max(0.0).round() as u32);
+        if let Err(err) = save_settings(&path, &s) {
+            self.alert = Some(format!("Could not save settings: {err:#}"));
+        }
+    }
+
+    /// Persist the dragged width of the shared left sidebar in
+    /// `app_settings.toml`, preserving every other setting.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        let path = settings_path(&self.cfg.config_dir);
+        let mut s = load_settings(&path).unwrap_or_else(|| AppSettings {
+            server_dir: self.cfg.server_dir.clone(),
+            jar_name: self.cfg.jar_name.clone(),
+            validated_at: now_rfc3339(),
+            java_override: self.java_override,
+            versions_rail_width: self.dashboard.versions.rail_width.map(|w| w.round() as u32),
+            sidebar_width: None,
+        });
+        s.sidebar_width = Some(width.max(0.0).round() as u32);
+        if let Err(err) = save_settings(&path, &s) {
+            self.alert = Some(format!("Could not save settings: {err:#}"));
         }
     }
 
@@ -309,27 +569,7 @@ impl App {
                     self.hub.apply(snapshot);
                     self.hub.refreshing = false;
                 }
-                WorkerMsg::WorkspaceChanged { .. } => {
-                    self.hub.search.clear();
-                    self.hub.pending = None;
-                    self.hub.tab = hub::HubTab::Projects;
-                    // The form's directory prefill belonged to the old root.
-                    self.hub.create = hub::CreatePanel::default();
-                    // Every pane's disk-derived state did too.
-                    self.hub.migration = hub::MigrationPanel::default();
-                    self.hub.runtimes = hub::RuntimesPane::default();
-                    self.hub.backups = None;
-                    self.hub.backups_loading = false;
-                    self.hub.settings = hub::SettingsPane::default();
-                    self.hub.playit_installed = false;
-                    self.hub.playit = hub::PlayitSetup::default();
-                    self.hub.refreshing = false;
-                    // So did the dashboard's disk-derived state.
-                    self.dashboard.backups = Default::default();
-                    self.dashboard.content = Default::default();
-                    self.dashboard.worlds = Default::default();
-                    self.dashboard.files = Default::default();
-                }
+                WorkerMsg::WorkspaceChanged { .. } => self.on_workspace_changed(),
                 // Create Server panel: version browsing + the install job.
                 WorkerMsg::HubVersions { project, groups } => {
                     if let Some(mc) = self.hub.create.on_versions(project, groups) {
@@ -383,6 +623,41 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The active workspace was switched, relocated, removed or deleted:
+    /// drop every disk-derived view so stale servers/paths cannot linger.
+    fn on_workspace_changed(&mut self) {
+        self.hub.search.clear();
+        self.hub.pending = None;
+        self.hub.reset_card_highlight();
+        self.hub.cards.clear();
+        self.hub.tab = hub::HubTab::Projects;
+        // The form's directory prefill belonged to the old root.
+        self.hub.create = hub::CreatePanel::default();
+        // Every pane's disk-derived state did too.
+        self.hub.migration = hub::MigrationPanel::default();
+        self.hub.runtimes = hub::RuntimesPane::default();
+        self.hub.backups = None;
+        self.hub.backups_loading = false;
+        self.hub.settings = hub::SettingsPane::default();
+        self.hub.playit_installed = false;
+        self.hub.playit = hub::PlayitSetup::default();
+        self.hub.refreshing = false;
+        // So did the dashboard's disk-derived state, including cached
+        // per-server consoles for a deleted workspace.
+        self.dashboard.backups = Default::default();
+        self.dashboard.content = Default::default();
+        self.dashboard.worlds = Default::default();
+        self.dashboard.files = Default::default();
+        self.dashboard.consoles.clear();
+        self.dashboard.console_slug = None;
+        self.dashboard.tab = dashboard::Tab::default();
+        // Removing the last/active workspace lands cleanly on Home &
+        // Projects with a fresh history stack.
+        self.screen = Screen::Hub;
+        self.nav_slug = None;
+        self.reset_nav_history(Location::Hub(hub::HubTab::Projects));
     }
 
     fn on_validation(&mut self, report: Report) {
@@ -596,15 +871,16 @@ impl App {
                 self.hub.migration.busy = false;
                 self.hub.migration.scan = None;
                 self.hub.migration.error.clear();
-                // Back to the grid with the new server highlighted and a
-                // confirmation toast that survives the pane switch.
+                // Back to the grid with a confirmation toast that survives
+                // the pane switch.
                 self.hub.tab = hub::HubTab::Projects;
                 self.hub.focused = Some(slug.clone());
                 self.hub.toast(format!("Added {name} to workspace"));
                 let verb = if link { "Linked" } else { "Imported" };
                 self.last_info = Some(format!("{verb} {name} into the workspace"));
-                // A focus command makes the highlight survive the next hub
-                // snapshot (same behavior as clicking the card).
+                // Focus the imported server on the worker so it is ready for
+                // the dashboard; the card itself never paints a selection
+                // outline.
                 if self.handles.cmds.send(EngineCmd::Focus { slug }).is_err() {
                     self.alert = Some("Engine worker is not running".to_string());
                 }
@@ -670,6 +946,8 @@ impl App {
                 validated_at: now_rfc3339(),
                 // Load → modify → save: keep the persisted override.
                 java_override: self.java_override,
+                versions_rail_width: self.dashboard.versions.rail_width.map(|w| w.round() as u32),
+                sidebar_width: Some(self.sidebar.preferred_width().round() as u32),
             }
         };
         if let Err(err) = save_settings(&settings_path(&self.cfg.config_dir), &settings) {
@@ -775,7 +1053,9 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("×").clicked() {
+                                    let close = ui.small_button("×");
+                                    theme::hover_polish(ui, "app-alert-dismiss", &close, 6);
+                                    if close.clicked() {
                                         dismiss = true;
                                     }
                                 },
@@ -909,6 +1189,9 @@ impl App {
                     engine_state,
                     &mut commands,
                 );
+                if let Some(width) = self.dashboard.versions.take_rail_width_to_persist() {
+                    self.set_versions_rail_width(width);
+                }
                 for cmd in commands {
                     if self.handles.cmds.send(cmd).is_err() {
                         self.alert = Some("Engine worker is not running".to_string());
@@ -1075,66 +1358,70 @@ impl App {
             ui.label(egui::RichText::new("Java runtime").strong());
             ui.label(
                 egui::RichText::new(
-                    "MC-Supervisor picks the JDK matching the installed Minecraft version. \
-                     Override it only if automatic selection picks wrong.",
+                    "The app picks the JDK matching the installed Minecraft version. \
+                 Override it only if automatic selection picks wrong.",
                 )
                 .size(11.0)
                 .color(theme::MUTED),
             );
             ui.add_space(4.0);
-            egui::ComboBox::from_id_salt("java_override")
-                .selected_text(match self.java_override {
-                    None => "Auto (recommended)".to_string(),
-                    Some(m) => format!("Java {m}"),
-                })
-                .show_ui(ui, |ui| {
-                    // Stage the pick locally, then persist + notify the
-                    // worker only when it actually changed.
-                    let mut next = self.java_override;
-                    let mut changed = false;
-                    changed |= ui
-                        .selectable_value(&mut next, None, "Auto (recommended)")
-                        .changed();
-                    for m in [8u32, 17, 21, 25] {
-                        changed |= ui
-                            .selectable_value(&mut next, Some(m), format!("Java {m}"))
-                            .changed();
-                    }
-                    if changed {
-                        self.set_java_override(next);
-                    }
-                });
+            let current = self.java_override;
+            let selected_text = match current {
+                None => "Auto (recommended)".to_string(),
+                Some(m) => format!("Java {m}"),
+            };
+            let mut options = vec![(None, "Auto (recommended)".to_string())];
+            for m in [8u32, 17, 21, 25] {
+                options.push((Some(m), format!("Java {m}")));
+            }
+            if let Some(next) =
+                theme::dropdown(ui, "java_override", 0.0, &selected_text, &current, options)
+            {
+                if next != current {
+                    self.set_java_override(next);
+                }
+            }
 
             ui.add_space(14.0);
             ui.label(egui::RichText::new("Server memory").strong());
             ui.label(
                 egui::RichText::new(
                     "Heap the server JVM is started with (-Xms/-Xmx) on its next \
-                     start. The free edition allows 1–4 GB.",
+                 start. The free edition allows 1–4 GB.",
                 )
                 .size(11.0)
                 .color(theme::MUTED),
             );
             ui.add_space(4.0);
             let limits = crate::workspace::PlanLimits::free();
-            let response = ui.add(
-                egui::Slider::new(&mut self.ram_mb, limits.min_ram_mb..=limits.max_ram_mb)
-                    .step_by(256.0)
-                    .custom_formatter(|v, _| format!("{:.1} GB", v / 1024.0)),
+            let (changed, drag_stopped, dragged) = ram_slider(
+                ui,
+                &mut self.ram_mb,
+                limits.min_ram_mb,
+                limits.max_ram_mb,
+                512,
             );
             // Commit on release or keyboard step — never once per drag frame,
             // and never for a release that changed nothing (each commit
             // writes `workspace.json`).
-            if (response.drag_stopped() || (response.changed() && !response.dragged()))
-                && self.ram_mb != self.ram_applied
-            {
+            if (drag_stopped || (changed && !dragged)) && self.ram_mb != self.ram_applied {
                 self.set_ram(self.ram_mb);
             }
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!("-Xms{}M -Xmx{}M", self.ram_mb, self.ram_mb))
                     .size(11.0)
                     .color(theme::MUTED),
             );
+            ui.add_space(8.0);
+            if let Some(preset) =
+                ram_preset_chips(ui, self.ram_mb, limits.min_ram_mb, limits.max_ram_mb)
+            {
+                self.ram_mb = preset;
+                if self.ram_mb != self.ram_applied {
+                    self.set_ram(self.ram_mb);
+                }
+            }
 
             ui.add_space(14.0);
             ui.label(egui::RichText::new("Authentication").strong());
@@ -1151,23 +1438,18 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Minecraft Authentication (Online Mode)")
-                                .strong(),
+                            egui::RichText::new("Minecraft Authentication (Online Mode)").strong(),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if theme::toggle_switch(ui, "server-settings-auth", online).clicked()
-                                {
-                                    next = !online;
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::toggle_switch(ui, "server-settings-auth", online).clicked() {
+                                next = !online;
+                            }
+                        });
                     });
                     ui.label(
                         egui::RichText::new(
                             "Disable this if you or your friends are playing on a cracked / \
-                             offline Minecraft launcher.",
+                         offline Minecraft launcher.",
                         )
                         .size(11.0)
                         .color(theme::MUTED),
@@ -1242,23 +1524,141 @@ impl App {
     fn go_home(&mut self) {
         self.screen = Screen::Hub;
         self.hub.pending = None;
+        self.hub.reset_card_highlight();
     }
 
     /// Attach the dashboard to one project card and switch screens. The
     /// worker answers with `Attached`, which swaps the live receivers.
     fn open_dashboard(&mut self, slug: String) {
-        if self.handles.cmds.send(EngineCmd::Focus { slug }).is_err() {
+        if self
+            .handles
+            .cmds
+            .send(EngineCmd::Focus { slug: slug.clone() })
+            .is_err()
+        {
             self.alert = Some("Engine worker is not running".to_string());
             return;
         }
+        self.nav_slug = Some(slug);
         self.screen = Screen::Dashboard;
+    }
+
+    // -- Back / Forward navigation history ---------------------------------
+
+    fn current_location(&self) -> Option<Location> {
+        match self.screen {
+            Screen::Hub => Some(Location::Hub(self.hub.tab)),
+            Screen::Dashboard => Some(Location::Dashboard {
+                slug: self
+                    .nav_slug
+                    .clone()
+                    .or_else(|| self.dashboard.console_slug.clone()),
+                tab: self.dashboard.tab,
+            }),
+            Screen::Onboarding => None,
+        }
+    }
+
+    fn reset_nav_history(&mut self, location: Location) {
+        self.nav_history.clear();
+        self.nav_history.push(location.clone());
+        self.nav_index = 0;
+        self.nav_last = Some(location);
+    }
+
+    /// Record any screen/tab change made directly by panes or messages. A
+    /// new location truncates the forward stack; consecutive duplicates are
+    /// ignored.
+    fn sync_nav_history(&mut self) {
+        let Some(location) = self.current_location() else {
+            return;
+        };
+        if self.nav_last.as_ref() == Some(&location) {
+            return;
+        }
+        if self.nav_history.get(self.nav_index) == Some(&location) {
+            self.nav_last = Some(location);
+            return;
+        }
+        self.nav_history.truncate(self.nav_index + 1);
+        if self.nav_history.last() != Some(&location) {
+            self.nav_history.push(location.clone());
+            self.nav_index = self.nav_history.len() - 1;
+        }
+        self.nav_last = Some(location);
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.nav_index > 0 && self.nav_index < self.nav_history.len()
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.nav_index + 1 < self.nav_history.len()
+    }
+
+    /// Move to a history location. Returns false when the worker could not
+    /// take the focus command, leaving the cursor untouched.
+    fn apply_location(&mut self, location: Location) -> bool {
+        match &location {
+            Location::Hub(tab) => {
+                let tab = *tab;
+                self.screen = Screen::Hub;
+                self.hub.pending = None;
+                if tab == hub::HubTab::Projects {
+                    self.hub.reset_card_highlight();
+                }
+                self.open_tab(tab);
+                self.nav_last = Some(location.clone());
+                true
+            }
+            Location::Dashboard { slug, tab } => {
+                let tab = *tab;
+                if let Some(slug) = slug {
+                    if self.dashboard.console_slug.as_deref() != Some(slug.as_str())
+                        && self
+                            .handles
+                            .cmds
+                            .send(EngineCmd::Focus { slug: slug.clone() })
+                            .is_err()
+                    {
+                        self.alert = Some("Engine worker is not running".to_string());
+                        return false;
+                    }
+                    self.nav_slug = Some(slug.clone());
+                }
+                self.dashboard.tab = tab;
+                self.screen = Screen::Dashboard;
+                self.nav_last = Some(location.clone());
+                true
+            }
+        }
+    }
+
+    fn nav_back(&mut self) {
+        if self.nav_index == 0 || self.nav_index >= self.nav_history.len() {
+            return;
+        }
+        let target = self.nav_history[self.nav_index - 1].clone();
+        if self.apply_location(target) {
+            self.nav_index -= 1;
+        }
+    }
+
+    fn nav_forward(&mut self) {
+        if self.nav_index + 1 >= self.nav_history.len() {
+            return;
+        }
+        let target = self.nav_history[self.nav_index + 1].clone();
+        if self.apply_location(target) {
+            self.nav_index += 1;
+        }
     }
 
     /// Translate one hub action into an engine command (or a screen change).
     fn dispatch_hub(&mut self, action: hub::Action) {
         match action {
             hub::Action::Open(slug) => self.open_dashboard(slug),
-            // A card click focuses the server but keeps the hub on screen.
+            // Reveal the server folder in the OS file manager.
             hub::Action::Reveal(slug) => self.reveal_folder(&slug),
             // An explicit path (e.g. `<workspace>/tools/`): reveal as-is.
             hub::Action::RevealPath(path) => {
@@ -1346,6 +1746,24 @@ impl App {
                 }
             }
             hub::Action::OpenUrl(url) => self.open_url(&url),
+            hub::Action::RemoveWorkspace { path, delete_files } => {
+                if self.hub.cards.iter().any(|c| c.online()) {
+                    self.alert = Some(
+                        "Stop every running server before removing or deleting this workspace."
+                            .to_string(),
+                    );
+                } else if self
+                    .handles
+                    .cmds
+                    .send(EngineCmd::RemoveWorkspace {
+                        path: PathBuf::from(path),
+                        delete_files,
+                    })
+                    .is_err()
+                {
+                    self.alert = Some("Engine worker is not running".to_string());
+                }
+            }
             other => {
                 if let Some(cmd) = hub_command(&other) {
                     if self.handles.cmds.send(cmd).is_err() {
@@ -1361,6 +1779,12 @@ impl App {
     fn open_tab(&mut self, tab: hub::HubTab) {
         if tab == self.hub.tab {
             return;
+        }
+        if tab == hub::HubTab::Projects {
+            self.hub.reset_card_highlight();
+        }
+        if tab != hub::HubTab::Settings {
+            self.hub.settings.removal = None;
         }
         self.hub.tab = tab;
         match tab {
@@ -1567,8 +1991,18 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
     match action {
         hub::Action::Start(slug) => Some(EngineCmd::HubStart { slug: slug.clone() }),
         hub::Action::Stop(slug) => Some(EngineCmd::HubStop { slug: slug.clone() }),
-        // Card click: attach without leaving the hub.
-        hub::Action::Focus(slug) => Some(EngineCmd::Focus { slug: slug.clone() }),
+        hub::Action::Restart(slug) => Some(EngineCmd::HubLifecycle {
+            slug: slug.clone(),
+            action: Lifecycle::Restart,
+        }),
+        hub::Action::Pause(slug) => Some(EngineCmd::HubLifecycle {
+            slug: slug.clone(),
+            action: Lifecycle::Pause,
+        }),
+        hub::Action::Resume(slug) => Some(EngineCmd::HubLifecycle {
+            slug: slug.clone(),
+            action: Lifecycle::Resume,
+        }),
         // Unlink keeps the files; delete also removes a managed folder.
         hub::Action::Unlink(slug) => Some(EngineCmd::DeleteServer {
             slug: slug.clone(),
@@ -1634,7 +2068,9 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         // Handled locally in `dispatch_hub` (a plain disk rescan / file dialog).
         | hub::Action::RescanBackups
         | hub::Action::BrowseJava
-        | hub::Action::BrowseTemurin => None,
+        | hub::Action::BrowseTemurin
+        // Handled locally in `dispatch_hub` (guarded destructive workspace action).
+        | hub::Action::RemoveWorkspace { .. } => None,
     }
 }
 
@@ -1673,6 +2109,7 @@ impl eframe::App for App {
         // Nothing in this app selects label text, so opt out app-wide.
         ui.style_mut().interaction.selectable_labels = false;
         self.poll_messages();
+        self.sync_nav_history();
         // Console keeps filling on every screen (review fix): lines logged
         // while the wizard is open are not lost. Playit status is folded in
         // from the same stream.
@@ -1692,71 +2129,139 @@ impl eframe::App for App {
         if engine_state != ServerState::Offline {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+        self.dashboard.engine_state = engine_state;
         // The hub ticker follows the screen: on while Home & Projects is
         // visible, off everywhere else. Once per transition, never per frame.
         self.sync_hub_mode();
         self.handle_close_request(&ctx);
-        if self.screen == Screen::Hub {
-            let online = self.hub.counts().online;
-            let mut picked = None;
-            egui::Panel::left("hub-nav")
-                .resizable(false)
-                .default_size(198.0)
-                .min_size(198.0)
-                .max_size(198.0)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(hub::PANEL)
-                        .inner_margin(egui::Margin::symmetric(12, 12)),
-                )
-                .show(ui, |ui| {
-                    picked = hub::sidebar(ui, &mut self.hub, online);
-                });
-            if let Some(action) = picked {
-                self.dispatch_hub(action);
+
+        chrome::handle_resize_edges(ui);
+        let show_sidebar = self.screen != Screen::Onboarding;
+        let can_back = self.can_go_back();
+        let can_forward = self.can_go_forward();
+        if let Some(action) =
+            chrome::title_bar(ui, &mut self.sidebar, show_sidebar, can_back, can_forward)
+        {
+            match action {
+                chrome::NavAction::Back => self.nav_back(),
+                chrome::NavAction::Forward => self.nav_forward(),
             }
-        } else if self.screen == Screen::Dashboard {
-            let mut go_home = false;
-            egui::Panel::left("nav")
-                .resizable(false)
-                .default_size(198.0)
-                .min_size(198.0)
-                .max_size(198.0)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::NAV)
-                        .inner_margin(egui::Margin::symmetric(12, 12)),
-                )
-                .show(ui, |ui| {
-                    go_home = dashboard::nav(ui, &mut self.dashboard);
-                });
-            if go_home {
-                // No stop, no respawn: the child process keeps running and
-                // only the focus moves (plan C2).
-                self.go_home();
+            self.sync_hub_mode();
+        }
+
+        let content_rect = ctx.content_rect();
+        let divider_top = content_rect.top() + chrome::TITLE_BAR_HEIGHT;
+        let divider_bottom = content_rect.bottom();
+
+        if show_sidebar {
+            let start_width = self.sidebar.current_width();
+            let handle_rect = egui::Rect::from_center_size(
+                egui::pos2(
+                    content_rect.left() + start_width + SHELL_GAP * 0.5,
+                    (divider_top + divider_bottom) * 0.5,
+                ),
+                egui::vec2(
+                    sidebar::DIVIDER_HIT_WIDTH,
+                    (divider_bottom - divider_top).max(0.0),
+                ),
+            );
+            let divider = ui.interact(
+                handle_rect,
+                egui::Id::unique("app-sidebar-divider"),
+                egui::Sense::drag(),
+            );
+            if divider.hovered() || divider.dragged() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            let mut dragging = false;
+            if divider.drag_started() {
+                self.sidebar.begin_drag();
+            }
+            if divider.dragged() {
+                if let Some(total) = divider.total_drag_delta() {
+                    self.sidebar.drag_to(total.x);
+                }
+                dragging = true;
+            }
+            if divider.drag_stopped() {
+                self.sidebar.end_drag();
+            }
+            let sidebar_width = self.sidebar.visible_width(&ctx, dragging);
+            let layout = self.sidebar.layout(sidebar_width);
+
+            if self.screen == Screen::Hub {
+                let online = self.hub.counts().online;
+                let mut picked = None;
+                egui::Panel::left("hub-nav")
+                    .resizable(false)
+                    .exact_size(sidebar_width)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::SHELL)
+                            .inner_margin(egui::Margin::symmetric(12, 12)),
+                    )
+                    .show(ui, |ui| {
+                        picked = hub::sidebar(ui, &mut self.hub, online, layout);
+                    });
+                if let Some(action) = picked {
+                    self.dispatch_hub(action);
+                }
+            } else if self.screen == Screen::Dashboard {
+                let mut go_home = false;
+                egui::Panel::left("nav")
+                    .resizable(false)
+                    .exact_size(sidebar_width)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::SHELL)
+                            .inner_margin(egui::Margin::symmetric(12, 12)),
+                    )
+                    .show(ui, |ui| {
+                        go_home = dashboard::nav(ui, &mut self.dashboard, layout);
+                    });
+                if go_home {
+                    // No stop, no respawn: the child process keeps running and
+                    // only the focus moves (plan C2).
+                    self.go_home();
+                }
             }
         }
-        let fill = if self.screen == Screen::Hub {
-            hub::CANVAS
-        } else {
-            theme::BG
-        };
+        if let Some(width) = self.sidebar.take_width_to_persist() {
+            self.set_sidebar_width(width);
+        }
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(fill)
-                    .inner_margin(egui::Margin::same(16)),
+                    .fill(theme::SHELL)
+                    .inner_margin(egui::Margin {
+                        left: SHELL_GAP as i8,
+                        right: SHELL_GAP as i8,
+                        top: SHELL_TOP as i8,
+                        bottom: SHELL_GAP as i8,
+                    }),
             )
             .show(ui, |ui| {
-                self.alert_banner(ui);
-                match self.screen {
-                    Screen::Onboarding => self.ui_onboarding(ui),
-                    Screen::Hub => self.ui_hub(ui),
-                    Screen::Dashboard => self.ui_dashboard(ui),
-                }
+                egui::Frame::new()
+                    .fill(theme::MAIN_SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::MAIN_BORDER))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                        ui.set_min_size(ui.available_size());
+                        self.alert_banner(ui);
+                        match self.screen {
+                            Screen::Onboarding => self.ui_onboarding(ui),
+                            Screen::Hub => self.ui_hub(ui),
+                            Screen::Dashboard => self.ui_dashboard(ui),
+                        }
+                    });
             });
+        self.sync_nav_history();
+        theme::modal_backdrop_tick(&ctx);
     }
 }
 
@@ -1828,6 +2333,8 @@ mod tests {
             jar_name: "server.jar".to_string(),
             validated_at: "2026-12-08T00:00:00Z".to_string(),
             java_override: None,
+            versions_rail_width: None,
+            sidebar_width: None,
         }
     }
 
@@ -2013,6 +2520,263 @@ mod tests {
             !app.hub.runtimes.scanning_java && !app.hub.runtimes.loading,
             "re-clicking Java Runtimes while active must not spawn another scan"
         );
+    }
+
+    #[test]
+    fn back_and_forward_walk_visited_hub_pages_without_duplicates() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.sync_nav_history();
+        assert_eq!(app.nav_history, vec![Location::Hub(hub::HubTab::Projects)]);
+        assert!(!app.can_go_back(), "Back starts disabled");
+        assert!(!app.can_go_forward(), "Forward starts disabled");
+
+        app.dispatch_hub(hub::Action::SetTab(hub::HubTab::Migration));
+        app.sync_nav_history();
+        assert_eq!(
+            app.nav_history,
+            vec![
+                Location::Hub(hub::HubTab::Projects),
+                Location::Hub(hub::HubTab::Migration),
+            ]
+        );
+        assert_eq!(app.nav_index, 1);
+        assert!(app.can_go_back());
+        assert!(!app.can_go_forward());
+
+        app.dispatch_hub(hub::Action::SetTab(hub::HubTab::Settings));
+        app.sync_nav_history();
+        app.sync_nav_history();
+        assert_eq!(
+            app.nav_history.len(),
+            3,
+            "re-syncing the same page never pushes a duplicate"
+        );
+        assert_eq!(app.nav_history[2], Location::Hub(hub::HubTab::Settings));
+        assert_eq!(app.nav_index, 2);
+
+        app.nav_back();
+        assert_eq!(app.screen, Screen::Hub);
+        assert_eq!(app.hub.tab, hub::HubTab::Migration);
+        assert_eq!(app.nav_index, 1);
+        assert!(app.can_go_forward());
+        app.nav_back();
+        assert_eq!(app.hub.tab, hub::HubTab::Projects);
+        assert_eq!(app.nav_index, 0);
+        assert!(!app.can_go_back());
+        app.nav_back();
+        assert_eq!(app.nav_index, 0, "Back at the start is a no-op");
+
+        app.nav_forward();
+        assert_eq!(app.hub.tab, hub::HubTab::Migration);
+        assert_eq!(app.nav_index, 1);
+        app.nav_forward();
+        assert_eq!(app.hub.tab, hub::HubTab::Settings);
+        assert_eq!(app.nav_index, 2);
+        assert!(!app.can_go_forward());
+
+        // Back once, then visit a new page: the forward entry is dropped.
+        app.nav_back();
+        assert_eq!(app.hub.tab, hub::HubTab::Migration);
+        app.dispatch_hub(hub::Action::SetTab(hub::HubTab::Tunnels));
+        app.sync_nav_history();
+        assert_eq!(
+            app.nav_history,
+            vec![
+                Location::Hub(hub::HubTab::Projects),
+                Location::Hub(hub::HubTab::Migration),
+                Location::Hub(hub::HubTab::Tunnels),
+            ],
+            "a new visit clears the forward stack"
+        );
+        assert_eq!(app.nav_index, 2);
+        assert!(!app.can_go_forward());
+    }
+
+    #[test]
+    fn back_and_forward_track_dashboard_server_tabs_and_return_home() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.sync_nav_history();
+
+        app.open_dashboard("alpha".to_string());
+        assert_eq!(app.screen, Screen::Dashboard);
+        app.sync_nav_history();
+        assert_eq!(
+            app.nav_history.last(),
+            Some(&Location::Dashboard {
+                slug: Some("alpha".to_string()),
+                tab: dashboard::Tab::Overview,
+            })
+        );
+        assert_eq!(app.nav_index, 1);
+
+        app.dashboard.tab = dashboard::Tab::Console;
+        app.sync_nav_history();
+        app.sync_nav_history();
+        assert_eq!(app.nav_history.len(), 3);
+        assert_eq!(app.nav_index, 2);
+        assert_eq!(
+            app.nav_history[2],
+            Location::Dashboard {
+                slug: Some("alpha".to_string()),
+                tab: dashboard::Tab::Console,
+            }
+        );
+
+        app.go_home();
+        app.sync_nav_history();
+        assert_eq!(app.nav_history.len(), 4);
+        assert_eq!(app.nav_history[3], Location::Hub(hub::HubTab::Projects));
+        assert_eq!(app.nav_index, 3);
+
+        app.nav_back();
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.dashboard.tab, dashboard::Tab::Console);
+        assert_eq!(app.nav_index, 2);
+        app.nav_back();
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.dashboard.tab, dashboard::Tab::Overview);
+        assert_eq!(app.nav_index, 1);
+        app.nav_back();
+        assert_eq!(app.screen, Screen::Hub);
+        assert_eq!(app.nav_index, 0);
+        assert!(!app.can_go_back());
+
+        app.nav_forward();
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.dashboard.tab, dashboard::Tab::Overview);
+        assert_eq!(app.nav_index, 1);
+
+        app.go_home();
+        app.sync_nav_history();
+        assert_eq!(
+            app.nav_history,
+            vec![
+                Location::Hub(hub::HubTab::Projects),
+                Location::Dashboard {
+                    slug: Some("alpha".to_string()),
+                    tab: dashboard::Tab::Overview,
+                },
+                Location::Hub(hub::HubTab::Projects),
+            ],
+            "returning home after Back clears the abandoned forward entry"
+        );
+        assert!(!app.can_go_forward());
+    }
+
+    #[test]
+    fn returning_to_projects_clears_leftover_card_highlight_and_menu() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+
+        app.hub.focused = Some("alpha".to_string());
+        app.hub.card_menu = Some("alpha".to_string());
+        app.go_home();
+        assert!(app.hub.focused.is_none());
+        assert!(app.hub.card_menu.is_none());
+
+        app.hub.focused = Some("alpha".to_string());
+        app.hub.card_menu = Some("alpha".to_string());
+        app.screen = Screen::Dashboard;
+        assert!(app.apply_location(Location::Hub(hub::HubTab::Projects)));
+        assert!(app.hub.focused.is_none());
+        assert!(app.hub.card_menu.is_none());
+
+        app.hub.tab = hub::HubTab::Settings;
+        app.hub.focused = Some("alpha".to_string());
+        app.hub.card_menu = Some("alpha".to_string());
+        app.open_tab(hub::HubTab::Projects);
+        assert!(app.hub.focused.is_none());
+        assert!(app.hub.card_menu.is_none());
+    }
+
+    #[test]
+    fn workspace_changed_clears_cached_views_and_resets_navigation() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.sync_nav_history();
+
+        app.open_dashboard("alpha".to_string());
+        app.sync_nav_history();
+        app.dashboard.tab = dashboard::Tab::Console;
+        app.dashboard.console_slug = Some("alpha".to_string());
+        app.dashboard.consoles.insert(
+            "alpha".to_string(),
+            crate::gui::ui_state::LogBuffer::new(16),
+        );
+        app.sync_nav_history();
+        app.hub.tab = hub::HubTab::Settings;
+        app.hub.search = "alpha".to_string();
+        app.hub.focused = Some("alpha".to_string());
+        app.hub.card_menu = Some("alpha".to_string());
+        app.hub.settings.removal = Some(hub::WorkspaceRemovalDialog {
+            delete_files: true,
+            workspace_name: "Default".to_string(),
+            workspace_path: "C:/ws".to_string(),
+            server_count: 1,
+            used_bytes: 10,
+            confirm: "Default".to_string(),
+        });
+
+        app.on_workspace_changed();
+
+        assert_eq!(app.screen, Screen::Hub, "lands back on Home & Projects");
+        assert_eq!(app.hub.tab, hub::HubTab::Projects);
+        assert!(app.hub.search.is_empty());
+        assert!(app.hub.focused.is_none());
+        assert!(app.hub.card_menu.is_none());
+        assert!(app.hub.cards.is_empty());
+        assert!(app.hub.settings.removal.is_none());
+        assert_eq!(app.dashboard.tab, dashboard::Tab::Overview);
+        assert!(app.dashboard.console_slug.is_none());
+        assert!(app.dashboard.consoles.is_empty());
+        assert_eq!(
+            app.nav_history,
+            vec![Location::Hub(hub::HubTab::Projects)],
+            "history is reset to a clean Home & Projects entry"
+        );
+        assert_eq!(app.nav_index, 0);
+        assert!(!app.can_go_back());
+        assert!(!app.can_go_forward());
+    }
+
+    #[test]
+    fn remove_workspace_is_locally_blocked_while_a_server_is_online() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        let ws = crate::workspace::Workspace {
+            name: "Default".to_string(),
+            path: std::path::PathBuf::from("C:/ws"),
+        };
+        app.hub.apply(worker::HubSnapshot {
+            workspace: ws.clone(),
+            workspaces: vec![ws],
+            entries: vec![crate::workspace::ServerEntry::managed("alpha", "Alpha")],
+            statuses: vec![worker::ServerStatus {
+                slug: "alpha".to_string(),
+                name: "Alpha".to_string(),
+                kind: crate::workspace::ServerKind::Managed,
+                state: ServerState::Online,
+                players: 1,
+                playit: crate::tunnel::PlayitInfo::default(),
+            }],
+            usage: crate::workspace::WorkspaceUsage::default(),
+            focused: None,
+        });
+        app.hub.tab = hub::HubTab::Settings;
+        app.dispatch_hub(hub::Action::RemoveWorkspace {
+            path: "C:/ws".to_string(),
+            delete_files: true,
+        });
+        assert!(
+            app.alert
+                .as_deref()
+                .is_some_and(|m| m.contains("Stop every running server")),
+            "running server blocks the destructive workspace command locally: {:?}",
+            app.alert
+        );
+        assert_eq!(app.hub.tab, hub::HubTab::Settings, "no navigation happened");
     }
 
     /// The same round trip for the Workspace Backups pane: the snapshot
@@ -2359,6 +3123,344 @@ mod tests {
     }
 
     #[test]
+    fn custom_memory_slider_draws_ticks_labels_pill_and_thumb() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut ram = 2048u64;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 140.0));
+        let mut track_y = 0.0f32;
+        let mut track_right = 0.0f32;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let x0 = ui.cursor().min.x;
+                    let y0 = ui.cursor().min.y;
+                    let full_w = ui.available_width();
+                    let track_w = (full_w - 78.0 - 12.0).max(120.0);
+                    let _ = x0;
+                    track_y = y0 + 12.0;
+                    track_right = (x0 + track_w - 8.0).max(x0 + 9.0);
+                    let _ = ram_slider(ui, &mut ram, 1024, 4096, 512);
+                });
+            },
+        );
+        let mut texts: Vec<(egui::Rect, String)> = Vec::new();
+        let mut rects: Vec<(egui::Rect, u8, egui::Color32)> = Vec::new();
+        let mut circles: Vec<(egui::Pos2, f32, egui::Color32, egui::Stroke)> = Vec::new();
+        let mut segments = 0usize;
+        fn walk(
+            shape: &egui::Shape,
+            texts: &mut Vec<(egui::Rect, String)>,
+            rects: &mut Vec<(egui::Rect, u8, egui::Color32)>,
+            circles: &mut Vec<(egui::Pos2, f32, egui::Color32, egui::Stroke)>,
+            segments: &mut usize,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => texts.push((
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    t.galley.text().to_string(),
+                )),
+                egui::Shape::Rect(r) => {
+                    rects.push((r.rect, r.corner_radius.nw, r.fill));
+                }
+                egui::Shape::Circle(c) => circles.push((c.center, c.radius, c.fill, c.stroke)),
+                egui::Shape::LineSegment { .. } => *segments += 1,
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, texts, rects, circles, segments);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(
+                &clipped.shape,
+                &mut texts,
+                &mut rects,
+                &mut circles,
+                &mut segments,
+            );
+        }
+        output.drop_without_applying_deltas();
+
+        for label in ["1 GB", "2 GB", "3 GB", "4 GB", "2.0 GB"] {
+            assert!(
+                texts.iter().any(|(_, t)| t == label),
+                "slider paints {label:?}: {texts:?}"
+            );
+        }
+        for gb in 1..=4 {
+            let label = format!("{gb} GB");
+            let rect = texts
+                .iter()
+                .find(|(_, t)| *t == label)
+                .map(|(r, _)| *r)
+                .unwrap();
+            assert!(
+                rect.min.y >= track_y + 7.0,
+                "tick label {label:?} sits below the track (y {:.1} vs {track_y:.1})",
+                rect.min.y
+            );
+        }
+        let pill_text = texts
+            .iter()
+            .find(|(_, t)| t == "2.0 GB")
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert!(
+            pill_text.min.x > track_right,
+            "value pill sits cleanly right of the track ({:.1} vs {track_right:.1})",
+            pill_text.min.x
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|(r, rad, fill)| *rad == 3 && *fill == theme::GREEN && r.height() < 8.0),
+            "active emerald fill bar painted up to the thumb"
+        );
+        assert!(
+            rects.iter().any(|(r, rad, fill)| {
+                *rad == 3 && *fill == egui::Color32::from_rgb(36, 43, 56) && r.height() < 8.0
+            }),
+            "slim rounded dark track painted"
+        );
+        let thumb = circles
+            .iter()
+            .find(|(_, _, fill, _)| *fill == egui::Color32::from_rgb(241, 245, 249))
+            .expect("light circular thumb painted");
+        let thumb_border = circles
+            .iter()
+            .find(|(_, _, _, stroke)| {
+                stroke.color == theme::GREEN && (stroke.width - 1.8).abs() < 0.05
+            })
+            .expect("thumb emerald accent border painted");
+        assert!(
+            (thumb.1 - 7.4).abs() < 0.5,
+            "resting thumb radius {:.1}",
+            thumb.1
+        );
+        assert!(
+            (thumb_border.1 - thumb.1).abs() < 0.1,
+            "border hugs the thumb"
+        );
+        assert!((thumb.0.y - track_y).abs() < 0.5, "thumb sits on the track");
+        assert!(
+            (thumb_border.0 - thumb.0).length() < 0.1,
+            "thumb border is concentric"
+        );
+        assert!(segments >= 7, "at least seven 0.5 GB tick marks painted");
+    }
+
+    #[test]
+    fn custom_memory_slider_clicks_drags_and_snaps_to_half_gigabyte_steps() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 140.0));
+        let geom = std::cell::Cell::new((0.0f32, 0.0f32, 0.0f32, 0.0f32)); // x0, y0, left, right
+        let run = |ram: &mut u64, events: Vec<egui::Event>| -> (bool, bool, bool) {
+            let mut outcome = (false, false, false);
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let x0 = ui.cursor().min.x;
+                        let y0 = ui.cursor().min.y;
+                        let full_w = ui.available_width();
+                        let track_w = (full_w - 78.0 - 12.0).max(120.0);
+                        let left = x0 + 8.0;
+                        let right = (x0 + track_w - 8.0).max(left + 1.0);
+                        geom.set((x0, y0, left, right));
+                        outcome = ram_slider(ui, ram, 1024, 4096, 512);
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+            outcome
+        };
+        let press = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let release = |pos: egui::Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        let mut ram = 2048u64;
+        run(&mut ram, Vec::new());
+        let (_, y0, left, right) = geom.get();
+        let at =
+            |ratio: f32| -> egui::Pos2 { egui::pos2(left + ratio * (right - left), y0 + 12.0) };
+        // Click at 80% snaps to 3.5 GB (3584 MiB).
+        let pos = at(0.8);
+        run(&mut ram, press(pos));
+        let (_, drag_stopped, dragged) = run(&mut ram, release(pos));
+        assert_eq!(ram, 3584, "click snaps to the nearest 0.5 GB step");
+        assert!(!drag_stopped && !dragged, "a plain click is not a drag");
+
+        // Click at the right end reaches 4 GB.
+        let pos = at(1.0);
+        run(&mut ram, press(pos));
+        run(&mut ram, release(pos));
+        assert_eq!(ram, 4096, "right end clamps to 4 GB");
+
+        // Click at the left end reaches 1 GB.
+        let pos = at(0.0);
+        run(&mut ram, press(pos));
+        run(&mut ram, release(pos));
+        assert_eq!(ram, 1024, "left end clamps to 1 GB");
+
+        // Drag from 20% to 70%: changes mid-drag, commits on release.
+        ram = 2048;
+        let start = at(0.2);
+        let end = at(0.7);
+        run(&mut ram, press(start));
+        let (changed, drag_stopped, dragged) = run(&mut ram, vec![egui::Event::PointerMoved(end)]);
+        assert!(changed && dragged && !drag_stopped, "drag updates live");
+        assert_eq!(ram, 3072, "70% snaps to 3.0 GB");
+        let (_, drag_stopped, _) = run(&mut ram, release(end));
+        assert!(drag_stopped, "release reports drag_stopped for the commit");
+    }
+
+    #[test]
+    fn ram_preset_chips_render_and_pick_a_value() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 100.0));
+        let render = |events: Vec<egui::Event>| -> (Option<u64>, Vec<(egui::Pos2, String)>) {
+            let mut picked = None;
+            let mut centers: Vec<(egui::Pos2, String)> = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        picked = ram_preset_chips(ui, 2048, 1024, 4096);
+                    });
+                },
+            );
+            fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, String)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.pos + t.galley.size() * 0.5, t.galley.text().to_string()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut centers);
+            }
+            output.drop_without_applying_deltas();
+            (picked, centers)
+        };
+        let (_, centers) = render(Vec::new());
+        for label in ["1 GB", "2 GB", "3 GB", "4 GB"] {
+            assert!(
+                centers.iter().any(|(_, t)| t == label),
+                "preset chip {label:?} painted"
+            );
+        }
+        let at = centers
+            .iter()
+            .find(|(_, t)| t == "3 GB")
+            .map(|(p, _)| *p)
+            .expect("3 GB chip");
+        render(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (picked, _) = render(vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(picked, Some(3072), "clicking 3 GB picks 3072 MiB");
+    }
+
+    #[test]
+    fn settings_tab_renders_the_custom_slider_controls() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let mut app = App::build(config_in(cfg_dir.path()), egui::Context::default());
+        app.screen = Screen::Dashboard;
+        app.dashboard.tab = dashboard::Tab::Settings;
+        let ctx = app.ctx.clone();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.poll_messages();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.alert_banner(ui);
+                    app.ui_dashboard(ui);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|t| t == "Server memory"));
+        for label in ["1 GB", "2 GB", "3 GB", "4 GB"] {
+            assert!(
+                texts.iter().any(|t| t == label),
+                "settings memory slider paints {label:?}"
+            );
+        }
+        let value_label = format!("{:.1} GB", app.ram_mb as f32 / 1024.0);
+        let readout = format!("-Xms{}M -Xmx{}M", app.ram_mb, app.ram_mb);
+        assert!(
+            texts.iter().any(|t| *t == value_label),
+            "settings memory value pill {value_label:?} painted"
+        );
+        assert!(
+            texts.iter().any(|t| *t == readout),
+            "settings memory readout {readout:?} painted"
+        );
+        assert_eq!(app.ram_mb, app.ram_applied, "rendering commits nothing");
+    }
+
+    #[test]
     fn close_tick_maps_to_the_right_viewport_command() {
         assert_eq!(close_viewport_command(CloseTick::Nothing), None);
         assert_eq!(
@@ -2389,6 +3491,22 @@ mod tests {
                 slug: "alpha".to_string()
             })
         );
+        for (action, lifecycle) in [
+            (
+                hub::Action::Restart("alpha".to_string()),
+                Lifecycle::Restart,
+            ),
+            (hub::Action::Pause("alpha".to_string()), Lifecycle::Pause),
+            (hub::Action::Resume("alpha".to_string()), Lifecycle::Resume),
+        ] {
+            assert_eq!(
+                hub_command(&action),
+                Some(EngineCmd::HubLifecycle {
+                    slug: "alpha".to_string(),
+                    action: lifecycle,
+                })
+            );
+        }
         // Unlink keeps the files, delete purges the managed folder.
         assert_eq!(
             hub_command(&hub::Action::Unlink("alpha".to_string())),
@@ -2409,13 +3527,6 @@ mod tests {
             Some(EngineCmd::SwitchWorkspace {
                 name: "Other".to_string()
             })
-        );
-        assert_eq!(
-            hub_command(&hub::Action::Focus("alpha".to_string())),
-            Some(EngineCmd::Focus {
-                slug: "alpha".to_string()
-            }),
-            "a card click focuses without navigating"
         );
         assert_eq!(
             hub_command(&hub::Action::CreateWorkspace("SMP".to_string())),
@@ -2877,7 +3988,7 @@ mod tests {
             app.poll_messages();
             app.handle_close_request(ui.ctx());
             egui::Panel::left("hub-nav").show(ui, |ui| {
-                let _ = hub::sidebar(ui, &mut app.hub, 0);
+                let _ = hub::sidebar(ui, &mut app.hub, 0, sidebar::SidebarLayout::full());
             });
             egui::CentralPanel::default().show(ui, |ui| {
                 app.alert_banner(ui);

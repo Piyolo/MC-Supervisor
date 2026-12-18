@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
 use super::icons;
+use super::sidebar::{text_width, truncated_galley};
+use super::ui_state::controls_for;
 use crate::gui::worker::{HubCounts, HubSnapshot, ServerStatus};
 use crate::java;
 use crate::process::ServerState;
@@ -59,11 +61,7 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 /// Tertiary text (paths, timestamps).
 pub const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
 
-/// Widest the Settings / Runtimes / Migration Assistant content column grows.
-/// Keeps those panes readable on 16:9 widescreens instead of stretching cards
-/// edge to edge and leaving a hollow right-hand side.
-const PANE_COLUMN_MAX_WIDTH: f32 = 940.0;
-/// Vertical gap between stacked cards inside those panes.
+/// Vertical gap between stacked cards inside the Hub panes.
 const CARD_GAP: f32 = 14.0;
 /// Inner padding for pane cards.
 const CARD_PAD: i8 = 18;
@@ -72,6 +70,35 @@ const CARD_PAD: i8 = 18;
 /// wrapping, so one number keeps the grid's rows aligned. Sized so the
 /// footer buttons land inside the border at the app's theme metrics.
 const CARD_HEIGHT: f32 = 320.0;
+/// Widest a Projects card grows; extra width wraps cards into new rows
+/// instead of stretching or snapping existing cards narrower.
+const CARD_MAX_WIDTH: f32 = 440.0;
+const CARD_GAP_X: f32 = 16.0;
+/// Height of the full-width horizontal server row shown when a single
+/// server is on screen.
+const SERVER_ROW_HEIGHT: f32 = 104.0;
+/// Right-hand cluster widths on the horizontal server row: the `•••` button,
+/// the full or compact Open Dashboard button, and the single collapsed power
+/// controls button.
+const ROW_MENU_WIDTH: f32 = 40.0;
+const ROW_OPEN_FULL_WIDTH: f32 = 150.0;
+const ROW_OPEN_COMPACT_WIDTH: f32 = 64.0;
+const ROW_POWER_ICON_WIDTH: f32 = 34.0;
+/// Minimum comfortable info width before the row collapses its power controls
+/// into one menu button, and before it shrinks Open Dashboard to `Open`.
+const ROW_INFO_COMFORT: f32 = 240.0;
+const ROW_INFO_TIGHT: f32 = 170.0;
+/// Width of the compact collapsed power-controls popup.
+const POWER_MENU_WIDTH: f32 = 148.0;
+const POWER_MENU_MARGIN_X: i8 = 6;
+const POWER_MENU_MARGIN_Y: i8 = 4;
+/// Width of the compact server-card `•••` action menu.
+const CARD_MENU_WIDTH: f32 = 184.0;
+const CARD_MENU_MARGIN_X: i8 = 6;
+const CARD_MENU_MARGIN_Y: i8 = 4;
+const CARD_MENU_ROW_HEIGHT: f32 = 24.0;
+const WORKSPACE_MENU_WIDTH: f32 = 300.0;
+const WORKSPACE_MENU_MARGIN: i8 = 8;
 
 // ---------------------------------------------------------------------------
 // Tabs
@@ -119,7 +146,7 @@ impl HubTab {
             HubTab::Runtimes => icons::NavIcon::Terminal,
             HubTab::Tunnels => icons::NavIcon::Globe,
             HubTab::Backups => icons::NavIcon::SnapshotClock,
-            HubTab::Settings => icons::NavIcon::Sliders,
+            HubTab::Settings => icons::NavIcon::Gear,
         }
     }
 
@@ -136,8 +163,8 @@ impl HubTab {
                  computer, or Eclipse Temurin JDKs downloaded into <workspace>/runtimes."
             }
             HubTab::Tunnels => {
-                "The shared <workspace>/tools/playit.exe agent and the tunnel \
-                 address each running server publishes."
+                "Manage the shared Playit agent and the public join addresses \
+                 your servers publish."
             }
             HubTab::Backups => {
                 "World snapshots taken before version switches and restores, \
@@ -273,14 +300,15 @@ pub enum Pending {
 pub enum Action {
     /// Attach the dashboard to a server (`EngineCmd::Focus`) and open it.
     Open(String),
-    /// Focus a server *without* leaving the hub (a card click).
-    Focus(String),
     /// Show the server's folder in the OS file manager.
     Reveal(String),
     /// Show an arbitrary folder in the OS file manager (e.g. `tools/`).
     RevealPath(String),
     Start(String),
     Stop(String),
+    Restart(String),
+    Pause(String),
+    Resume(String),
     Unlink(String),
     Delete(String),
     SwitchWorkspace(String),
@@ -318,6 +346,11 @@ pub enum Action {
     OpenUrl(String),
     /// App Settings: re-point the active workspace at another folder.
     RelocateWorkspace(String),
+    /// App Settings: remove (or permanently delete) the active workspace.
+    RemoveWorkspace {
+        path: String,
+        delete_files: bool,
+    },
     /// Re-walk `<workspace>/backups/` (Workspace Backups pane).
     RescanBackups,
     /// Re-read usage and entries (`EngineCmd::RefreshHub`).
@@ -642,6 +675,21 @@ pub struct SettingsPane {
     /// The "Active Workspace Root" editor (prefilled when the pane opens).
     pub root_edit: String,
     pub error: String,
+    /// The workspace removal/delete confirmation modal, when open.
+    pub removal: Option<WorkspaceRemovalDialog>,
+}
+
+/// The Danger Zone confirmation dialog: a snapshot of what the user is
+/// about to unlink or permanently delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRemovalDialog {
+    pub delete_files: bool,
+    pub workspace_name: String,
+    pub workspace_path: String,
+    pub server_count: usize,
+    pub used_bytes: u64,
+    /// Typed confirmation (required for permanent deletion).
+    pub confirm: String,
 }
 
 /// State of the guided Playit setup card (Tunnels pane).
@@ -655,6 +703,8 @@ pub struct PlayitSetup {
     pub linked: bool,
     /// Last import/claim error, shown under the card.
     pub error: String,
+    /// The collapsed "Setup & Reconfigure" section is expanded (Tunnels pane).
+    pub setup_open: bool,
 }
 
 pub struct HubState {
@@ -668,6 +718,8 @@ pub struct HubState {
     pub pending: Option<Pending>,
     /// The `•••` popup currently open (slug), dismissed by click-away.
     pub card_menu: Option<String>,
+    /// The collapsed power-controls popup open for a server row (slug).
+    pub power_menu: Option<String>,
     /// Transient confirmation toast: (message, expiry instant). Rendered as
     /// a floating bottom-right overlay.
     pub toast: Option<(String, std::time::Instant)>,
@@ -693,12 +745,18 @@ pub struct HubState {
     pub playit_installed: bool,
     /// Guided Playit setup card progress (Tunnels pane).
     pub playit: PlayitSetup,
-    /// Slug the engine is currently focused on (highlighted card).
+    /// Slug whose tunnel address was just copied, with the instant the
+    /// "Copied" confirmation reverts to the Copy button (Tunnels pane).
+    pub tunnel_copied: Option<(String, std::time::Instant)>,
+    /// Slug the engine is currently focused on (tracking only; cards never
+    /// paint a persistent selection border).
     pub focused: Option<String>,
     /// The workspace switcher popup is open.
     pub ws_menu_open: bool,
     /// Name typed into the switcher's "create workspace" box.
     pub new_workspace: String,
+    /// The header stats pill is expanded to its labelled form.
+    pub stats_expanded: bool,
 }
 
 impl Default for HubState {
@@ -715,6 +773,7 @@ impl Default for HubState {
             cards: Vec::new(),
             pending: None,
             card_menu: None,
+            power_menu: None,
             toast: None,
             create: CreatePanel::default(),
             migration: MigrationPanel::default(),
@@ -726,9 +785,11 @@ impl Default for HubState {
             limits: PlanLimits::free(),
             playit_installed: false,
             playit: PlayitSetup::default(),
+            tunnel_copied: None,
             focused: None,
             ws_menu_open: false,
             new_workspace: String::new(),
+            stats_expanded: false,
         }
     }
 }
@@ -754,10 +815,12 @@ impl HubState {
         )
     }
 
-    /// True when the engine currently focuses this slug — the card the
-    /// dashboard would open, outlined in teal.
-    pub fn is_focused(&self, slug: &str) -> bool {
-        self.focused.as_deref() == Some(slug)
+    /// Drop transient card interaction state when returning to Home &
+    /// Projects so no stale menu or selection survives a dashboard visit.
+    pub fn reset_card_highlight(&mut self) {
+        self.focused = None;
+        self.card_menu = None;
+        self.power_menu = None;
     }
 
     /// Queue a brief bottom-right toast (e.g. "Copied folder path"); the
@@ -803,6 +866,11 @@ impl HubState {
         if let Some(slug) = &self.card_menu {
             if !self.cards.iter().any(|c| &c.slug == slug) {
                 self.card_menu = None;
+            }
+        }
+        if let Some(slug) = &self.power_menu {
+            if !self.cards.iter().any(|c| &c.slug == slug) {
+                self.power_menu = None;
             }
         }
     }
@@ -866,135 +934,256 @@ impl HubState {
 // Sidebar
 // ---------------------------------------------------------------------------
 
-/// The 198 px hub rail: brand, nav, pinned Workspace Root card, version.
-/// Returns an action when a nav row was picked.
-pub fn sidebar(ui: &mut egui::Ui, state: &mut HubState, online: usize) -> Option<Action> {
+/// Left hub rail: navigation rows and pinned footer with two cards
+/// (Servers / Workspace Root and Disk Usage). `layout` drives the responsive
+/// width plus the label slide/fade and footer reveal animation.
+pub fn sidebar(
+    ui: &mut egui::Ui,
+    state: &mut HubState,
+    online: usize,
+    layout: super::sidebar::SidebarLayout,
+) -> Option<Action> {
     let mut action = None;
+    let label_t = layout.label_t.clamp(0.0, 1.0);
 
     ui.add_space(4.0);
-    // Brand header: typography only, left-aligned with the nav labels (12px).
-    Frame::new()
-        .inner_margin(Margin::symmetric(12, 0))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("MC-Supervisor")
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT),
-            );
-            ui.label(
-                RichText::new("SERVER CONTROL HUB")
-                    .size(9.0)
-                    .strong()
-                    .color(TEXT_DIM),
-            );
-        });
-    ui.add_space(16.0);
-
-    ui.label(
-        RichText::new("WORKSPACE")
-            .size(9.5)
-            .strong()
-            .color(TEXT_DIM),
-    );
-    ui.add_space(6.0);
 
     for tab in HubTab::ALL {
-        let selected = state.tab == tab;
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, true, selected, tab.label())
-        });
-
-        let hovered = response.hovered();
-        let hover_t = super::theme::anim_bool(
-            ui,
-            ("hub-nav-hover", tab.label()),
-            hovered,
-            super::theme::ANIM_HOVER,
-        );
-        let sel_t = super::theme::anim_bool(
-            ui,
-            ("hub-nav-selected", tab.label()),
-            selected,
-            super::theme::ANIM_SLIDE,
-        );
-        if hover_t > 0.0 || sel_t > 0.0 {
-            let fill = CARD
-                .gamma_multiply(0.75 * hover_t)
-                .lerp_to_gamma(TEAL.gamma_multiply(0.15), sel_t);
-            ui.painter().rect_filled(rect, CornerRadius::same(0), fill);
+        if tab == HubTab::Settings {
+            continue;
         }
-        if sel_t > 0.0 {
-            // The active bar grows from its centre as the tab lights up.
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 1.0, rect.center().y),
-                    egui::vec2(2.0, rect.height() * sel_t),
-                ),
-                CornerRadius::same(0),
-                TEAL,
-            );
-        }
-        let color = TEXT_MUTED
-            .lerp_to_gamma(TEXT, hover_t)
-            .lerp_to_gamma(Color32::from_rgb(45, 212, 191), sel_t);
-        // 14×14 vector glyph, vertically centred in the row, then the label.
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
-            egui::vec2(14.0, 14.0),
-        );
-        icons::nav(ui.painter(), icon_rect, tab.nav_icon(), color);
-        ui.painter().text(
-            rect.left_center() + egui::vec2(33.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            tab.label(),
-            egui::FontId::proportional(13.0),
-            color,
-        );
-        if response.clicked() && tab != state.tab {
-            action = Some(Action::SetTab(tab));
+        if let Some(a) = sidebar_row(ui, state, tab, label_t, layout.compact) {
+            action = Some(a);
         }
     }
 
-    // Pin the bottom block (version row + Workspace Root card) to the bottom
-    // of the rail. A bottom-up layout inside the remaining space keeps it
-    // above the 12px bottom margin instead of pushing it off-screen and
-    // clipping it at the window edge.
+    // Pin App Settings and the footer to the bottom of the rail. A bottom-up
+    // child keeps the animated block above the bottom margin while leaving a
+    // flexible spacer between the top navigation and App Settings.
     let remaining = ui.available_rect_before_wrap();
     let mut bottom = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(remaining)
             .layout(egui::Layout::bottom_up(egui::Align::Min)),
     );
-    bottom.horizontal(|ui| {
-        ui.label(
-            RichText::new(env!("CARGO_PKG_VERSION"))
-                .monospace()
-                .size(11.0)
-                .color(TEXT_DIM),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if online > 0 {
-                ui.label(
-                    RichText::new(format!("● {online} Online"))
-                        .monospace()
-                        .size(11.0)
-                        .color(EMERALD),
-                );
-            } else {
-                ui.label(RichText::new("Idle").monospace().size(11.0).color(TEXT_DIM));
-            }
-        });
-    });
-    workspace_root_card(&mut bottom, state);
+    let footer_w = bottom.available_width();
+    let footer_h = footer_height(label_t);
+    bottom.allocate_ui_with_layout(
+        egui::vec2(footer_w, footer_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            footer_block(ui, state, online, label_t);
+        },
+    );
+    bottom.add_space(14.0);
+    if let Some(a) = sidebar_row(
+        &mut bottom,
+        state,
+        HubTab::Settings,
+        label_t,
+        layout.compact,
+    ) {
+        action = Some(a);
+    }
 
     action
 }
 
-/// The pinned Workspace Root card: name, path, storage bar, server count.
-fn workspace_root_card(ui: &mut egui::Ui, state: &HubState) {
+fn sidebar_row(
+    ui: &mut egui::Ui,
+    state: &mut HubState,
+    tab: HubTab,
+    label_t: f32,
+    compact: bool,
+) -> Option<Action> {
+    let mut action = None;
+    let selected = state.tab == tab;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, tab.label())
+    });
+
+    let hovered = response.hovered();
+    let hover_t = super::theme::anim_bool(
+        ui,
+        ("hub-nav-hover", tab.label()),
+        hovered,
+        super::theme::ANIM_HOVER,
+    );
+    let sel_t = super::theme::anim_bool(
+        ui,
+        ("hub-nav-selected", tab.label()),
+        selected,
+        super::theme::ANIM_SLIDE,
+    );
+    if hover_t > 0.0 || sel_t > 0.0 {
+        let fill = CARD
+            .gamma_multiply(0.75 * hover_t)
+            .lerp_to_gamma(super::theme::NAV_ACTIVE_BG, sel_t);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let color = TEXT_MUTED
+        .lerp_to_gamma(TEXT, hover_t)
+        .lerp_to_gamma(TEXT, sel_t);
+    // The icon slides to the row centre as the labels retract.
+    let icon_x = rect.center().x * (1.0 - label_t) + (rect.left() + 19.0) * label_t;
+    let icon_rect =
+        egui::Rect::from_center_size(egui::pos2(icon_x, rect.center().y), egui::vec2(14.0, 14.0));
+    icons::nav(ui.painter(), icon_rect, tab.nav_icon(), color);
+    // Labels slide out from / retract toward the icon while fading, and
+    // truncate to one line with an ellipsis when the rail is narrowed.
+    let label_font = egui::FontId::proportional(13.0);
+    let label_x = (icon_x + 4.0) + ((rect.left() + 33.0) - (icon_x + 4.0)) * label_t;
+    let label_max_w = (rect.right() - 8.0 - label_x).max(1.0);
+    let mut truncated = false;
+    if label_t > 0.001 {
+        let full_w = text_width(ui, tab.label(), label_font.clone());
+        truncated = full_w > label_max_w + 0.5;
+        let galley = truncated_galley(ui, tab.label(), label_font, color, label_max_w);
+        ui.painter().galley_with_override_text_color(
+            egui::pos2(label_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color.gamma_multiply(label_t),
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let response = if compact || label_t < 0.99 || truncated {
+        response.on_hover_text(tab.label())
+    } else {
+        response
+    };
+    if response.clicked() && tab != state.tab {
+        action = Some(Action::SetTab(tab));
+    }
+    action
+}
+
+/// Prerelease channel shown beside the version in both sidebar footers.
+pub(crate) const RELEASE_CHANNEL: &str = "BETA";
+
+/// Package version without its semver pre-release suffix, since the footer
+/// already renders the channel as a pill (`1.1.0` + `BETA`, not `1.1.0-beta BETA`).
+pub(crate) fn display_version() -> &'static str {
+    let version = env!("CARGO_PKG_VERSION");
+    match version.split_once('-') {
+        Some((core, _)) => core,
+        None => version,
+    }
+}
+pub(crate) const FOOTER_BETA_FONT: f32 = 8.0;
+pub(crate) const FOOTER_BETA_HEIGHT: f32 = 13.0;
+pub(crate) const FOOTER_BETA_PAD_X: f32 = 3.0;
+pub(crate) const FOOTER_BETA_GAP: f32 = 3.0;
+pub(crate) const FOOTER_STATUS_GAP: f32 = 3.0;
+
+pub(crate) fn beta_badge_size(ui: &egui::Ui, scale: f32) -> egui::Vec2 {
+    let s = scale.clamp(0.0, 1.0);
+    let font = egui::FontId::proportional(FOOTER_BETA_FONT * s);
+    let text_w = text_width(ui, RELEASE_CHANNEL, font);
+    egui::vec2(
+        text_w + FOOTER_BETA_PAD_X * 2.0 * s,
+        (FOOTER_BETA_HEIGHT * s).max(1.0),
+    )
+}
+
+pub(crate) fn paint_beta_badge(
+    painter: &egui::Painter,
+    left: f32,
+    center_y: f32,
+    scale: f32,
+    alpha: f32,
+) -> f32 {
+    let s = scale.clamp(0.0, 1.0);
+    let a = alpha.clamp(0.0, 1.0);
+    if s <= 0.001 || a <= 0.001 {
+        return 0.0;
+    }
+    let text_color = TEAL.gamma_multiply(a);
+    let galley = painter.layout_no_wrap(
+        RELEASE_CHANNEL.to_string(),
+        egui::FontId::proportional(FOOTER_BETA_FONT * s),
+        text_color,
+    );
+    let width = galley.size().x + FOOTER_BETA_PAD_X * 2.0 * s;
+    let height = FOOTER_BETA_HEIGHT * s;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left, center_y - height * 0.5),
+        egui::vec2(width, height),
+    );
+    let radius = CornerRadius::same(((height * 0.5).round() as u8).max(1));
+    painter.rect_filled(rect, radius, TEAL.gamma_multiply(0.18 * a));
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, TEAL.gamma_multiply(0.42 * a)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_color,
+    );
+    width
+}
+
+const FOOTER_SERVER_COMPACT_H: f32 = 32.0;
+const FOOTER_DISK_COMPACT_H: f32 = 36.0;
+const FOOTER_COMPACT_GAP: f32 = 4.0;
+const FOOTER_SERVER_CARD_H: f32 = 72.0;
+const FOOTER_DISK_CARD_H: f32 = 70.0;
+const FOOTER_CARD_GAP: f32 = 8.0;
+const FOOTER_VERSION_H: f32 = 14.0;
+const FOOTER_VERSION_GAP: f32 = 8.0;
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn fade_color(color: Color32, t: f32) -> Color32 {
+    let a = (color.a() as f32 * t.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+fn footer_height(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let h1 = lerp_f32(FOOTER_SERVER_COMPACT_H, FOOTER_SERVER_CARD_H, t);
+    let h2 = lerp_f32(FOOTER_DISK_COMPACT_H, FOOTER_DISK_CARD_H, t);
+    let gap = lerp_f32(FOOTER_COMPACT_GAP, FOOTER_CARD_GAP, t);
+    h1 + gap + h2 + (FOOTER_VERSION_H + FOOTER_VERSION_GAP) * t
+}
+
+/// The two-card footer. At `t == 0` it is two compact stacked indicators;
+/// at `t == 1` it is the Servers / Workspace Root card, the Disk Usage card,
+/// and the small version/online row. In between both forms slide/fade
+/// smoothly as the sidebar width animates.
+fn footer_block(ui: &mut egui::Ui, state: &HubState, online: usize, t: f32) {
+    let t = t.clamp(0.0, 1.0);
+    let width = ui.available_width();
+    let h1 = lerp_f32(FOOTER_SERVER_COMPACT_H, FOOTER_SERVER_CARD_H, t);
+    let h2 = lerp_f32(FOOTER_DISK_COMPACT_H, FOOTER_DISK_CARD_H, t);
+    let gap = lerp_f32(FOOTER_COMPACT_GAP, FOOTER_CARD_GAP, t);
+    let version_gap = FOOTER_VERSION_GAP * t;
+    let version_h = FOOTER_VERSION_H * t;
+    let total_h = h1 + gap + h2 + version_gap + version_h;
+    let (block, _) = ui.allocate_exact_size(egui::vec2(width, total_h), egui::Sense::hover());
+    let card1 = egui::Rect::from_min_size(block.min, egui::vec2(width, h1));
+    let card2 = egui::Rect::from_min_size(
+        egui::pos2(block.left(), card1.bottom() + gap),
+        egui::vec2(width, h2),
+    );
+    let version_rect = egui::Rect::from_min_size(
+        egui::pos2(block.left(), card2.bottom() + version_gap),
+        egui::vec2(width, version_h),
+    );
+
     let used = state.usage.used_bytes;
     let total = state.usage.total_volume_bytes;
     let pct = if total > 0 {
@@ -1010,53 +1199,382 @@ fn workspace_root_card(ui: &mut egui::Ui, state: &HubState) {
     let path = win_path(&state.workspace.path.to_string_lossy());
     let count = state.usage.server_count;
 
-    Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Workspace Root")
-                        .size(11.0)
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(name).monospace().size(11.0).color(TEAL));
-                });
-            });
-            ui.label(RichText::new(path).monospace().size(10.0).color(TEXT_DIM));
-            ui.add_space(8.0);
+    let server_response = ui.interact(
+        card1,
+        egui::Id::unique("hub-rail-server-card"),
+        egui::Sense::hover(),
+    );
+    let disk_response = ui.interact(
+        card2,
+        egui::Id::unique("hub-rail-disk-card"),
+        egui::Sense::hover(),
+    );
+    let server_hover = super::theme::anim_bool(
+        ui,
+        "hub-rail-server-hover",
+        server_response.hovered(),
+        super::theme::ANIM_HOVER,
+    );
+    let disk_hover = super::theme::anim_bool(
+        ui,
+        "hub-rail-disk-hover",
+        disk_response.hovered(),
+        super::theme::ANIM_HOVER,
+    );
+    let painter = ui.painter();
+    let compact_a = 1.0 - t;
+    let icon_x = |rect: egui::Rect| rect.center().x * (1.0 - t) + (rect.left() + 19.0) * t;
 
-            // Storage bar: a 6 px well with an emerald→teal fill.
-            let (bar_rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
-            let painter = ui.painter_at(bar_rect);
-            painter.rect_filled(bar_rect, CornerRadius::same(3), WELL);
-            let fill = egui::Rect::from_min_size(
-                bar_rect.min,
-                egui::vec2(
-                    bar_rect.width() * (pct / 100.0).max(0.02),
-                    bar_rect.height(),
-                ),
+    // --- Card 1: Servers / Workspace Root ---
+    if compact_a > 0.001 {
+        if server_hover > 0.0 {
+            painter.rect_filled(
+                card1.shrink2(egui::vec2(4.0, 2.0)),
+                CornerRadius::same(6),
+                CARD.gamma_multiply(0.75 * server_hover * compact_a),
             );
-            painter.rect_filled(fill, CornerRadius::same(3), EMERALD);
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!(
-                    "{} / {} used • {} {}",
-                    bytes_label(used),
-                    bytes_label(total),
-                    count,
-                    if count == 1 { "Server" } else { "Servers" }
-                ))
-                .size(11.0)
-                .color(TEXT_MUTED),
-            );
+        }
+        let ix = icon_x(card1);
+        let color = TEXT_MUTED
+            .lerp_to_gamma(TEXT, server_hover)
+            .gamma_multiply(compact_a);
+        let galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(count.to_string(), egui::FontId::proportional(11.5), color)
         });
+        let glyph_w = 13.0;
+        let gap_px = 4.0;
+        let total_w = glyph_w + gap_px + galley.size().x;
+        let start_x = ix - total_w * 0.5;
+        paint_rack_glyph(
+            painter,
+            egui::pos2(start_x + glyph_w * 0.5, card1.center().y),
+            color,
+        );
+        painter.galley(
+            egui::pos2(
+                start_x + glyph_w + gap_px,
+                card1.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            color,
+        );
+    }
+    if t > 0.001 {
+        let fill = if compact_a > 0.999 {
+            CARD
+        } else {
+            fade_color(CARD, t)
+        };
+        let stroke = if compact_a > 0.999 {
+            CARD_BORDER
+        } else {
+            fade_color(CARD_BORDER, t)
+        };
+        painter.rect_filled(card1, CornerRadius::same(12), fill);
+        painter.rect_stroke(
+            card1,
+            CornerRadius::same(12),
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let clip = painter.with_clip_rect(card1.intersect(painter.clip_rect()));
+        let inner = card1.shrink2(egui::vec2(10.0, 9.0));
+        let header_font = egui::FontId::proportional(10.5);
+        let header_color = fade_color(TEXT_MUTED, t);
+        let header = truncated_galley(ui, "Servers", header_font, header_color, inner.width());
+        let header_h = header.size().y;
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.left(), inner.top()),
+            header,
+            header_color,
+        );
+        let name_font = egui::FontId::monospace(10.0);
+        let name_a = fade_color(TEAL, t);
+        let name_w = inner.width() * 0.48;
+        let name_galley = truncated_galley(ui, &name, name_font, name_a, name_w);
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.right() - name_galley.size().x, inner.top()),
+            name_galley,
+            name_a,
+        );
+        let count_a = fade_color(TEXT, t);
+        let count_text = format!("{} Server{}", count, if count == 1 { "" } else { "s" });
+        let count_galley = truncated_galley(
+            ui,
+            &count_text,
+            egui::FontId::proportional(12.0),
+            count_a,
+            inner.width(),
+        );
+        let count_y = inner.top() + header_h + 3.0;
+        let count_h = count_galley.size().y;
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.left(), count_y),
+            count_galley,
+            count_a,
+        );
+        let path_a = fade_color(TEXT_DIM, t);
+        let path_galley = truncated_galley(
+            ui,
+            &path,
+            egui::FontId::monospace(9.5),
+            path_a,
+            inner.width(),
+        );
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.left(), count_y + count_h + 3.0),
+            path_galley,
+            path_a,
+        );
+    }
+
+    // --- Card 2: Disk Usage ---
+    if compact_a > 0.001 {
+        if disk_hover > 0.0 {
+            painter.rect_filled(
+                card2.shrink2(egui::vec2(4.0, 3.0)),
+                CornerRadius::same(6),
+                CARD.gamma_multiply(0.75 * disk_hover * compact_a),
+            );
+        }
+        let ix = icon_x(card2);
+        let color = TEXT_MUTED
+            .lerp_to_gamma(TEXT, disk_hover)
+            .gamma_multiply(compact_a);
+        let drive = egui::Rect::from_center_size(
+            egui::pos2(ix, card2.center().y - 5.0),
+            egui::vec2(18.0, 11.0),
+        );
+        painter.rect_stroke(
+            drive,
+            CornerRadius::same(2),
+            Stroke::new(1.2, color),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(drive.left() + 3.0, drive.center().y),
+                egui::pos2(drive.right() - 7.0, drive.center().y),
+            ],
+            Stroke::new(1.0, color.gamma_multiply(0.7)),
+        );
+        painter.circle_filled(
+            egui::pos2(drive.right() - 3.5, drive.center().y),
+            1.0,
+            color,
+        );
+        let ratio = if total > 0 {
+            (used as f64 / total as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(ix, card2.center().y + 8.0),
+            egui::vec2(26.0, 4.0),
+        );
+        let track = if compact_a > 0.999 {
+            WELL
+        } else {
+            fade_color(WELL, compact_a)
+        };
+        painter.rect_filled(bar, CornerRadius::same(2), track);
+        if used > 0 {
+            let fill_w = (bar.width() * ratio).max(2.0).min(bar.width());
+            let accent = if compact_a > 0.999 {
+                super::theme::ACCENT
+            } else {
+                fade_color(super::theme::ACCENT, compact_a)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(bar.min, egui::vec2(fill_w, bar.height())),
+                CornerRadius::same(2),
+                accent,
+            );
+        }
+    }
+    if t > 0.001 {
+        let fill = if compact_a > 0.999 {
+            CARD
+        } else {
+            fade_color(CARD, t)
+        };
+        let stroke = if compact_a > 0.999 {
+            CARD_BORDER
+        } else {
+            fade_color(CARD_BORDER, t)
+        };
+        painter.rect_filled(card2, CornerRadius::same(12), fill);
+        painter.rect_stroke(
+            card2,
+            CornerRadius::same(12),
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let clip = painter.with_clip_rect(card2.intersect(painter.clip_rect()));
+        let inner = card2.shrink2(egui::vec2(10.0, 9.0));
+        let header_a = fade_color(TEXT_MUTED, t);
+        let header = truncated_galley(
+            ui,
+            "Disk Usage",
+            egui::FontId::proportional(10.5),
+            header_a,
+            inner.width(),
+        );
+        let header_h = header.size().y;
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.left(), inner.top()),
+            header,
+            header_a,
+        );
+        let pct_text = format!("{pct:.1}%");
+        let pct_a = fade_color(TEXT_DIM, t);
+        let pct_galley = truncated_galley(
+            ui,
+            &pct_text,
+            egui::FontId::monospace(10.0),
+            pct_a,
+            inner.width() * 0.45,
+        );
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.right() - pct_galley.size().x, inner.top()),
+            pct_galley,
+            pct_a,
+        );
+        let bar_y = inner.top() + header_h + 7.0;
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(inner.left(), bar_y),
+            egui::vec2(inner.width(), 6.0),
+        );
+        let well = if compact_a > 0.999 {
+            WELL
+        } else {
+            fade_color(WELL, t)
+        };
+        painter.rect_filled(bar, CornerRadius::same(3), well);
+        let fill_w = (bar.width() * (pct / 100.0).max(0.02)).max(2.0);
+        let emerald = if compact_a > 0.999 {
+            EMERALD
+        } else {
+            fade_color(EMERALD, t)
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_size(bar.min, egui::vec2(fill_w, bar.height())),
+            CornerRadius::same(3),
+            emerald,
+        );
+        let usage_a = fade_color(TEXT_MUTED, t);
+        let usage = format!("{} / {} used", bytes_label(used), bytes_label(total));
+        let usage_galley = truncated_galley(
+            ui,
+            &usage,
+            egui::FontId::proportional(10.5),
+            usage_a,
+            inner.width(),
+        );
+        clip.galley_with_override_text_color(
+            egui::pos2(inner.left(), bar.bottom() + 7.0),
+            usage_galley,
+            usage_a,
+        );
+    }
+
+    // --- Version / online row (scales and slides out from bottom-left) ---
+    if t > 0.001 {
+        let clip = painter.with_clip_rect(block.intersect(painter.clip_rect()));
+        let scale = 0.6 + 0.4 * t;
+        let version_a = fade_color(TEXT_DIM, t);
+        let version_font = egui::FontId::monospace(11.0 * scale);
+        let badge = beta_badge_size(ui, scale);
+        let badge_gap = FOOTER_BETA_GAP * scale;
+        let (status, status_raw) = if online > 0 {
+            (format!("● {online} Online"), EMERALD)
+        } else {
+            ("Idle".to_string(), TEXT_DIM)
+        };
+        let status_a = fade_color(status_raw, t);
+        let status_font = egui::FontId::monospace(11.0);
+        let natural_version = text_width(ui, display_version(), version_font.clone());
+        let max_left = (version_rect.width() - FOOTER_STATUS_GAP - 1.0).max(1.0);
+        let version_max = if natural_version + badge_gap + badge.x <= max_left {
+            natural_version
+        } else {
+            (max_left - badge_gap - badge.x).max(1.0)
+        };
+        let version = truncated_galley(
+            ui,
+            display_version(),
+            version_font,
+            version_a,
+            version_max,
+        );
+        let left_w = version.size().x + badge_gap + badge.x;
+        let status_max = (version_rect.width() - left_w - FOOTER_STATUS_GAP).max(1.0);
+        let status_galley = truncated_galley(ui, &status, status_font, status_a, status_max);
+        let final_y = version_rect.center().y - version.size().y * 0.5;
+        let start_y = block.bottom() - version.size().y;
+        let vy = start_y + (final_y - start_y) * t;
+        let version_w = version.size().x;
+        let version_center_y = vy + version.size().y * 0.5;
+        clip.galley_with_override_text_color(egui::pos2(block.left(), vy), version, version_a);
+        paint_beta_badge(
+            &clip,
+            block.left() + version_w + badge_gap,
+            version_center_y,
+            scale,
+            t,
+        );
+        let sy = version_rect.center().y - status_galley.size().y * 0.5;
+        clip.galley_with_override_text_color(
+            egui::pos2(version_rect.right() - status_galley.size().x, sy),
+            status_galley,
+            status_a,
+        );
+    }
+
+    let _ = server_response.on_hover_text(server_workspace_tooltip(count, &name, &path));
+    let _ = disk_response.on_hover_text(disk_usage_tooltip(used, total, &path));
+}
+
+fn server_count_tooltip(count: usize) -> String {
+    format!("{count} Server{}", if count == 1 { "" } else { "s" })
+}
+
+fn server_workspace_tooltip(count: usize, name: &str, path: &str) -> String {
+    format!("{}\n{name} · {path}", server_count_tooltip(count))
+}
+
+fn disk_usage_tooltip(used: u64, total: u64, path: &str) -> String {
+    let pct = if total > 0 {
+        (used as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+    format!(
+        "{} / {} used ({pct:.1}%)\n{path}",
+        bytes_label(used),
+        bytes_label(total)
+    )
+}
+
+fn paint_rack_glyph(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let outer = egui::Rect::from_center_size(center, egui::vec2(13.0, 12.0));
+    let stroke = Stroke::new(1.2, color);
+    painter.rect_stroke(
+        outer,
+        CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(outer.left() + 1.0, center.y),
+            egui::pos2(outer.right() - 1.0, center.y),
+        ],
+        Stroke::new(1.0, color.gamma_multiply(0.7)),
+    );
+    let led_x = outer.left() + 3.2;
+    painter.circle_filled(egui::pos2(led_x, center.y - 3.0), 0.9, color);
+    painter.circle_filled(egui::pos2(led_x, center.y + 3.0), 0.9, color);
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,23 +1590,25 @@ pub fn projects(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .id_salt("hub-projects")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(8.0);
-            header(ui, state, &mut actions);
-            if state.at_cap() {
-                ui.add_space(10.0);
-                limit_banner(ui, state);
-            }
-            ui.add_space(16.0);
-            let _ = filter_row(ui, state);
-            ui.add_space(16.0);
+            pane_column(ui, |ui| {
+                ui.add_space(8.0);
+                header(ui, state, &mut actions);
+                if state.at_cap() {
+                    ui.add_space(10.0);
+                    limit_banner(ui, state);
+                }
+                ui.add_space(16.0);
+                filter_row(ui, state, &mut actions);
+                ui.add_space(16.0);
 
-            if state.create.open {
-                create_panel(ui, state, &mut actions);
-                ui.add_space(14.0);
-            }
+                if state.create.open {
+                    create_panel(ui, state, &mut actions);
+                    ui.add_space(14.0);
+                }
 
-            grid(ui, state, &mut actions);
-            ui.add_space(16.0);
+                grid(ui, state, &mut actions);
+                ui.add_space(16.0);
+            });
         });
 
     // The Unlink/Delete confirmation is a true modal: it floats over the
@@ -1129,7 +1649,9 @@ fn toast_ui(ui: &mut egui::Ui, state: &mut HubState) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("✓").size(12.5).strong().color(EMERALD));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
+                            let close = ui.small_button("×");
+                            super::theme::hover_polish(ui, "hub-alert-dismiss", &close, 6);
+                            if close.clicked() {
                                 dismiss = true;
                             }
                         });
@@ -1173,78 +1695,95 @@ fn header(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
                 state.ws_menu_open = !state.ws_menu_open;
                 state.new_workspace.clear();
             }
-            if state.ws_menu_open {
-                workspace_menu(ui, &ws_button, state, actions);
-            }
-
-            ui.add_space(8.0);
-
-            let cap = state.at_cap();
-            let import = ui
-                .add_enabled(
-                    !cap,
-                    egui::Button::new(
-                        RichText::new("Import Existing Folder…")
-                            .size(13.0)
-                            .color(if cap { TEXT_DIM } else { TEXT }),
-                    )
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(10)),
-                )
-                .on_hover_text(if cap {
-                    cap_hint()
-                } else {
-                    "Scan a folder and link or import it"
-                });
-            super::theme::hover_polish(ui, "hub-import-folder", &import, 10);
-            if import.clicked() {
-                actions.push(Action::OpenImport);
-            }
-
-            ui.add_space(8.0);
-
-            // At the edition cap both create paths are disabled with muted
-            // styling so the Free-Edition limit reads at a glance.
-            let mut create_label = RichText::new("+ Create Server").size(13.0).strong();
-            if cap {
-                create_label = create_label.color(TEXT_DIM);
-            }
-            let create = ui.add_enabled(
-                !cap,
-                egui::Button::new(create_label)
-                    .fill(if cap {
-                        EMERALD.gamma_multiply(0.35)
-                    } else {
-                        EMERALD
-                    })
-                    .stroke(Stroke::new(1.0, EMERALD.gamma_multiply(0.5)))
-                    .corner_radius(CornerRadius::same(10)),
-            );
-            super::theme::hover_polish(ui, "hub-create-server", &create, 10);
-            let clicked = create.clicked();
-            create.on_hover_text(if cap {
-                cap_hint()
-            } else {
-                "Create a fresh PaperMC server"
-            });
-            if clicked {
-                actions.push(Action::OpenCreate);
-            }
-
-            ui.add_space(8.0);
-
-            let refresh = hub_refresh_button(ui, "hub-header-refresh", "Refresh", !state.refreshing)
-                .on_hover_text("Re-scan projects, usage and the playit agent");
-            if refresh.clicked() {
-                actions.push(Action::Refresh);
-            }
-            if state.refreshing {
-                ui.add_space(8.0);
-            }
-            super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
+            workspace_menu(ui, &ws_button, state, actions);
         });
     });
+}
+
+fn stats_pill(ui: &mut egui::Ui, state: &mut HubState) -> egui::Response {
+    let counts = state.counts();
+    let compact = format!(
+        "{} · {} · {} · {}",
+        counts.servers, counts.online, counts.managed, counts.linked
+    );
+    let full = format!(
+        "{} Server{} · {} Online · {} Managed · {} Linked",
+        counts.servers,
+        if counts.servers == 1 { "" } else { "s" },
+        counts.online,
+        counts.managed,
+        counts.linked
+    );
+    let font = egui::FontId::proportional(12.5);
+    let width_of = |ui: &egui::Ui, s: &str| {
+        ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), TEXT).size().x)
+    };
+    let arrow_w = width_of(ui, "◂") + 8.0;
+    let compact_w = width_of(ui, &compact) + 26.0 + arrow_w;
+    let full_w = width_of(ui, &full) + 26.0 + arrow_w;
+    let t = super::theme::anim_bool(
+        ui,
+        "hub-stats-pill",
+        state.stats_expanded,
+        super::theme::ANIM_REVEAL,
+    );
+    let width = compact_w + (full_w - compact_w) * t;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), CARD);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let paint_text = |text: &str, alpha: f32| {
+        if alpha <= 0.001 {
+            return;
+        }
+        let color = TextColor::rgba(TEXT, alpha);
+        let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+        let pos = egui::pos2(
+            rect.center().x - arrow_w * 0.5 - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(pos, galley, color);
+    };
+    paint_text(&compact, 1.0 - t);
+    paint_text(&full, t);
+    let (arrow, arrow_alpha) = if state.stats_expanded {
+        ("▸", t)
+    } else {
+        ("◂", 1.0 - t)
+    };
+    if arrow_alpha > 0.001 {
+        let color = TextColor::rgba(TEXT_MUTED, arrow_alpha);
+        let galley = painter.layout_no_wrap(arrow.to_string(), font.clone(), color);
+        painter.galley(
+            egui::pos2(
+                rect.right() - 12.0 - galley.size().x,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            color,
+        );
+    }
+    let response = response.on_hover_text(full);
+    super::theme::hover_polish(ui, "hub-stats-pill", &response, 10);
+    if response.clicked() {
+        state.stats_expanded = !state.stats_expanded;
+    }
+    response
+}
+
+struct TextColor;
+impl TextColor {
+    fn rgba(c: Color32, alpha: f32) -> Color32 {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha.clamp(0.0, 1.0) * 255.0) as u8)
+    }
 }
 
 /// The workspace switcher popup: one row per workspace (active one marked),
@@ -1255,19 +1794,36 @@ fn workspace_menu(
     state: &mut HubState,
     actions: &mut Vec<Action>,
 ) {
+    let open = state.ws_menu_open;
+    let t = super::theme::anim_bool(ui, "workspace-menu-open", open, super::theme::ANIM_POPUP);
+    if t <= 0.0 && !open {
+        return;
+    }
     let mut close = false;
     let pointer = ui.input(|i| i.pointer.latest_pos());
-    let shown = egui::Area::new(egui::Id::unique("workspace-menu"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(button.rect.left_bottom() + egui::vec2(0.0, 6.0))
-        .show(ui.ctx(), |ui| {
+    let anchor = egui::pos2(button.rect.right(), button.rect.bottom() + 6.0);
+    let shown_rect = super::theme::animated_popup(
+        ui.ctx(),
+        "workspace-menu",
+        t,
+        anchor,
+        egui::Align2::RIGHT_TOP,
+        open,
+        0.92,
+        egui::vec2(0.0, -6.0),
+        |ui| {
             Frame::new()
                 .fill(CARD_HOVER)
                 .stroke(Stroke::new(1.0, Color32::from_rgb(49, 64, 86)))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(8))
+                .inner_margin(Margin::same(WORKSPACE_MENU_MARGIN))
                 .show(ui, |ui| {
-                    ui.set_min_width(300.0);
+                    // The frame's 1px stroke expands its outer rect by 1px
+                    // per side; keep the outer popup exactly
+                    // WORKSPACE_MENU_WIDTH wide.
+                    ui.set_width(
+                        WORKSPACE_MENU_WIDTH - 2.0 * f32::from(WORKSPACE_MENU_MARGIN) - 2.0,
+                    );
                     ui.label(
                         RichText::new("WORKSPACES")
                             .size(9.5)
@@ -1316,41 +1872,47 @@ fn workspace_menu(
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("+").size(14.0).strong().color(TEAL));
-                        let entry = ui.add(
-                            egui::TextEdit::singleline(&mut state.new_workspace)
-                                .hint_text("New workspace name")
-                                .desired_width(200.0),
-                        );
-                        let typed = !state.new_workspace.trim().is_empty();
-                        let enter =
-                            entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let add = ui.add_enabled(
-                            typed,
-                            egui::Button::new(RichText::new("Create").size(12.5).strong())
-                                .fill(TEAL.gamma_multiply(0.25))
-                                .corner_radius(CornerRadius::same(8)),
-                        );
-                        super::theme::hover_polish(ui, "hub-ws-create", &add, 8);
-                        if (add.clicked() || enter) && typed {
-                            actions.push(Action::CreateWorkspace(
-                                state.new_workspace.trim().to_string(),
-                            ));
-                            state.new_workspace.clear();
-                            close = true;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let typed = !state.new_workspace.trim().is_empty();
+                            let add = ui.add_enabled(
+                                typed,
+                                egui::Button::new(RichText::new("Create").size(12.5).strong())
+                                    .fill(TEAL.gamma_multiply(0.25))
+                                    .corner_radius(CornerRadius::same(8)),
+                            );
+                            super::theme::hover_polish(ui, "hub-ws-create", &add, 8);
+                            // Leave room for the "+" glyph and its gap so
+                            // the input fills the rest of the row cleanly.
+                            let edit_w = (ui.available_width() - 20.0).max(80.0);
+                            let entry = ui.add(
+                                egui::TextEdit::singleline(&mut state.new_workspace)
+                                    .hint_text("New workspace name")
+                                    .desired_width(edit_w),
+                            );
+                            ui.label(RichText::new("+").size(14.0).strong().color(TEAL));
+                            let enter =
+                                entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (add.clicked() || enter) && typed {
+                                actions.push(Action::CreateWorkspace(
+                                    state.new_workspace.trim().to_string(),
+                                ));
+                                state.new_workspace.clear();
+                                close = true;
+                            }
+                        });
                     });
                 });
-        });
+        },
+    );
 
     // Outside click or Escape dismisses without acting.
-    let inside = match pointer {
-        Some(p) => button.rect.contains(p) || shown.response.rect.contains(p),
-        None => false,
-    };
-    let clicked_outside = ui.input(|i| i.pointer.any_click()) && !inside;
-    if close || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.ws_menu_open = false;
+    if open {
+        let inside = pointer.is_some_and(|p| button.rect.contains(p) || shown_rect.contains(p));
+        let clicked_outside = ui.input(|i| i.pointer.any_click()) && !inside;
+        if close || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.ws_menu_open = false;
+        }
     }
 }
 
@@ -1367,6 +1929,9 @@ fn limit_banner(ui: &mut egui::Ui, state: &HubState) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
+            // Span the full pane column so the amber banner sits on the same
+            // left and right edges across every hub tab.
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("◆").size(12.0).color(AMBER));
                 ui.label(
@@ -1378,73 +1943,36 @@ fn limit_banner(ui: &mut egui::Ui, state: &HubState) {
         });
 }
 
-/// Search box + stats pill. Both are pinned to the identical outer size
-/// (equal width, 36px height) on one baseline, so their borders share the
-/// exact top and bottom `y` at any window width. Returns both responses for
-/// layout assertions.
-fn filter_row(ui: &mut egui::Ui, state: &mut HubState) -> (egui::Response, egui::Response) {
-    let counts = state.counts();
-
+/// Full-width search box with Refresh on the left and the expandable stats
+/// pill on the right of the row directly below.
+fn filter_row(
+    ui: &mut egui::Ui,
+    state: &mut HubState,
+    actions: &mut Vec<Action>,
+) -> egui::Response {
     const ROW_H: f32 = 36.0;
-    const GAP: f32 = 10.0;
-    // Equal split of the row: the pill follows the search box width so the
-    // two stay the same size and level at every window width.
-    let w = ((ui.available_width() - GAP) / 2.0).max(160.0);
-
-    // Bounded to one 36px row: `horizontal_centered` allocates the full
-    // remaining pane height and drops a giant vertical spacer in its place.
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), ROW_H),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut state.search)
-                    .hint_text("Search servers…")
-                    .desired_width(w)
-                    .margin(Margin::symmetric(12, 8))
-                    .min_size(egui::vec2(w, ROW_H)),
-            );
-
-            ui.add_space(GAP);
-
-            // `N Servers • X Online • Y Managed • Z Linked`, painted at an
-            // exact size: an inner widget row would let theme metrics
-            // (interact_size) inflate the plate off the shared baseline.
-            let (rect, pill) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(10), CARD);
-            ui.painter().rect_stroke(
-                rect,
-                egui::CornerRadius::same(10),
-                Stroke::new(1.0, CARD_BORDER),
-                egui::StrokeKind::Inside,
-            );
-            let seg = |color| egui::text::TextFormat {
-                font_id: egui::FontId::proportional(12.0),
-                color,
-                ..Default::default()
-            };
-            let mut job = egui::text::LayoutJob::default();
-            job.append(&format!("{} Servers", counts.servers), 0.0, seg(TEXT));
-            job.append(" • ", 0.0, seg(TEXT_DIM));
-            if counts.online > 0 {
-                job.append(&format!("{} Online", counts.online), 0.0, seg(EMERALD));
-            } else {
-                job.append("0 Online", 0.0, seg(TEXT_MUTED));
-            }
-            job.append(" • ", 0.0, seg(TEXT_DIM));
-            job.append(&format!("{} Managed", counts.managed), 0.0, seg(TEXT));
-            job.append(" • ", 0.0, seg(TEXT_DIM));
-            job.append(&format!("{} Linked", counts.linked), 0.0, seg(TEXT));
-            let galley = ui.fonts_mut(|f| f.layout_job(job));
-            // One galley centred on the plate — vertical and horizontal.
-            let pos = rect.center() - galley.size() / 2.0;
-            ui.painter().add(egui::Shape::galley(pos, galley, TEXT));
-
-            (search, pill)
-        },
-    )
-    .inner
+    let search_w = ui.available_width().max(160.0);
+    let search = ui.add(
+        egui::TextEdit::singleline(&mut state.search)
+            .hint_text("Search servers…")
+            .desired_width(search_w)
+            .margin(Margin::symmetric(12, 8))
+            .min_size(egui::vec2(search_w, ROW_H)),
+    );
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let refresh = hub_refresh_button(ui, "hub-header-refresh", "Refresh", !state.refreshing)
+            .on_hover_text("Re-scan projects, usage and the playit agent");
+        if refresh.clicked() {
+            actions.push(Action::Refresh);
+        }
+        super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            stats_pill(ui, state);
+        });
+    });
+    search
 }
 
 /// Yes/no confirmation for Unlink / Delete as a true centered modal
@@ -1494,47 +2022,52 @@ fn confirm_modal(
     let mut confirmed = false;
     let mut dismissed = false;
 
-    // Spec: a fixed 420 px box with a 1 px `#3A2528` border and 16 px of
-    // padding inside it (so the content column is 420 − 2×16 wide).
+    let destructive = matches!(pending, Pending::Delete(_));
+
+    // A fixed 420 px card (including the shared modal padding).
     const WIDTH: f32 = 420.0;
-    const PADDING: i8 = 16;
-    let response = egui::Modal::new(egui::Id::unique("hub-confirm"))
-        .backdrop_color(Color32::from_black_alpha(120))
-        .frame(
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, Color32::from_rgb(0x3A, 0x25, 0x28)))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(PADDING)),
+    let response = if super::theme::modal_backdrop(ctx) {
+        Some(
+            egui::Modal::new(egui::Id::unique("hub-confirm"))
+                .backdrop_color(Color32::TRANSPARENT)
+                .frame(super::theme::modal_frame())
+                .show(ctx, |ui| {
+                    ui.set_width(WIDTH - 2.0 * super::theme::MODAL_PADDING as f32);
+                    super::theme::modal_title(ui, &title);
+                    ui.add_space(8.0);
+                    super::theme::modal_body(ui, &body);
+                    super::theme::modal_actions(ui, |ui| {
+                        let kind = if destructive {
+                            super::theme::ModalButtonKind::Danger
+                        } else {
+                            super::theme::ModalButtonKind::Primary
+                        };
+                        let confirm = super::theme::modal_button(
+                            ui,
+                            "hub-confirm-ok",
+                            confirm_label,
+                            kind,
+                            true,
+                        );
+                        if confirm.clicked() {
+                            confirmed = true;
+                        }
+                        let cancel = super::theme::modal_button(
+                            ui,
+                            "hub-confirm-cancel",
+                            "Cancel",
+                            super::theme::ModalButtonKind::Ghost,
+                            true,
+                        );
+                        if cancel.clicked() {
+                            dismissed = true;
+                        }
+                    });
+                }),
         )
-        .show(ctx, |ui| {
-            ui.set_width(WIDTH - 2.0 * PADDING as f32);
-            ui.label(RichText::new(&title).size(15.0).strong().color(TEXT));
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(&body).size(12.5).color(TEXT_MUTED)).wrap());
-            ui.add_space(16.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let confirm = ui.add(
-                    egui::Button::new(RichText::new(confirm_label).size(12.5).strong())
-                        .fill(Color32::from_rgb(120, 35, 35))
-                        .corner_radius(CornerRadius::same(8)),
-                );
-                super::theme::hover_polish(ui, "hub-confirm-ok", &confirm, 8);
-                if confirm.clicked() {
-                    confirmed = true;
-                }
-                let cancel = ui.add(
-                    egui::Button::new(RichText::new("Cancel").size(12.5))
-                        .fill(CARD_HOVER)
-                        .corner_radius(CornerRadius::same(8)),
-                );
-                super::theme::hover_polish(ui, "hub-confirm-cancel", &cancel, 8);
-                if cancel.clicked() {
-                    dismissed = true;
-                }
-            });
-        });
+    } else {
+        None
+    };
 
     if confirmed {
         match pending {
@@ -1542,7 +2075,7 @@ fn confirm_modal(
             Pending::Delete(slug) => actions.push(Action::Delete(slug.clone())),
         }
         state.pending = None;
-    } else if dismissed || response.should_close() {
+    } else if dismissed || response.as_ref().is_some_and(|r| r.should_close()) {
         state.pending = None;
     }
 }
@@ -1647,14 +2180,10 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for key in icons::PRESETS {
                         let selected = state.create.icon == key;
-                        let response = icon_tile(
-                            ui,
-                            selected,
-                            ("hub-create-icon", key),
-                            |ui, inner| {
+                        let response =
+                            icon_tile(ui, selected, ("hub-create-icon", key), |ui, inner| {
                                 icons::tile(ui, key, inner);
-                            },
-                        );
+                            });
                         if response.on_hover_text(key).clicked() && !busy {
                             state.create.select_preset(key);
                         }
@@ -1679,35 +2208,25 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                         }
                     }
 
-                    let response = icon_tile(
-                        ui,
-                        false,
-                        "hub-create-icon-custom",
-                        |ui, inner| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(inner, inner),
-                                egui::Sense::hover(),
-                            );
-                            let color = TEXT_MUTED;
-                            let mut font_size = 10.0f32;
-                            let galley = loop {
-                                let galley = ui.painter().layout_no_wrap(
-                                    "Custom...".to_string(),
-                                    egui::FontId::proportional(font_size),
-                                    color,
-                                );
-                                if galley.size().x <= inner - 1.0 || font_size <= 7.0 {
-                                    break galley;
-                                }
-                                font_size -= 0.25;
-                            };
-                            ui.painter().galley(
-                                rect.center() - galley.size() / 2.0,
-                                galley,
+                    let response = icon_tile(ui, false, "hub-create-icon-custom", |ui, inner| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(inner, inner), egui::Sense::hover());
+                        let color = TEXT_MUTED;
+                        let mut font_size = 10.0f32;
+                        let galley = loop {
+                            let galley = ui.painter().layout_no_wrap(
+                                "Custom...".to_string(),
+                                egui::FontId::proportional(font_size),
                                 color,
                             );
-                        },
-                    );
+                            if galley.size().x <= inner - 1.0 || font_size <= 7.0 {
+                                break galley;
+                            }
+                            font_size -= 0.25;
+                        };
+                        ui.painter()
+                            .galley(rect.center() - galley.size() / 2.0, galley, color);
+                    });
                     if response
                         .on_hover_text("Pick a PNG or JPG — saved as 64×64 server-icon.png")
                         .clicked()
@@ -1729,11 +2248,7 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                         );
                         (shown, EMERALD, Some(full))
                     } else {
-                        (
-                            "saved as 64×64 server-icon.png".to_string(),
-                            TEXT_DIM,
-                            None,
-                        )
+                        ("saved as 64×64 server-icon.png".to_string(), TEXT_DIM, None)
                     };
                     let remaining = (ui.available_width() - 4.0).max(0.0);
                     if remaining > 20.0 {
@@ -1793,20 +2308,23 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                         }
                     };
                     ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::from_id_salt("create-mc-version")
-                            .selected_text(selected_text)
-                            .width(250.0)
-                            .show_ui(ui, |ui| {
-                                for group in &state.create.versions {
-                                    for version in &group.versions {
-                                        ui.selectable_value(
-                                            &mut state.create.mc,
-                                            version.clone(),
-                                            format!("Paper {version}"),
-                                        );
-                                    }
-                                }
-                            });
+                        let options: Vec<(String, String)> = state
+                            .create
+                            .versions
+                            .iter()
+                            .flat_map(|group| group.versions.iter())
+                            .map(|version| (version.clone(), format!("Paper {version}")))
+                            .collect();
+                        if let Some(picked) = super::theme::dropdown(
+                            ui,
+                            "create-mc-version",
+                            250.0,
+                            &selected_text,
+                            &state.create.mc,
+                            options,
+                        ) {
+                            state.create.mc = picked;
+                        }
                     });
                     if state
                         .create
@@ -1842,9 +2360,7 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                         )
                     } else {
                         (
-                            format!(
-                                "Java {required} · ✗ not installed — Java {required} required"
-                            ),
+                            format!("Java {required} · ✗ not installed — Java {required} required"),
                             AMBER,
                             WELL,
                             AMBER.gamma_multiply(0.45),
@@ -1894,52 +2410,56 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                     ui.spacing_mut().item_spacing.x = gap;
                     gameplay_field(ui, cell_w, "Gamemode", |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
-                            egui::ComboBox::from_id_salt("create-gamemode")
-                                .selected_text(match state.create.gamemode.as_str() {
-                                    "creative" => "Creative",
-                                    "adventure" => "Adventure",
-                                    _ => "Survival",
-                                })
-                                .width(cell_w)
-                                .show_ui(ui, |ui| {
-                                    for (value, label) in [
-                                        ("survival", "Survival"),
-                                        ("creative", "Creative"),
-                                        ("adventure", "Adventure"),
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut state.create.gamemode,
-                                            value.to_string(),
-                                            label,
-                                        );
-                                    }
-                                });
+                            let current = state.create.gamemode.clone();
+                            let label = match current.as_str() {
+                                "creative" => "Creative",
+                                "adventure" => "Adventure",
+                                _ => "Survival",
+                            };
+                            let options = [
+                                ("survival", "Survival"),
+                                ("creative", "Creative"),
+                                ("adventure", "Adventure"),
+                            ]
+                            .map(|(value, label)| (value.to_string(), label.to_string()));
+                            if let Some(picked) = super::theme::dropdown(
+                                ui,
+                                "create-gamemode",
+                                cell_w,
+                                label,
+                                &current,
+                                options,
+                            ) {
+                                state.create.gamemode = picked;
+                            }
                         });
                     });
                     gameplay_field(ui, cell_w, "Difficulty", |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
-                            egui::ComboBox::from_id_salt("create-difficulty")
-                                .selected_text(match state.create.difficulty.as_str() {
-                                    "peaceful" => "Peaceful",
-                                    "easy" => "Easy",
-                                    "hard" => "Hard",
-                                    _ => "Normal",
-                                })
-                                .width(cell_w)
-                                .show_ui(ui, |ui| {
-                                    for (value, label) in [
-                                        ("peaceful", "Peaceful"),
-                                        ("easy", "Easy"),
-                                        ("normal", "Normal"),
-                                        ("hard", "Hard"),
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut state.create.difficulty,
-                                            value.to_string(),
-                                            label,
-                                        );
-                                    }
-                                });
+                            let current = state.create.difficulty.clone();
+                            let label = match current.as_str() {
+                                "peaceful" => "Peaceful",
+                                "easy" => "Easy",
+                                "hard" => "Hard",
+                                _ => "Normal",
+                            };
+                            let options = [
+                                ("peaceful", "Peaceful"),
+                                ("easy", "Easy"),
+                                ("normal", "Normal"),
+                                ("hard", "Hard"),
+                            ]
+                            .map(|(value, label)| (value.to_string(), label.to_string()));
+                            if let Some(picked) = super::theme::dropdown(
+                                ui,
+                                "create-difficulty",
+                                cell_w,
+                                label,
+                                &current,
+                                options,
+                            ) {
+                                state.create.difficulty = picked;
+                            }
                         });
                     });
                 });
@@ -2019,19 +2539,16 @@ fn create_panel(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Actio
                             ),
                         );
                         let link = ui
-                            .add(
-                                egui::Link::new(
-                                    RichText::new("aka.ms/MinecraftEULA")
-                                        .size(11.5)
-                                        .color(TEAL)
-                                        .underline(),
-                                ),
-                            )
+                            .add(egui::Link::new(
+                                RichText::new("aka.ms/MinecraftEULA")
+                                    .size(11.5)
+                                    .color(TEAL)
+                                    .underline(),
+                            ))
                             .on_hover_text("Open the Minecraft EULA in your browser");
                         if link.clicked() {
-                            actions.push(Action::OpenUrl(
-                                "https://aka.ms/MinecraftEULA".to_string(),
-                            ));
+                            actions
+                                .push(Action::OpenUrl("https://aka.ms/MinecraftEULA".to_string()));
                         }
                     });
                     ui.add_space(2.0);
@@ -2164,12 +2681,7 @@ fn create_section(
 }
 
 /// One labeled cell of the Gameplay & Network grid.
-fn gameplay_field(
-    ui: &mut egui::Ui,
-    width: f32,
-    label: &str,
-    add: impl FnOnce(&mut egui::Ui),
-) {
+fn gameplay_field(ui: &mut egui::Ui, width: f32, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
@@ -2194,16 +2706,13 @@ fn toggle_row(
         let text_w = (ui.available_width() - toggle_w - 12.0).max(120.0);
         ui.vertical(|ui| {
             ui.set_width(text_w);
-            ui.label(
-                RichText::new(title)
-                    .size(12.5)
-                    .strong()
-                    .color(if enabled { TEXT } else { TEXT_DIM }),
-            );
+            ui.label(RichText::new(title).size(12.5).strong().color(if enabled {
+                TEXT
+            } else {
+                TEXT_DIM
+            }));
             ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(RichText::new(subtitle).size(11.0).color(TEXT_DIM)).wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(subtitle).size(11.0).color(TEXT_DIM)).wrap());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let response = ui
@@ -2218,9 +2727,8 @@ fn toggle_row(
     });
 }
 
-/// The card grid: the dashed create tile first, then every matching card.
+/// The card grid, followed by the subtle create/import strip below it.
 fn grid(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
-    let columns = HubState::columns(ui.available_width());
     let cards: Vec<Card> = state.filtered().into_iter().cloned().collect();
 
     if cards.is_empty() {
@@ -2228,24 +2736,39 @@ fn grid(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
         return;
     }
 
-    // Tile first so the create entry point is always top-left.
-    let mut items: Vec<Option<Card>> = vec![None];
-    items.extend(cards.into_iter().map(Some));
-
-    for row in items.chunks(columns) {
-        ui.columns(columns, |cols| {
-            let enabled = !state.at_cap();
-            for (i, item) in row.iter().enumerate() {
-                let col = &mut cols[i];
-                col.add_space(0.0);
-                match item {
-                    None => create_tile(col, enabled, actions),
-                    Some(card) => server_card(col, card, state, actions),
-                }
-                col.add_space(18.0);
+    let avail = ui.available_width();
+    // A single server always spans the full pane width as one slim horizontal
+    // row; narrower panes progressively collapse its controls instead of
+    // falling back to a tall stacked card.
+    if cards.len() == 1 {
+        let card = &cards[0];
+        server_row(ui, card, state, actions);
+        ui.add_space(18.0);
+    } else {
+        let card_w = avail.min(CARD_MAX_WIDTH);
+        let per_row = (((avail + CARD_GAP_X) / (card_w + CARD_GAP_X)).floor() as usize).clamp(1, 4);
+        for (row_idx, row) in cards.chunks(per_row).enumerate() {
+            if row_idx > 0 {
+                ui.add_space(18.0);
             }
-        });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = CARD_GAP_X;
+                for card in row {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(card_w, CARD_HEIGHT),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(card_w);
+                            server_card(ui, card, state, actions);
+                        },
+                    );
+                }
+            });
+        }
+        ui.add_space(18.0);
     }
+
+    create_import_card(ui, state, actions);
 }
 
 fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action>) {
@@ -2293,6 +2816,24 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action
                     } else if create.clicked() {
                         actions.push(Action::OpenCreate);
                     }
+                    ui.add_space(8.0);
+                    let import = ui.add_enabled(
+                        !cap,
+                        egui::Button::new(
+                            RichText::new("Import Existing Folder…")
+                                .size(13.0)
+                                .color(if cap { TEXT_DIM } else { TEXT }),
+                        )
+                        .fill(CARD_HOVER)
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(47, 61, 82)))
+                        .corner_radius(CornerRadius::same(10)),
+                    );
+                    super::theme::hover_polish(ui, "hub-empty-import", &import, 10);
+                    if cap {
+                        import.on_hover_text(cap_hint());
+                    } else if import.clicked() {
+                        actions.push(Action::OpenImport);
+                    }
                 } else {
                     ui.label(
                         RichText::new(format!("No servers match '{}'", state.search.trim()))
@@ -2321,153 +2862,81 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HubState, actions: &mut Vec<Action
         });
 }
 
-/// The dashed `+ Create Server` hero tile. `enabled` is false while the
-/// edition cap holds: the tile stays visible (it explains the limit) but
-/// never fires.
-fn create_tile(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<Action>) {
-    // Same fixed height as every server card so a row never mismatches.
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), CARD_HEIGHT),
-        egui::Sense::click(),
-    );
-    let painter = ui.painter_at(rect);
-
-    let hover_t = super::theme::anim_bool(
-        ui,
-        "hub-create-tile",
-        response.hovered() && enabled,
-        super::theme::ANIM_HOVER,
-    );
-    let fill = CARD.lerp_to_gamma(CARD_HOVER, hover_t);
-    let border = Color32::from_rgb(42, 55, 74).lerp_to_gamma(TEAL, hover_t);
-    painter.rect_filled(rect, CornerRadius::same(16), fill);
-    // Dashed border tracing the same rounded shape as the fill.
-    dashed_border(&painter, rect, 16.0, border, 7.0, 5.0);
-
-    let mut body = ui.new_child(
-        egui::UiBuilder::new()
-            // 20px sides/top, 14px bottom: the bottom-pinned button keeps
-            // clear of the dashed border.
-            .max_rect(egui::Rect::from_min_max(
-                rect.min + egui::vec2(20.0, 20.0),
-                rect.max - egui::vec2(20.0, 14.0),
-            ))
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
-    body.add_space(14.0);
-
-    // The glowing "+" disc. The allocation is 8px wider than the disc so
-    // the 2px stroke ring can never clip at the edges.
-    let disc = egui::vec2(56.0, 56.0);
-    let (disc_rect, _) =
-        body.allocate_exact_size(disc + egui::vec2(8.0, 8.0), egui::Sense::hover());
-    let dp = body.painter_at(disc_rect);
-    dp.circle_filled(disc_rect.center(), disc.x / 2.0, TEAL.gamma_multiply(0.15));
-    dp.circle_stroke(disc_rect.center(), disc.x / 2.0, Stroke::new(2.0, TEAL));
-    dp.text(
-        disc_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "+",
-        egui::FontId::proportional(26.0),
-        Color32::from_rgb(45, 212, 191),
-    );
-
-    body.add_space(10.0);
-    body.label(
-        RichText::new("Create Server")
-            .size(19.0)
-            .strong()
-            .color(TEXT),
-    );
-    body.label(
-        RichText::new("Spin up a fresh PaperMC server in seconds")
-            .size(12.5)
-            .color(TEXT_MUTED),
-    );
-    body.add_space(12.0);
-
-    body.horizontal_wrapped(|ui| {
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                chip(ui, "Auto-Java 8-25");
-                chip(ui, "Direct Playit.gg Setup");
-            });
-        });
-    });
-
-    // Pin `+ Start Setup` to the tile bottom (14px inset above).
-    body.add_space((body.available_height() - 34.0).max(0.0));
-    let mut label = RichText::new("+ Start Setup")
-        .size(13.0)
-        .strong()
-        .color(TEXT);
-    if !enabled {
-        label = label.color(TEXT_DIM);
-    }
-    let button = body.add_enabled(
-        enabled,
-        egui::Button::new(label)
-            .fill(if enabled {
-                CARD_HOVER
-            } else {
-                CARD_HOVER.gamma_multiply(0.7)
-            })
-            .stroke(Stroke::new(1.0, Color32::from_rgb(47, 61, 82)))
-            .corner_radius(CornerRadius::same(10)),
-    );
-    super::theme::hover_polish(&body, "hub-start-setup", &button, 10);
-    let clicked = button.clicked();
-    button.on_hover_text(if enabled {
-        "Open the Create Server panel"
-    } else {
-        cap_hint()
-    });
-    if enabled && clicked {
-        actions.push(Action::OpenCreate);
-    }
-
-    // The whole tile is a hit target too.
-    if enabled && response.clicked() {
-        actions.push(Action::OpenCreate);
-    }
-}
-
-fn chip(ui: &mut egui::Ui, text: &str) {
+/// Subtle, grayed-out create/import strip under a populated server list.
+fn create_import_card(ui: &mut egui::Ui, state: &HubState, actions: &mut Vec<Action>) {
+    let enabled = !state.at_cap();
     Frame::new()
-        .fill(CARD_HOVER)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 56, 75)))
-        .corner_radius(CornerRadius::same(128))
-        .inner_margin(Margin::symmetric(10, 4))
+        .fill(CARD.gamma_multiply(0.6))
+        .stroke(Stroke::new(1.0, CARD_BORDER.gamma_multiply(0.7)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(TEXT_MUTED));
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("Add another server")
+                        .size(11.5)
+                        .color(TEXT_DIM),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let import = ui.add_enabled(
+                        enabled,
+                        egui::Button::new(
+                            RichText::new("Import Existing Folder…")
+                                .size(12.0)
+                                .color(if enabled { TEXT_MUTED } else { TEXT_DIM }),
+                        )
+                        .fill(CARD_HOVER.gamma_multiply(0.55))
+                        .stroke(Stroke::new(1.0, CARD_BORDER.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(8)),
+                    );
+                    super::theme::hover_polish(ui, "hub-bottom-import", &import, 8);
+                    if enabled && import.clicked() {
+                        actions.push(Action::OpenImport);
+                    } else if !enabled {
+                        import.on_hover_text(cap_hint());
+                    }
+                    let create = ui.add_enabled(
+                        enabled,
+                        egui::Button::new(
+                            RichText::new("+ Create Server")
+                                .size(12.0)
+                                .color(if enabled { TEXT } else { TEXT_DIM }),
+                        )
+                        .fill(CARD_HOVER.gamma_multiply(0.7))
+                        .stroke(Stroke::new(1.0, CARD_BORDER.gamma_multiply(0.8)))
+                        .corner_radius(CornerRadius::same(8)),
+                    );
+                    super::theme::hover_polish(ui, "hub-bottom-create", &create, 8);
+                    if enabled && create.clicked() {
+                        actions.push(Action::OpenCreate);
+                    } else if !enabled {
+                        create.on_hover_text(cap_hint());
+                    }
+                });
+            });
         });
 }
 
 /// One server project card.
 fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &mut Vec<Action>) {
     let online = card.online();
-    let focused = state.is_focused(&card.slug);
-    // Reserve the surface *before* any inner widget: egui hands the click to
-    // the topmost widget with click-sense, so the footer buttons below still
-    // win while a click on empty card space reaches this handler.
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), CARD_HEIGHT),
-        egui::Sense::click(),
+        egui::Sense::hover(),
     );
-    let hover_t = super::theme::anim_bool(
-        ui,
-        ("hub-card-hover", &card.slug),
-        response.hovered() && !focused,
-        super::theme::ANIM_HOVER,
+    let hovered = response.hovered();
+    let stroke = Stroke::new(
+        1.0,
+        if hovered {
+            CARD_BORDER_HOVER
+        } else {
+            CARD_BORDER
+        },
     );
-    let stroke = if focused {
-        Stroke::new(1.5, TEAL)
-    } else if online {
-        Stroke::new(1.0, EMERALD.gamma_multiply(0.45))
-    } else {
-        Stroke::new(1.0, CARD_BORDER.lerp_to_gamma(CARD_BORDER_HOVER, hover_t))
-    };
-    let fill = CARD.lerp_to_gamma(CARD_HOVER, hover_t);
+    let fill = if hovered { CARD_HOVER } else { CARD };
     ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
     ui.painter().rect_stroke(
         rect,
@@ -2490,43 +2959,23 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
     );
     let ui = &mut body;
 
-    // Row 1: icon + status pills.
+    // Row 1: icon alone; the status pill now sits beside the server name.
     ui.horizontal(|ui| {
         icons::tile(ui, &card.icon, 44.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if online {
-                pill_dot(
-                    ui,
-                    card.state.as_str(),
-                    EMERALD,
-                    EMERALD.gamma_multiply(0.12),
-                    EMERALD.gamma_multiply(0.35),
-                    matches!(card.state, ServerState::Starting | ServerState::Online),
-                );
-                pill(
-                    ui,
-                    &format!("{}/{} Players", card.players, card.max_players),
-                    TEXT_MUTED,
-                    CARD_HOVER,
-                    Color32::from_rgb(43, 55, 73),
-                );
-            } else {
-                pill(
-                    ui,
-                    "○ OFFLINE",
-                    TEXT_MUTED,
-                    CARD_HOVER,
-                    Color32::from_rgb(43, 55, 73),
-                );
-            }
-        });
     });
 
     ui.add_space(14.0);
-    ui.add(egui::Label::new(RichText::new(&card.name).size(17.0).strong().color(TEXT)).truncate());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add(
+            egui::Label::new(RichText::new(&card.name).size(17.0).strong().color(TEXT)).truncate(),
+        );
+        card_status_badge(ui, card);
+    });
+    let kind_tag = if card.managed() { "Managed" } else { "Linked" };
     ui.add(
         egui::Label::new(
-            RichText::new(card.version_line())
+            RichText::new(format!("{} · {kind_tag}", card.version_line()))
                 .size(12.5)
                 .color(TEXT_MUTED),
         )
@@ -2534,32 +2983,7 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
     );
 
     ui.add_space(12.0);
-    if card.managed() {
-        pill(
-            ui,
-            "● Managed Workspace Server",
-            Color32::from_rgb(110, 231, 183),
-            EMERALD.gamma_multiply(0.12),
-            EMERALD.gamma_multiply(0.35),
-        );
-    } else {
-        pill(
-            ui,
-            "● Linked External Folder",
-            Color32::from_rgb(252, 211, 141),
-            AMBER.gamma_multiply(0.12),
-            AMBER.gamma_multiply(0.30),
-        );
-    }
-
-    ui.add_space(12.0);
-    let network = card.network_line();
-    let (network, tint) = if network.starts_with("Tunnel:") {
-        (network, EMERALD)
-    } else {
-        (network, TEXT_MUTED)
-    };
-    ui.add(egui::Label::new(RichText::new(network).size(12.0).color(tint)).truncate());
+    tunnel_line(ui, card, state);
 
     ui.add(
         egui::Label::new(
@@ -2583,6 +3007,19 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
         )
         .truncate(),
     );
+
+    // Inline quick controls in the open space above the footer.
+    let controls_h = CARD_CONTROL_HEIGHT;
+    let controls_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 20.0, rect.max.y - 52.0 - 10.0 - controls_h),
+        egui::pos2(rect.max.x - 20.0, rect.max.y - 52.0 - 10.0),
+    );
+    let mut controls_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(controls_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    card_power_controls(&mut controls_ui, card, actions);
 
     // Footer: Open Dashboard + overflow menu, in their own 34px strip
     // pinned to the card bottom (8px gap above, 10px inner margin below).
@@ -2643,12 +3080,907 @@ fn server_card(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &m
         .on_hover_text("Server actions");
     super::theme::hover_polish(ui, ("hub-card-menu", &card.slug), &menu, 10);
     card_menu(ui, &menu, card, state, actions);
+}
 
-    // A click anywhere on the card body focuses that server; the footer
-    // buttons above claimed their own clicks, so this only fires on the
-    // card's empty space (and never navigates away from the hub).
-    if response.clicked() {
-        actions.push(Action::Focus(card.slug.clone()));
+/// Tunnel address line with its one-click Copy button, or the plain network
+/// line when the server publishes no tunnel.
+fn tunnel_line(ui: &mut egui::Ui, card: &Card, state: &mut HubState) {
+    let network = card.network_line();
+    if let Some(addr) = network.strip_prefix("Tunnel: ") {
+        let addr = addr.to_string();
+        let full = format!("Tunnel: {addr}");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let now = std::time::Instant::now();
+            let copied = state
+                .tunnel_copied
+                .as_ref()
+                .is_some_and(|(slug, until)| slug == &card.slug && now < *until);
+            let copy_w = if copied { 68.0 } else { 48.0 };
+            let max_label_w = (ui.available_width() - copy_w - 8.0).max(0.0);
+            if max_label_w >= 12.0 {
+                let full_w =
+                    super::sidebar::text_width(ui, &full, egui::FontId::proportional(12.0));
+                let label_w = (full_w + 1.0).min(max_label_w);
+                let truncated = full_w > max_label_w;
+                let label = ui.add_sized(
+                    [label_w, 18.0],
+                    egui::Label::new(RichText::new(full.clone()).size(12.0).color(EMERALD))
+                        .truncate(),
+                );
+                if truncated {
+                    label.on_hover_text(full);
+                }
+            }
+            if copied {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(
+                        RichText::new("✓ Copied")
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::from_rgb(110, 231, 183)),
+                    )
+                    .fill(Color32::from_rgb(6, 46, 34))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(16, 110, 78)))
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                if let Some((_, until)) = &state.tunnel_copied {
+                    ui.ctx().request_repaint_after(*until - now);
+                }
+            } else {
+                let copy = ui.add(
+                    egui::Button::new(RichText::new("Copy").size(11.0).color(TEXT_MUTED))
+                        .fill(CARD_HOVER)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(8)),
+                );
+                super::theme::hover_polish(ui, ("card-tunnel-copy", &card.slug), &copy, 8);
+                if copy.clicked() {
+                    ui.ctx().copy_text(addr.clone());
+                    state.tunnel_copied = Some((card.slug.clone(), now + TUNNEL_COPY_FEEDBACK));
+                }
+            }
+        });
+    } else {
+        ui.add(egui::Label::new(RichText::new(network).size(12.0).color(TEXT_MUTED)).truncate());
+    }
+}
+
+/// Full-width horizontal server card for a single-server workspace: icon and
+/// name/metadata/tunnel on the left, status pill + Open Dashboard + `•••`
+/// on the right, matching the Java Runtimes and Published Server Tunnels rows.
+fn server_row(ui: &mut egui::Ui, card: &Card, state: &mut HubState, actions: &mut Vec<Action>) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), SERVER_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let hovered = response.hovered();
+    let stroke = Stroke::new(
+        1.0,
+        if hovered {
+            CARD_BORDER_HOVER
+        } else {
+            CARD_BORDER
+        },
+    );
+    let fill = if hovered { CARD_HOVER } else { CARD };
+    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let narrow = rect.width() < 420.0;
+    let pad_x = if narrow { 12.0 } else { 20.0 };
+    let icon_gap = if narrow { 8.0 } else { 12.0 };
+    let mut body = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                rect.min + egui::vec2(pad_x, 16.0),
+                rect.max - egui::vec2(pad_x, 16.0),
+            ))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let ui = &mut body;
+
+    icons::tile(ui, &card.icon, 44.0);
+    ui.add_space(icon_gap);
+
+    let offline = card.state == ServerState::Offline;
+    let controls_full_w = card_controls_width(card);
+    let right_full = ROW_MENU_WIDTH + 8.0 + ROW_OPEN_FULL_WIDTH + 8.0 + controls_full_w;
+    let mut collapse_power = false;
+    let mut compact_open = false;
+    if ui.available_width() - 12.0 - right_full < ROW_INFO_COMFORT {
+        if offline {
+            compact_open = true;
+        } else {
+            collapse_power = true;
+        }
+        let power_w = if collapse_power {
+            ROW_POWER_ICON_WIDTH
+        } else {
+            controls_full_w
+        };
+        let info_after_power = ui.available_width()
+            - 12.0
+            - (ROW_MENU_WIDTH + 8.0 + ROW_OPEN_FULL_WIDTH + 8.0 + power_w);
+        if info_after_power < ROW_INFO_TIGHT {
+            compact_open = true;
+        }
+        if offline {
+            let info_with_compact = ui.available_width()
+                - 12.0
+                - (ROW_MENU_WIDTH + 8.0 + ROW_OPEN_COMPACT_WIDTH + 8.0 + controls_full_w);
+            if info_with_compact < ROW_INFO_TIGHT {
+                collapse_power = true;
+            }
+        }
+    }
+    let collapse_t = super::theme::anim_bool(
+        ui,
+        ("hub-row-power-collapse", &card.slug),
+        collapse_power,
+        CARD_RESPONSIVE_ANIM,
+    );
+    let compact_t = super::theme::anim_bool(
+        ui,
+        ("hub-row-open-compact", &card.slug),
+        compact_open,
+        CARD_RESPONSIVE_ANIM,
+    );
+    let power_w = lerp_f32(controls_full_w, ROW_POWER_ICON_WIDTH, collapse_t);
+    let open_w = lerp_f32(ROW_OPEN_FULL_WIDTH, ROW_OPEN_COMPACT_WIDTH, compact_t);
+    let right_w = ROW_MENU_WIDTH + 8.0 + open_w + 8.0 + power_w;
+    let text_w = (ui.available_width() - right_w - 12.0).max(0.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(text_w, SERVER_ROW_HEIGHT - 32.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add(
+                    egui::Label::new(RichText::new(&card.name).size(17.0).strong().color(TEXT))
+                        .truncate(),
+                );
+                if text_w >= 176.0 {
+                    card_status_badge(ui, card);
+                }
+            });
+            let kind_tag = if card.managed() { "Managed" } else { "Linked" };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{} · {kind_tag}", card.version_line()))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                )
+                .truncate(),
+            );
+            tunnel_line(ui, card, state);
+        },
+    );
+
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let menu = ui
+            .add_sized(
+                [ROW_MENU_WIDTH, 34.0],
+                egui::Button::new(RichText::new("•••").size(13.0).color(TEXT_MUTED))
+                    .fill(CARD_HOVER)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(43, 55, 73)))
+                    .corner_radius(CornerRadius::same(10)),
+            )
+            .on_hover_text("Server actions");
+        super::theme::hover_polish(ui, ("hub-row-card-menu", &card.slug), &menu, 10);
+        if menu.clicked() {
+            state.power_menu = None;
+        }
+        card_menu(ui, &menu, card, state, actions);
+
+        let open = server_row_open_button(ui, card, compact_t, open_w);
+        if open.clicked() {
+            actions.push(Action::Open(card.slug.clone()));
+        }
+
+        let power_result = server_row_power_controls(
+            ui,
+            card,
+            state,
+            actions,
+            collapse_t,
+            collapse_power,
+            power_w,
+        );
+        if collapse_power {
+            if let Some(button) = power_result {
+                card_power_menu(ui, &button, card, state, actions);
+            }
+        } else if state.power_menu.as_deref() == Some(card.slug.as_str()) {
+            state.power_menu = None;
+        }
+    });
+}
+
+/// Height of the inline quick-control strip on server cards.
+const CARD_CONTROL_HEIGHT: f32 = 30.0;
+
+/// Responsive collapse/expand transition on the server row and tunnel rows.
+const CARD_RESPONSIVE_ANIM: f32 = 0.20;
+
+/// Width reserved by a card's inline quick controls.
+fn card_controls_width(card: &Card) -> f32 {
+    if card.state == ServerState::Offline {
+        108.0
+    } else {
+        3.0 * 34.0 + 2.0 * 6.0
+    }
+}
+
+fn card_icon_button(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    icon: icons::PowerIcon,
+    tooltip: &str,
+    enabled: bool,
+    danger: bool,
+) -> bool {
+    let mut clicked = false;
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(34.0, CARD_CONTROL_HEIGHT), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
+        let red = Color32::from_rgb(248, 113, 113);
+        let (fill, stroke, fg) = if danger {
+            (red.gamma_multiply(0.12), red.gamma_multiply(0.35), red)
+        } else {
+            (CARD_HOVER, Color32::from_rgb(43, 55, 73), TEXT)
+        };
+        let (fill, stroke, fg) = if enabled {
+            (fill, stroke, fg)
+        } else {
+            (
+                fill.gamma_multiply(0.55),
+                stroke.gamma_multiply(0.45),
+                fg.gamma_multiply(0.45),
+            )
+        };
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0));
+        icons::power(&painter, icon_rect, icon, fg);
+        super::theme::hover_polish(ui, ("hub-card-power", &id), &response, 8);
+        clicked = response.on_hover_text(tooltip).clicked();
+    });
+    clicked
+}
+
+fn card_start_button(ui: &mut egui::Ui, slug: &str, enabled: bool) -> bool {
+    let mut clicked = false;
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(108.0, CARD_CONTROL_HEIGHT), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Start"));
+        let (fill, fg) = if enabled {
+            (EMERALD, CANVAS)
+        } else {
+            (EMERALD.gamma_multiply(0.4), CANVAS.gamma_multiply(0.5))
+        };
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, fill),
+            egui::StrokeKind::Inside,
+        );
+        let icon_size = 13.0;
+        let gap = 5.0;
+        let galley =
+            painter.layout_no_wrap("Start".to_string(), egui::FontId::proportional(12.5), fg);
+        let content_w = icon_size + gap + galley.size().x;
+        let x0 = rect.center().x - content_w * 0.5;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(x0 + icon_size * 0.5, rect.center().y),
+            egui::vec2(icon_size, icon_size),
+        );
+        icons::power(&painter, icon_rect, icons::PowerIcon::Start, fg);
+        painter.galley(
+            egui::pos2(
+                x0 + icon_size + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+        super::theme::hover_polish(ui, ("hub-card-start", slug), &response, 8);
+        clicked = response.clicked();
+    });
+    clicked
+}
+
+/// Quick server controls on a card: labelled Start when offline, otherwise
+/// compact icon buttons for Restart, Pause/Resume and Stop.
+fn card_power_controls(ui: &mut egui::Ui, card: &Card, actions: &mut Vec<Action>) {
+    let controls = controls_for(card.state);
+    if card.state == ServerState::Offline {
+        if card_start_button(ui, &card.slug, controls.start) {
+            actions.push(Action::Start(card.slug.clone()));
+        }
+        return;
+    }
+    if card_icon_button(
+        ui,
+        (&card.slug, "restart"),
+        icons::PowerIcon::Restart,
+        "Restart server",
+        controls.restart,
+        false,
+    ) {
+        actions.push(Action::Restart(card.slug.clone()));
+    }
+    if card.state == ServerState::Paused {
+        if card_icon_button(
+            ui,
+            (&card.slug, "resume"),
+            icons::PowerIcon::Resume,
+            "Resume server",
+            controls.resume,
+            false,
+        ) {
+            actions.push(Action::Resume(card.slug.clone()));
+        }
+    } else if card_icon_button(
+        ui,
+        (&card.slug, "pause"),
+        icons::PowerIcon::Pause,
+        "Pause server",
+        controls.pause,
+        false,
+    ) {
+        actions.push(Action::Pause(card.slug.clone()));
+    }
+    if card_icon_button(
+        ui,
+        (&card.slug, "stop"),
+        icons::PowerIcon::Stop,
+        "Stop server",
+        controls.stop,
+        true,
+    ) {
+        actions.push(Action::Stop(card.slug.clone()));
+    }
+}
+
+/// Rounded `Open Dashboard` / `Open` button for the single server row. Its
+/// width and label cross-fade smoothly when the row gets tight.
+fn server_row_open_button(
+    ui: &mut egui::Ui,
+    card: &Card,
+    compact_t: f32,
+    width: f32,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("hub-row-open-dashboard", &card.slug)),
+        egui::Sense::click(),
+    );
+    let online = card.online();
+    let label = if compact_t > 0.5 {
+        "Open"
+    } else {
+        "Open Dashboard"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let fill = if online {
+        EMERALD.gamma_multiply(0.14)
+    } else {
+        CARD_HOVER
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if online {
+            EMERALD.gamma_multiply(0.5)
+        } else {
+            Color32::from_rgb(43, 55, 73)
+        },
+    );
+    let fg = if online {
+        Color32::from_rgb(167, 243, 208)
+    } else {
+        TEXT
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let font = egui::FontId::proportional(13.0);
+    if compact_t < 0.999 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Open Dashboard",
+            font.clone(),
+            fg.gamma_multiply(1.0 - compact_t),
+        );
+    }
+    if compact_t > 0.001 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Open",
+            font,
+            fg.gamma_multiply(compact_t),
+        );
+    }
+    super::theme::hover_polish(ui, ("hub-row-open-dashboard", &card.slug), &response, 10);
+    if compact_t > 0.5 {
+        response.on_hover_text("Open Dashboard")
+    } else {
+        response
+    }
+}
+
+fn paint_row_power_icon_button(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: icons::PowerIcon,
+    enabled: bool,
+    danger: bool,
+    opacity: f32,
+) {
+    let red = Color32::from_rgb(248, 113, 113);
+    let (fill, stroke, fg) = if danger {
+        (red.gamma_multiply(0.12), red.gamma_multiply(0.35), red)
+    } else {
+        (CARD_HOVER, Color32::from_rgb(43, 55, 73), TEXT)
+    };
+    let (fill, stroke, fg) = if enabled {
+        (fill, stroke, fg)
+    } else {
+        (
+            fill.gamma_multiply(0.55),
+            stroke.gamma_multiply(0.45),
+            fg.gamma_multiply(0.45),
+        )
+    };
+    let corner = CornerRadius::same(8);
+    painter.rect_filled(rect, corner, fill.gamma_multiply(opacity));
+    painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0, stroke.gamma_multiply(opacity)),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0));
+    icons::power(painter, icon_rect, icon, fg.gamma_multiply(opacity));
+}
+
+fn paint_row_power_menu_button(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    open: bool,
+    opacity: f32,
+) {
+    let fill = if open {
+        CARD.gamma_multiply(1.4)
+    } else {
+        CARD_HOVER
+    };
+    let stroke = if open {
+        EMERALD.gamma_multiply(0.55)
+    } else {
+        Color32::from_rgb(43, 55, 73)
+    };
+    let fg = if open { EMERALD } else { TEXT };
+    let fill = fill.gamma_multiply(opacity);
+    let stroke = stroke.gamma_multiply(opacity);
+    let fg = fg.gamma_multiply(opacity);
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    for (dy, knob_dx) in [(-4.0, -2.2), (0.0, 2.4), (4.0, -0.8)] {
+        let y = c.y + dy;
+        painter.line_segment(
+            [egui::pos2(c.x - 5.5, y), egui::pos2(c.x + 5.5, y)],
+            Stroke::new(1.3, fg),
+        );
+        painter.circle_filled(egui::pos2(c.x + knob_dx, y), 2.1, fill);
+        painter.circle_stroke(egui::pos2(c.x + knob_dx, y), 2.1, Stroke::new(1.3, fg));
+    }
+}
+
+/// Responsive power controls for the single server row: the three quick
+/// buttons slide/fade into the collapsed controls icon (and back), with an
+/// animated Start button for offline servers. Returns the collapsed menu
+/// button response while the collapsed controls are active.
+fn server_row_power_controls(
+    ui: &mut egui::Ui,
+    card: &Card,
+    state: &mut HubState,
+    actions: &mut Vec<Action>,
+    collapse_t: f32,
+    collapse_target: bool,
+    slot_w: f32,
+) -> Option<egui::Response> {
+    let (slot, _) = ui.allocate_exact_size(
+        egui::vec2(slot_w, CARD_CONTROL_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let controls = controls_for(card.state);
+    let painter = ui.painter_at(slot);
+
+    if card.state == ServerState::Offline {
+        let enabled = controls.start;
+        let response = ui.interact(
+            slot,
+            ui.make_persistent_id(("hub-row-start", &card.slug)),
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Start"));
+        let (fill, fg) = if enabled {
+            (EMERALD, CANVAS)
+        } else {
+            (EMERALD.gamma_multiply(0.4), CANVAS.gamma_multiply(0.5))
+        };
+        painter.rect_filled(slot, CornerRadius::same(8), fill);
+        painter.rect_stroke(
+            slot,
+            CornerRadius::same(8),
+            Stroke::new(1.0, fill),
+            egui::StrokeKind::Inside,
+        );
+        if collapse_t < 0.999 {
+            let fg = fg.gamma_multiply(1.0 - collapse_t);
+            let icon_size = 13.0;
+            let gap = 5.0;
+            let galley =
+                painter.layout_no_wrap("Start".to_string(), egui::FontId::proportional(12.5), fg);
+            let content_w = icon_size + gap + galley.size().x;
+            let x0 = slot.center().x - content_w * 0.5;
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(x0 + icon_size * 0.5, slot.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            icons::power(&painter, icon_rect, icons::PowerIcon::Start, fg);
+            painter.galley(
+                egui::pos2(
+                    x0 + icon_size + gap,
+                    slot.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                fg,
+            );
+        }
+        if collapse_t > 0.001 {
+            let fg = fg.gamma_multiply(collapse_t);
+            let icon_rect = egui::Rect::from_center_size(slot.center(), egui::vec2(14.0, 14.0));
+            icons::power(&painter, icon_rect, icons::PowerIcon::Start, fg);
+        }
+        super::theme::hover_polish(ui, ("hub-row-start", &card.slug), &response, 8);
+        let response = if collapse_t > 0.5 {
+            response.on_hover_text("Start server")
+        } else {
+            response
+        };
+        if enabled && response.clicked() {
+            actions.push(Action::Start(card.slug.clone()));
+        }
+        return None;
+    }
+
+    let slide = 1.0 - collapse_t;
+    if collapse_t < 0.999 {
+        let alpha = 1.0 - collapse_t;
+        let paused = card.state == ServerState::Paused;
+        let items = [
+            (
+                "restart",
+                icons::PowerIcon::Restart,
+                "Restart server",
+                controls.restart,
+                false,
+            ),
+            (
+                if paused { "resume" } else { "pause" },
+                if paused {
+                    icons::PowerIcon::Resume
+                } else {
+                    icons::PowerIcon::Pause
+                },
+                if paused {
+                    "Resume server"
+                } else {
+                    "Pause server"
+                },
+                if paused {
+                    controls.resume
+                } else {
+                    controls.pause
+                },
+                false,
+            ),
+            (
+                "stop",
+                icons::PowerIcon::Stop,
+                "Stop server",
+                controls.stop,
+                true,
+            ),
+        ];
+        for (i, (kind, icon, tooltip, enabled, danger)) in items.into_iter().enumerate() {
+            let x = slot.left() + i as f32 * 40.0 * slide;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, slot.top()),
+                egui::vec2(34.0, CARD_CONTROL_HEIGHT),
+            );
+            let response = if !collapse_target {
+                let response = ui.interact(
+                    rect,
+                    ui.make_persistent_id(("hub-row-power", &card.slug, kind)),
+                    if enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip)
+                });
+                Some(response.on_hover_text(tooltip))
+            } else {
+                None
+            };
+            paint_row_power_icon_button(&painter, rect, icon, enabled, danger, alpha);
+            if let Some(response) = response {
+                super::theme::hover_polish(ui, ("hub-row-power", &card.slug, kind), &response, 8);
+                if enabled && response.clicked() {
+                    match kind {
+                        "restart" => actions.push(Action::Restart(card.slug.clone())),
+                        "resume" => actions.push(Action::Resume(card.slug.clone())),
+                        "pause" => actions.push(Action::Pause(card.slug.clone())),
+                        "stop" => actions.push(Action::Stop(card.slug.clone())),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let collapsed_rect = egui::Rect::from_min_size(
+        egui::pos2(slot.right() - ROW_POWER_ICON_WIDTH, slot.top()),
+        egui::vec2(ROW_POWER_ICON_WIDTH, CARD_CONTROL_HEIGHT),
+    );
+    let mut menu_response = None;
+    if collapse_t > 0.001 {
+        if collapse_target {
+            let response = ui.interact(
+                collapsed_rect,
+                ui.make_persistent_id(("hub-row-power-menu-btn", &card.slug)),
+                egui::Sense::click(),
+            );
+            if response.clicked() || response.secondary_clicked() {
+                let was_open = state.power_menu.as_deref() == Some(card.slug.as_str());
+                state.power_menu = if was_open {
+                    None
+                } else {
+                    Some(card.slug.clone())
+                };
+                state.card_menu = None;
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, "Power controls")
+            });
+            let open = state.power_menu.as_deref() == Some(card.slug.as_str());
+            paint_row_power_menu_button(&painter, collapsed_rect, open, collapse_t);
+            super::theme::hover_polish(ui, ("hub-row-power-menu", &card.slug), &response, 8);
+            menu_response = Some(response.on_hover_text("Power controls"));
+        } else {
+            let open = state.power_menu.as_deref() == Some(card.slug.as_str());
+            paint_row_power_menu_button(&painter, collapsed_rect, open, collapse_t);
+        }
+    }
+    menu_response
+}
+
+/// Compact popup opened from the collapsed power-controls button, listing
+/// Restart, Pause/Resume and Stop with the same state-aware enabled rules as
+/// the inline quick controls.
+fn card_power_menu(
+    ui: &mut egui::Ui,
+    button: &egui::Response,
+    card: &Card,
+    state: &mut HubState,
+    actions: &mut Vec<Action>,
+) {
+    let open = state.power_menu.as_deref() == Some(card.slug.as_str());
+    let t = super::theme::anim_bool(
+        ui,
+        ("power-menu-anim", &card.slug),
+        open,
+        super::theme::ANIM_POPUP,
+    );
+    if t <= 0.0 && !open {
+        return;
+    }
+
+    let slug = card.slug.clone();
+    let controls = controls_for(card.state);
+    let pause_is_resume = card.state == ServerState::Paused;
+    let mut done: Option<&'static str> = None;
+    let anchor = egui::pos2(button.rect.right(), button.rect.bottom() + 6.0);
+    let shown_rect = super::theme::animated_popup(
+        ui.ctx(),
+        ("power-menu", slug.clone()),
+        t,
+        anchor,
+        egui::Align2::RIGHT_TOP,
+        open,
+        0.94,
+        egui::vec2(0.0, -4.0),
+        |ui| {
+            Frame::new()
+                .fill(CARD_HOVER)
+                .stroke(Stroke::new(1.0, Color32::from_rgb(49, 64, 86)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(POWER_MENU_MARGIN_X, POWER_MENU_MARGIN_Y))
+                .show(ui, |ui| {
+                    ui.set_width(POWER_MENU_WIDTH - 2.0 * f32::from(POWER_MENU_MARGIN_X) - 2.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    power_menu_item(
+                        ui,
+                        "Restart",
+                        icons::PowerIcon::Restart,
+                        controls.restart,
+                        false,
+                        &mut done,
+                    );
+                    if pause_is_resume {
+                        power_menu_item(
+                            ui,
+                            "Resume",
+                            icons::PowerIcon::Resume,
+                            controls.resume,
+                            false,
+                            &mut done,
+                        );
+                    } else {
+                        power_menu_item(
+                            ui,
+                            "Pause",
+                            icons::PowerIcon::Pause,
+                            controls.pause,
+                            false,
+                            &mut done,
+                        );
+                    }
+                    power_menu_item(
+                        ui,
+                        "Stop",
+                        icons::PowerIcon::Stop,
+                        controls.stop,
+                        true,
+                        &mut done,
+                    );
+                });
+        },
+    );
+
+    match done {
+        Some("Restart") => actions.push(Action::Restart(slug.clone())),
+        Some("Pause") => actions.push(Action::Pause(slug.clone())),
+        Some("Resume") => actions.push(Action::Resume(slug.clone())),
+        Some("Stop") => actions.push(Action::Stop(slug.clone())),
+        _ => {}
+    }
+    if done.is_some() {
+        state.power_menu = None;
+        return;
+    }
+
+    if open {
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let inside = pointer.is_some_and(|p| button.rect.contains(p) || shown_rect.contains(p));
+        let clicked_outside = ui.input(|i| i.pointer.any_click()) && !inside;
+        if clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.power_menu = None;
+        }
+    }
+}
+
+fn power_menu_item(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    icon: icons::PowerIcon,
+    enabled: bool,
+    danger: bool,
+    out: &mut Option<&'static str>,
+) {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), CARD_MENU_ROW_HEIGHT),
+        sense,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let mut color = if danger {
+        Color32::from_rgb(248, 113, 113)
+    } else {
+        TEXT
+    };
+    if !enabled {
+        color = color.gamma_multiply(0.4);
+    }
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), CARD.gamma_multiply(1.4));
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        rect.left_center() + egui::vec2(15.0, 0.0),
+        egui::vec2(12.0, 12.0),
+    );
+    icons::power(ui.painter(), icon_rect, icon, color);
+    ui.painter().text(
+        rect.left_center() + egui::vec2(28.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    if enabled && response.clicked() {
+        *out = Some(label);
+    }
+}
+
+/// Status pill shown beside a server's name: live dot + state when online,
+/// muted `○ OFFLINE` when not.
+fn card_status_badge(ui: &mut egui::Ui, card: &Card) {
+    let online = card.online();
+    if online {
+        tunnel_status_badge(
+            ui,
+            card.state.as_str(),
+            EMERALD,
+            EMERALD.gamma_multiply(0.12),
+            EMERALD.gamma_multiply(0.35),
+            matches!(card.state, ServerState::Starting | ServerState::Online),
+        );
+    } else {
+        tunnel_status_badge(
+            ui,
+            "○ OFFLINE",
+            TEXT_MUTED,
+            CARD_HOVER,
+            Color32::from_rgb(43, 55, 73),
+            false,
+        );
     }
 }
 
@@ -2662,35 +3994,60 @@ fn card_menu(
     state: &mut HubState,
     actions: &mut Vec<Action>,
 ) {
-    let open = state.card_menu.as_deref() == Some(card.slug.as_str());
+    let was_open = state.card_menu.as_deref() == Some(card.slug.as_str());
+    let mut open = was_open;
     if button.clicked() || button.secondary_clicked() {
-        state.card_menu = if open { None } else { Some(card.slug.clone()) };
-        return;
+        state.card_menu = if was_open {
+            None
+        } else {
+            Some(card.slug.clone())
+        };
+        open = !was_open;
+        if open {
+            state.power_menu = None;
+        }
     }
-    if !open {
+    let t = super::theme::anim_bool(
+        ui,
+        ("card-menu-anim", &card.slug),
+        open,
+        super::theme::ANIM_POPUP,
+    );
+    if t <= 0.0 && !open {
         return;
     }
 
     let slug = card.slug.clone();
     let mut done: Option<&'static str> = None;
-    let shown = egui::Area::new(egui::Id::unique(("card-menu", slug.clone())))
-        .order(egui::Order::Foreground)
-        .fixed_pos(button.rect.left_bottom() + egui::vec2(0.0, 6.0))
-        .show(ui.ctx(), |ui| {
+    let anchor = egui::pos2(button.rect.right(), button.rect.bottom() + 6.0);
+    let shown_rect = super::theme::animated_popup(
+        ui.ctx(),
+        ("card-menu", slug.clone()),
+        t,
+        anchor,
+        egui::Align2::RIGHT_TOP,
+        open,
+        0.94,
+        egui::vec2(0.0, -4.0),
+        |ui| {
             Frame::new()
                 .fill(CARD_HOVER)
                 .stroke(Stroke::new(1.0, Color32::from_rgb(49, 64, 86)))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(6))
+                .inner_margin(Margin::symmetric(CARD_MENU_MARGIN_X, CARD_MENU_MARGIN_Y))
                 .show(ui, |ui| {
-                    ui.set_min_width(210.0);
+                    // The frame's 1px stroke expands its outer rect by 1px per
+                    // side; keep the outer menu exactly CARD_MENU_WIDTH wide.
+                    ui.set_width(CARD_MENU_WIDTH - 2.0 * f32::from(CARD_MENU_MARGIN_X) - 2.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     menu_item(ui, "Open Server Folder", false, &mut done);
                     menu_item(ui, "Copy Folder Path", false, &mut done);
-                    ui.separator();
+                    menu_divider(ui);
                     menu_item(ui, "Unlink Server", false, &mut done);
                     menu_item(ui, "Delete Server…", true, &mut done);
                 });
-        });
+        },
+    );
 
     match done {
         Some("Open Server Folder") => actions.push(Action::Reveal(slug.clone())),
@@ -2718,20 +4075,31 @@ fn card_menu(
     }
 
     // Outside click or Escape dismisses without acting.
-    let pointer = ui.input(|i| i.pointer.latest_pos());
-    let inside = match pointer {
-        Some(p) => button.rect.contains(p) || shown.response.rect.contains(p),
-        None => false,
-    };
-    let clicked_outside = ui.input(|i| i.pointer.any_click()) && !inside;
-    if clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.card_menu = None;
+    if open {
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let inside = pointer.is_some_and(|p| button.rect.contains(p) || shown_rect.contains(p));
+        let clicked_outside = ui.input(|i| i.pointer.any_click()) && !inside;
+        if clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.card_menu = None;
+        }
     }
 }
 
+fn menu_divider(ui: &mut egui::Ui) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        Stroke::new(1.0, Color32::from_rgb(43, 55, 73)),
+    );
+}
+
 fn menu_item(ui: &mut egui::Ui, label: &'static str, danger: bool, out: &mut Option<&'static str>) {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), CARD_MENU_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
     let color = if danger {
         Color32::from_rgb(248, 113, 113)
     } else {
@@ -2781,7 +4149,8 @@ fn hub_refresh_button(
         egui::Button::new(RichText::new(format!("⟳ {label}")).size(12.5).color(TEXT))
             .fill(CARD)
             .stroke(Stroke::new(1.0, CARD_BORDER))
-            .corner_radius(CornerRadius::same(10)),
+            .corner_radius(CornerRadius::same(10))
+            .min_size(egui::vec2(0.0, 34.0)),
     );
     let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2829,23 +4198,11 @@ fn card_inner_width(width: f32) -> f32 {
     (width - 2.0 * f32::from(CARD_PAD) - 2.0).max(120.0)
 }
 
-/// Center a content column capped at [`PANE_COLUMN_MAX_WIDTH`] inside the
-/// scrollable pane, so narrow windows fill the pane while wide windows keep
-/// the cards in one tidy column.
+/// Lay a pane out across the full width of the scrollable area, matching the
+/// Server Dashboard's edge-to-edge cards and padding. The scroll area decides
+/// the usable width (reserving a solid scroll bar gutter only when shown).
 fn pane_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let avail = ui.available_width();
-    let width = avail.min(PANE_COLUMN_MAX_WIDTH);
-    let side = ((avail - width) * 0.5).max(0.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        if side > 0.0 {
-            ui.add_space(side);
-        }
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            add(ui);
-        });
-    });
+    ui.vertical(add);
 }
 
 /// A titled pane section card (the Migration pane's numbered steps, the
@@ -3187,17 +4544,6 @@ fn migration_picker_section(
             );
 
             ui.add_space(10.0);
-            // The manual row mounts only while open — closing snaps so the
-            // inline Scan Folder action disappears at once — while opening
-            // reveals it: the row grows from zero to full height over
-            // `ANIM_REVEAL`. The ramp ticks every frame (both branches) so
-            // it always continues from where it stopped.
-            let reveal = super::theme::anim_bool(
-                ui,
-                "hub-migration-manual",
-                migration.manual_open,
-                super::theme::ANIM_REVEAL,
-            );
             ui.horizontal(|ui| {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(
@@ -3240,61 +4586,47 @@ fn migration_picker_section(
                     super::theme::refresh_indicator(ui, migration.scanning, "Scanning folder…");
                 });
             });
-            if migration.manual_open {
-                ui.add_space(8.0);
-                // 32px clears the row's natural height (the TextEdit and
-                // the Scan Folder button are ~27px with the themed padding);
-                // the content keeps that height while the slot clips it.
-                const MANUAL_H: f32 = 32.0;
-                let shown = MANUAL_H * reveal;
-                let (slot_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), shown),
-                    egui::Sense::hover(),
-                );
-                let mut row = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_size(
-                            slot_rect.min,
-                            egui::vec2(slot_rect.width(), MANUAL_H),
-                        ))
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                row.set_clip_rect(row.clip_rect().intersect(egui::Rect::from_min_size(
-                    slot_rect.min,
-                    egui::vec2(slot_rect.width(), shown),
-                )));
-                row.horizontal(|ui| {
-                    let field_w = (ui.available_width() - 108.0).max(140.0);
-                    let input = ui.add_enabled_ui(input_on, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut migration.path)
-                                .hint_text("C:\\Servers\\MyOldServer")
-                                .desired_width(field_w),
-                        )
-                    });
-                    if capped {
-                        input.response.on_hover_text(cap_why);
-                    }
+            super::theme::accordion(
+                ui,
+                "hub-migration-manual",
+                migration.manual_open,
+                super::theme::ANIM_ACCORDION,
+                |ui| {
                     ui.add_space(8.0);
-                    let scan_ready = input_on && !migration.path.trim().is_empty();
-                    let scan = ui
-                        .add_enabled(
-                            scan_ready,
-                            egui::Button::new(RichText::new("Scan Folder").size(12.0))
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text(if capped {
-                            cap_why
-                        } else {
-                            "Fingerprint the folder's server artifacts"
+                    ui.horizontal(|ui| {
+                        let field_w = (ui.available_width() - 108.0).max(140.0);
+                        let input = ui.add_enabled_ui(input_on, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut migration.path)
+                                    .hint_text("C:\\Servers\\MyOldServer")
+                                    .desired_width(field_w),
+                            )
                         });
-                    if scan.clicked() {
-                        migration.scanning = true;
-                        migration.error.clear();
-                        actions.push(Action::ScanFolder(migration.path.trim().to_string()));
-                    }
-                });
-            }
+                        if capped {
+                            input.response.on_hover_text(cap_why);
+                        }
+                        ui.add_space(8.0);
+                        let scan_ready = input_on && !migration.path.trim().is_empty();
+                        let scan = ui
+                            .add_enabled(
+                                scan_ready,
+                                egui::Button::new(RichText::new("Scan Folder").size(12.0))
+                                    .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text(if capped {
+                                cap_why
+                            } else {
+                                "Fingerprint the folder's server artifacts"
+                            });
+                        super::theme::hover_polish(ui, "hub-migration-scan", &scan, 10);
+                        if scan.clicked() {
+                            migration.scanning = true;
+                            migration.error.clear();
+                            actions.push(Action::ScanFolder(migration.path.trim().to_string()));
+                        }
+                    });
+                },
+            );
         });
     ui.add_space(CARD_GAP);
 }
@@ -3312,281 +4644,289 @@ pub fn migration(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             pane_column(ui, |ui| {
-            pane_title(ui, HubTab::Migration);
-            let card_w = ui.available_width();
-            let capped = state.at_cap();
-            let cap_why = cap_hint();
-            // The cap notice leads the pane until step 3 puts the commit
-            // buttons on screen — then it moves down to stand over them, so
-            // the same banner is never painted twice.
-            if capped && state.migration.scan.is_none() {
-                limit_banner(ui, state);
-                ui.add_space(12.0);
-            }
-
-            let busy = state.migration.busy || state.migration.scanning;
-
-            // Dragging a folder from Explorer over the window turns the
-            // picker card into an explicit drop zone; keep repainting while
-            // the drag hovers so entering/leaving swaps the card at once.
-            let drag_hover = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-            if drag_hover {
-                ui.ctx().request_repaint();
-            }
-            // The card swap stays instant (the picker must yield at once)
-            // but its highlight tint fades in over `ANIM_SLIDE`; the ramp
-            // ticks every frame either way so it is mid-flight when the
-            // drag starts.
-            let drop_tint = super::theme::anim_bool(
-                ui,
-                "hub-drop-tint",
-                drag_hover,
-                super::theme::ANIM_SLIDE,
-            );
-
-            // A dropped folder is scanned right away; a dropped file gets an
-            // inline warning instead of silently doing nothing.
-            let dropped = ui.input(|i| i.raw.dropped_files.clone());
-            if !dropped.is_empty() {
-                let dropped_path = dropped
-                    .iter()
-                    .map(|f| f.path().to_path_buf())
-                    .find(|p| !p.as_os_str().is_empty());
-                if let Some(action) = accept_drop(dropped_path, &mut state.migration, busy) {
-                    actions.push(action);
+                pane_title(ui, HubTab::Migration);
+                let card_w = ui.available_width();
+                let capped = state.at_cap();
+                let cap_why = cap_hint();
+                // The cap notice leads the pane until step 3 puts the commit
+                // buttons on screen — then it moves down to stand over them, so
+                // the same banner is never painted twice.
+                if capped && state.migration.scan.is_none() {
+                    limit_banner(ui, state);
+                    ui.add_space(12.0);
                 }
-            }
 
-            if drag_hover {
-                drop_zone_section(ui, card_w, capped, drop_tint);
-            } else {
-                migration_picker_section(
+                let busy = state.migration.busy || state.migration.scanning;
+
+                // Dragging a folder from Explorer over the window turns the
+                // picker card into an explicit drop zone; keep repainting while
+                // the drag hovers so entering/leaving swaps the card at once.
+                let drag_hover = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+                if drag_hover {
+                    ui.ctx().request_repaint();
+                }
+                // The card swap stays instant (the picker must yield at once)
+                // but its highlight tint fades in over `ANIM_SLIDE`; the ramp
+                // ticks every frame either way so it is mid-flight when the
+                // drag starts.
+                let drop_tint = super::theme::anim_bool(
                     ui,
-                    card_w,
-                    &mut state.migration,
-                    capped,
-                    busy,
-                    &mut actions,
+                    "hub-drop-tint",
+                    drag_hover,
+                    super::theme::ANIM_SLIDE,
                 );
-            }
 
-            // A failed scan renders as a visible inline error box right
-            // below the input card.
-            if state.migration.scan.is_none() && !state.migration.error.is_empty() {
-                ui.add_space(8.0);
-                error_box(ui, &state.migration.error);
-            }
+                // A dropped folder is scanned right away; a dropped file gets an
+                // inline warning instead of silently doing nothing.
+                let dropped = ui.input(|i| i.raw.dropped_files.clone());
+                if !dropped.is_empty() {
+                    let dropped_path = dropped
+                        .iter()
+                        .map(|f| f.path().to_path_buf())
+                        .find(|p| !p.as_os_str().is_empty());
+                    if let Some(action) = accept_drop(dropped_path, &mut state.migration, busy) {
+                        actions.push(action);
+                    }
+                }
 
-            if let Some(scan) = &state.migration.scan {
-                section(ui, card_w, "2. Auto-Detected Server Artifacts", |ui| {
-                    ui.horizontal(|ui| {
-                        pill(
-                            ui,
-                            "✓ Ready to Migrate",
-                            EMERALD,
-                            Color32::from_rgb(6, 46, 34),
-                            Color32::from_rgb(16, 110, 78),
+                if drag_hover {
+                    drop_zone_section(ui, card_w, capped, drop_tint);
+                } else {
+                    migration_picker_section(
+                        ui,
+                        card_w,
+                        &mut state.migration,
+                        capped,
+                        busy,
+                        &mut actions,
+                    );
+                }
+
+                // A failed scan renders as a visible inline error box right
+                // below the input card.
+                if state.migration.scan.is_none() && !state.migration.error.is_empty() {
+                    ui.add_space(8.0);
+                    error_box(ui, &state.migration.error);
+                }
+
+                if state.migration.scan.is_some() {
+                    if let Some(scan) = &state.migration.scan {
+                        section(ui, card_w, "2. Auto-Detected Server Artifacts", |ui| {
+                            ui.horizontal(|ui| {
+                                pill(
+                                    ui,
+                                    "✓ Ready to Migrate",
+                                    EMERALD,
+                                    Color32::from_rgb(6, 46, 34),
+                                    Color32::from_rgb(16, 110, 78),
+                                );
+                            });
+                            ui.add_space(10.0);
+                            let build_line = match (scan.mc.as_deref(), scan.build) {
+                                (Some(mc), 0) => format!("Minecraft {mc}"),
+                                (Some(mc), b) => format!("Minecraft {mc} (b{b})"),
+                                (None, _) => "Unknown Minecraft version".to_string(),
+                            };
+                            let java_line = scan
+                                .java_major
+                                .map(|n| format!("Auto-binds Java {n}"))
+                                .unwrap_or_else(|| "Java auto-detected on start".to_string());
+                            let eula_line = if scan.eula {
+                                "eula=true verified"
+                            } else {
+                                "eula not accepted yet"
+                            };
+                            let playit_value = if scan.playit_binary.is_some() {
+                                "Agent binary detected"
+                            } else {
+                                "No local binary"
+                            };
+                            let playit_sub = scan
+                                .playit_binary
+                                .as_ref()
+                                .map(|p| win_path(&p.display().to_string()))
+                                .unwrap_or_else(|| "—".to_string());
+                            let world_value = if scan.world_bytes > 0 {
+                                format!("world/ • {}", bytes_label(scan.world_bytes))
+                            } else {
+                                "No world/ data".to_string()
+                            };
+                            // Four artifacts in a true 2×2 grid: each column is
+                            // exactly `col_w` wide, so PLAYIT.GG can never clip past
+                            // the right edge (1100–1440px window widths included).
+                            let inner_w = ui.available_width();
+                            let col_w = ((inner_w - 12.0) / 2.0).max(220.0);
+                            egui::Grid::new("migration-artifacts")
+                                .num_columns(2)
+                                .spacing([10.0, 10.0])
+                                .show(ui, |ui| {
+                                    artifact(ui, col_w, "Engine & Build", &build_line, &java_line);
+                                    artifact(
+                                        ui,
+                                        col_w,
+                                        "server.properties",
+                                        &format!("Port {} • {}", scan.port, scan.gamemode),
+                                        &format!("Max players {} • {eula_line}", scan.max_players),
+                                    );
+                                    ui.end_row();
+                                    artifact(
+                                        ui,
+                                        col_w,
+                                        "World & Plugins",
+                                        &world_value,
+                                        &format!("{} JARs in plugins/", scan.plugins.len()),
+                                    );
+                                    artifact(
+                                        ui,
+                                        col_w,
+                                        "Playit.gg Agent",
+                                        playit_value,
+                                        &playit_sub,
+                                    );
+                                    ui.end_row();
+                                });
+                        });
+                    }
+
+                    section(ui, card_w, "3. Choose Migration Strategy", |ui| {
+                        let (import_title, import_badge, import_text) = (
+                            "Import into Workspace",
+                            "Recommended",
+                            "Copies server files into this workspace, seeds the jar into \
+                     cache/jars/, and deduplicates playit.exe into tools/ while \
+                     preserving your tunnel secret.",
                         );
-                    });
-                    ui.add_space(10.0);
-                    let build_line = match (scan.mc.as_deref(), scan.build) {
-                        (Some(mc), 0) => format!("Minecraft {mc}"),
-                        (Some(mc), b) => format!("Minecraft {mc} (b{b})"),
-                        (None, _) => "Unknown Minecraft version".to_string(),
-                    };
-                    let java_line = scan
-                        .java_major
-                        .map(|n| format!("Auto-binds Java {n}"))
-                        .unwrap_or_else(|| "Java auto-detected on start".to_string());
-                    let eula_line = if scan.eula {
-                        "eula=true verified"
-                    } else {
-                        "eula not accepted yet"
-                    };
-                    let playit_value = if scan.playit_binary.is_some() {
-                        "Agent binary detected"
-                    } else {
-                        "No local binary"
-                    };
-                    let playit_sub = scan
-                        .playit_binary
-                        .as_ref()
-                        .map(|p| win_path(&p.display().to_string()))
-                        .unwrap_or_else(|| "—".to_string());
-                    let world_value = if scan.world_bytes > 0 {
-                        format!("world/ • {}", bytes_label(scan.world_bytes))
-                    } else {
-                        "No world/ data".to_string()
-                    };
-                    // Four artifacts in a true 2×2 grid: each column is
-                    // exactly `col_w` wide, so PLAYIT.GG can never clip past
-                    // the right edge (1100–1440px window widths included).
-                    let inner_w = ui.available_width();
-                    let col_w = ((inner_w - 12.0) / 2.0).max(220.0);
-                    egui::Grid::new("migration-artifacts")
-                        .num_columns(2)
-                        .spacing([10.0, 10.0])
-                        .show(ui, |ui| {
-                            artifact(ui, col_w, "Engine & Build", &build_line, &java_line);
-                            artifact(
-                                ui,
-                                col_w,
-                                "server.properties",
-                                &format!("Port {} • {}", scan.port, scan.gamemode),
-                                &format!("Max players {} • {eula_line}", scan.max_players),
-                            );
-                            ui.end_row();
-                            artifact(
-                                ui,
-                                col_w,
-                                "World & Plugins",
-                                &world_value,
-                                &format!("{} JARs in plugins/", scan.plugins.len()),
-                            );
-                            artifact(ui, col_w, "Playit.gg Agent", playit_value, &playit_sub);
-                            ui.end_row();
-                        });
-                });
-
-                section(ui, card_w, "3. Choose Migration Strategy", |ui| {
-                    let (import_title, import_badge, import_text) = (
-                        "Import into Workspace",
-                        "Recommended",
-                        "Copies server files into this workspace, seeds the jar into \
-                         cache/jars/, and deduplicates playit.exe into tools/ while \
-                         preserving your tunnel secret.",
-                    );
-                    let (link_title, link_badge, link_text) = (
-                        "Link Folder In-Place",
-                        "Zero Copy",
-                        "Registers the folder in workspace.json as a Linked External \
-                         Folder without duplicating multi-GB worlds, while still \
-                         sharing workspace JDKs and JAR cache.",
-                    );
-                    // Two strategy cards share the row at strictly `col_w`
-                    // each; below 540px inner width they stack so the
-                    // wrapped descriptions never clip off the right edge.
-                    let inner_w = ui.available_width();
-                    let stacked = inner_w < 540.0;
-                    let col_w = ((inner_w - 12.0) / 2.0).max(220.0);
-                    let width = if stacked { inner_w } else { col_w };
-                    let strategies = [
-                        (true, import_title, import_badge, import_text, TEAL),
-                        (false, link_title, link_badge, link_text, AMBER),
-                    ];
-                    let mut draw =
-                        |ui: &mut egui::Ui, strategy: &(bool, &str, &str, &str, Color32)| {
-                            let (import, title, badge, text, accent) = *strategy;
-                            let selected = state.migration.import == import;
-                            let card =
-                                strategy_card(ui, width, selected, title, badge, text, accent);
-                            if card.clicked() && !busy {
-                                state.migration.import = import;
-                            }
-                        };
-                    if stacked {
-                        draw(ui, &strategies[0]);
-                        ui.add_space(10.0);
-                        draw(ui, &strategies[1]);
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
+                        let (link_title, link_badge, link_text) = (
+                            "Link Folder In-Place",
+                            "Zero Copy",
+                            "Registers the folder in workspace.json as a Linked External \
+                     Folder without duplicating multi-GB worlds, while still \
+                     sharing workspace JDKs and JAR cache.",
+                        );
+                        // Two strategy cards share the row at strictly `col_w`
+                        // each; below 540px inner width they stack so the
+                        // wrapped descriptions never clip off the right edge.
+                        let inner_w = ui.available_width();
+                        let stacked = inner_w < 540.0;
+                        let col_w = ((inner_w - 12.0) / 2.0).max(220.0);
+                        let width = if stacked { inner_w } else { col_w };
+                        let strategies = [
+                            (true, import_title, import_badge, import_text, TEAL),
+                            (false, link_title, link_badge, link_text, AMBER),
+                        ];
+                        let mut draw =
+                            |ui: &mut egui::Ui, strategy: &(bool, &str, &str, &str, Color32)| {
+                                let (import, title, badge, text, accent) = *strategy;
+                                let selected = state.migration.import == import;
+                                let card =
+                                    strategy_card(ui, width, selected, title, badge, text, accent);
+                                if card.clicked() && !busy {
+                                    state.migration.import = import;
+                                }
+                            };
+                        if stacked {
                             draw(ui, &strategies[0]);
+                            ui.add_space(10.0);
                             draw(ui, &strategies[1]);
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                draw(ui, &strategies[0]);
+                                draw(ui, &strategies[1]);
+                            });
+                        }
+
+                        if !state.migration.error.is_empty() {
+                            ui.add_space(6.0);
+                            ui.colored_label(ui.visuals().error_fg_color, &state.migration.error);
+                        }
+                        if busy {
+                            ui.add_space(6.0);
+                            ui.add(egui::ProgressBar::new(0.0).animate(true).text(
+                                if state.migration.scanning {
+                                    "Scanning folder…"
+                                } else {
+                                    "Migrating…"
+                                },
+                            ));
+                            // Keep the pulse animating for the whole job.
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+
+                        ui.add_space(10.0);
+                        if capped {
+                            limit_banner(ui, state);
+                            ui.add_space(8.0);
+                        }
+                        // Two explicit submit paths: the chosen strategy is set
+                        // by the button itself, so both always work.
+                        ui.horizontal_wrapped(|ui| {
+                            let import = ui
+                                .add_enabled(
+                                    !busy && !capped,
+                                    egui::Button::new(
+                                        RichText::new("Import into Workspace")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(if busy || capped { TEXT_DIM } else { TEXT }),
+                                    )
+                                    .fill(TEAL)
+                                    .corner_radius(CornerRadius::same(10)),
+                                )
+                                .on_hover_text(if capped {
+                                    cap_why
+                                } else {
+                                    "Copy the server into this workspace's servers/ folder"
+                                });
+                            super::theme::hover_polish(ui, "hub-migration-import", &import, 10);
+                            if import.clicked() {
+                                state.migration.import = true;
+                                match state.migration.request(state.cards.len(), &state.limits) {
+                                    Ok(request) => {
+                                        state.migration.busy = true;
+                                        state.migration.error.clear();
+                                        actions.push(Action::Migrate(request));
+                                    }
+                                    Err(e) => state.migration.error = e,
+                                }
+                            }
+
+                            ui.add_space(8.0);
+
+                            let link = ui
+                                .add_enabled(
+                                    !busy && !capped,
+                                    egui::Button::new(
+                                        RichText::new("Link In-Place")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(if busy || capped { TEXT_DIM } else { TEXT }),
+                                    )
+                                    .fill(CARD_HOVER)
+                                    .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(10)),
+                                )
+                                .on_hover_text(if capped {
+                                    cap_why
+                                } else {
+                                    "Register the folder where it is, without copying files"
+                                });
+                            super::theme::hover_polish(ui, "hub-migration-link", &link, 10);
+                            if link.clicked() {
+                                state.migration.import = false;
+                                match state.migration.request(state.cards.len(), &state.limits) {
+                                    Ok(request) => {
+                                        state.migration.busy = true;
+                                        state.migration.error.clear();
+                                        actions.push(Action::Migrate(request));
+                                    }
+                                    Err(e) => state.migration.error = e,
+                                }
+                            }
                         });
-                    }
-
-                    if !state.migration.error.is_empty() {
-                        ui.add_space(6.0);
-                        ui.colored_label(ui.visuals().error_fg_color, &state.migration.error);
-                    }
-                    if busy {
-                        ui.add_space(6.0);
-                        ui.add(egui::ProgressBar::new(0.0).animate(true).text(
-                            if state.migration.scanning {
-                                "Scanning folder…"
-                            } else {
-                                "Migrating…"
-                            },
-                        ));
-                        // Keep the pulse animating for the whole job.
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(16));
-                    }
-
-                    ui.add_space(10.0);
-                    if capped {
-                        limit_banner(ui, state);
-                        ui.add_space(8.0);
-                    }
-                    // Two explicit submit paths: the chosen strategy is set
-                    // by the button itself, so both always work.
-                    ui.horizontal_wrapped(|ui| {
-                        let import = ui
-                            .add_enabled(
-                                !busy && !capped,
-                                egui::Button::new(
-                                    RichText::new("Import into Workspace")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(if busy || capped { TEXT_DIM } else { TEXT }),
-                                )
-                                .fill(TEAL)
-                                .corner_radius(CornerRadius::same(10)),
-                            )
-                            .on_hover_text(if capped {
-                                cap_why
-                            } else {
-                                "Copy the server into this workspace's servers/ folder"
-                            });
-                        super::theme::hover_polish(ui, "hub-migration-import", &import, 10);
-                        if import.clicked() {
-                            state.migration.import = true;
-                            match state.migration.request(state.cards.len(), &state.limits) {
-                                Ok(request) => {
-                                    state.migration.busy = true;
-                                    state.migration.error.clear();
-                                    actions.push(Action::Migrate(request));
-                                }
-                                Err(e) => state.migration.error = e,
-                            }
-                        }
-
-                        ui.add_space(8.0);
-
-                        let link = ui
-                            .add_enabled(
-                                !busy && !capped,
-                                egui::Button::new(
-                                    RichText::new("Link In-Place")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(if busy || capped { TEXT_DIM } else { TEXT }),
-                                )
-                                .fill(CARD_HOVER)
-                                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
-                                .corner_radius(CornerRadius::same(10)),
-                            )
-                            .on_hover_text(if capped {
-                                cap_why
-                            } else {
-                                "Register the folder where it is, without copying files"
-                            });
-                        super::theme::hover_polish(ui, "hub-migration-link", &link, 10);
-                        if link.clicked() {
-                            state.migration.import = false;
-                            match state.migration.request(state.cards.len(), &state.limits) {
-                                Ok(request) => {
-                                    state.migration.busy = true;
-                                    state.migration.error.clear();
-                                    actions.push(Action::Migrate(request));
-                                }
-                                Err(e) => state.migration.error = e,
-                            }
-                        }
                     });
-                });
-            }
+                }
             });
         });
     actions
@@ -3605,327 +4945,320 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             pane_column(ui, |ui| {
-            pane_title(ui, HubTab::Runtimes);
+                pane_title(ui, HubTab::Runtimes);
 
-            // Every runtime card shares the constrained column width.
-            let card_w = ui.available_width();
+                // Every runtime card shares the full pane width.
+                let card_w = ui.available_width();
 
-            // Managed runtimes live under `<workspace>/runtimes/`; anything
-            // else in `detected` is a system-wide JDK.
-            let managed_root = state.workspace.runtimes_dir();
-            let has_ws = !state.workspace.path.as_os_str().is_empty();
-            let scanning = state.runtimes.loading || state.runtimes.scanning_java;
+                // Managed runtimes live under `<workspace>/runtimes/`; anything
+                // else in `detected` is a system-wide JDK.
+                let managed_root = state.workspace.runtimes_dir();
+                let has_ws = !state.workspace.path.as_os_str().is_empty();
+                let scanning = state.runtimes.loading || state.runtimes.scanning_java;
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Managed Runtimes (downloaded by MC-Supervisor)")
-                        .size(13.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                if scanning {
-                    ui.add_space(8.0);
-                    ui.add(egui::Spinner::new().size(12.0));
-                    ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Scanning...")
-                            .size(11.5)
-                            .color(TEXT_MUTED),
+                        RichText::new("Managed Runtimes (downloaded by this app)")
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT),
                     );
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(16));
+                    if scanning {
+                        ui.add_space(8.0);
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Scanning...").size(11.5).color(TEXT_MUTED));
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if hub_refresh_button(
+                    ui,
+                    "hub-scan-temurin",
+                    "Scan System",
+                    !scanning,
+                )
+                .on_hover_text(
+                    "Scan JAVA_HOME, PATH, common Java install folders, and workspace runtimes",
+                )
+                .clicked()
+                {
+                    actions.push(Action::ScanTemurin);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if hub_refresh_button(
-                        ui,
-                        "hub-scan-temurin",
-                        "Scan System",
-                        !scanning,
-                    )
-                    .on_hover_text(
-                        "Scan JAVA_HOME, PATH, common Java install folders, and workspace runtimes",
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::ScanTemurin);
-                    }
-                    let browse_temurin = ui
-                        .add_enabled(
-                            !scanning,
-                            egui::Button::new(RichText::new("Browse…").size(12.0))
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text(
-                            "Locate a Java executable manually (JDK bin\\java.exe)",
-                        );
-                    super::theme::hover_polish(ui, "hub-browse-temurin", &browse_temurin, 10);
-                    if browse_temurin.clicked() {
-                        actions.push(Action::BrowseTemurin);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-
-            for row in &state.runtimes.rows {
-                // A missing workspace JDK may still be satisfied by a
-                // system-wide install of the same major (e.g. Temurin 21 under
-                // Program Files). Prefer a Temurin system install over other
-                // vendors when several match.
-                let system_rt = state
-                    .runtimes
-                    .detected
-                    .iter()
-                    .filter(|r| {
-                        r.major == row.major
-                            && (!has_ws || !r.java_exe.starts_with(&managed_root))
-                    })
-                    .max_by_key(|r| {
-                        (java::is_temurin(r, &managed_root), r.java_exe.clone())
-                    })
-                    .cloned();
-                Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(CARD_PAD))
-                    .show(ui, |ui| {
-                        ui.set_width(card_inner_width(card_w));
-                        ui.horizontal(|ui| {
-                            Frame::new()
-                                .fill(WELL)
-                                .stroke(Stroke::new(1.0, CARD_BORDER))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("J{}", row.major))
-                                            .size(15.0)
-                                            .strong()
-                                            .color(TEAL),
-                                    );
-                                });
-                            ui.add_space(10.0);
-
-                            // Left column: title + inline status pill, then the
-                            // resolved java path, given the width the action
-                            // column leaves free.
-                            // 68 Cancel + 8 + 186 progress cluster, fixed.
-                            let busy_here = state.runtimes.busy_major == Some(row.major);
-                            let status = if row.installed {
-                                (
-                                    format!("✓ Installed • {}", bytes_label(row.bytes)),
-                                    EMERALD,
-                                    Color32::from_rgb(6, 46, 34),
-                                    Color32::from_rgb(16, 110, 78),
-                                )
-                            } else if busy_here {
-                                ("Downloading…".to_string(), TEAL, WELL, CARD_BORDER)
-                            } else if system_rt.is_some() {
-                                ("Installed on system".to_string(), TEAL, WELL, CARD_BORDER)
-                            } else {
-                                ("Not Installed".to_string(), TEXT_MUTED, WELL, CARD_BORDER)
-                            };
-                            let action_width = 270.0;
-                            let text_width = (ui.available_width() - action_width - 8.0).max(120.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(text_width, 40.0),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Eclipse Temurin {}",
-                                                row.major
-                                            ))
-                                            .size(14.0)
-                                            .strong()
-                                            .color(TEXT),
-                                        );
-                                        ui.add_space(8.0);
-                                        pill(ui, &status.0, status.1, status.2, status.3);
-                                    });
-                                    let resolved_exe = row
-                                        .java_exe
-                                        .clone()
-                                        .or_else(|| {
-                                            system_rt
-                                                .as_ref()
-                                                .map(|r| r.java_exe.clone())
-                                        })
-                                        .unwrap_or_else(|| {
-                                            state
-                                                .workspace
-                                                .runtimes_dir()
-                                                .join(format!("jdk-{}/bin/java", row.major))
-                                        });
-                                    let hint = win_path(&resolved_exe.display().to_string());
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(hint).size(11.0).color(TEXT_DIM),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-
-                            // Right-hand action column: only actions live here.
-                            // While downloading, Cancel + the progress cluster
-                            // replace the single action button in place.
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if busy_here {
-                                        // Fixed-width Cancel so the whole
-                                        // progress cluster never shifts.
-                                        let cancel = ui.add_sized(
-                                            [68.0, 26.0],
-                                            egui::Button::new(
-                                                RichText::new("Cancel").size(12.0).color(TEXT),
-                                            )
-                                            .fill(CARD_HOVER)
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                Color32::from_rgb(127, 29, 29),
-                                            ))
-                                            .corner_radius(CornerRadius::same(10)),
-                                        );
-                                        super::theme::hover_polish(
-                                            ui,
-                                            ("hub-jdk-cancel", row.major),
-                                            &cancel,
-                                            10,
-                                        );
-                                        if cancel.clicked() {
-                                            actions.push(Action::CancelJdk(row.major));
-                                        }
-                                        ui.add_space(8.0);
-                                        let (done, total) = state.runtimes.progress;
-                                        let fraction = match total {
-                                            Some(t) if t > 0 => {
-                                                (done as f32 / t as f32).clamp(0.0, 1.0)
-                                            }
-                                            _ => 0.0,
-                                        };
-                                        let shown = super::theme::anim_f32(
-                                            ui,
-                                            ("hub-temurin-bar", row.major),
-                                            fraction,
-                                            super::theme::ANIM_SLIDE,
-                                        );
-                                        let pct = (fraction * 100.0).round() as u32;
-                                        let readout = match total {
-                                            Some(t) => format!(
-                                                "{}%  ·  {} MB / {} MB",
-                                                pct,
-                                                done >> 20,
-                                                t >> 20
-                                            ),
-                                            None => format!("{} MB", done >> 20),
-                                        };
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(186.0, 30.0),
-                                            egui::Layout::top_down(egui::Align::Max),
-                                            |ui| {
-                                                ui.set_width(186.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(readout)
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(TEXT_MUTED),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.add_space(4.0);
-                                                let (bar_rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(186.0, 9.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                let painter = ui.painter();
-                                                painter.rect_filled(
-                                                    bar_rect,
-                                                    CornerRadius::same(5),
-                                                    WELL,
-                                                );
-                                                let fill_w = bar_rect.width()
-                                                    * shown.clamp(0.0, 1.0);
-                                                if fill_w > 0.0 {
-                                                    painter.rect_filled(
-                                                        egui::Rect::from_min_size(
-                                                            bar_rect.min,
-                                                            egui::vec2(
-                                                                fill_w,
-                                                                bar_rect.height(),
-                                                            ),
-                                                        ),
-                                                        CornerRadius::same(5),
-                                                        TEAL,
-                                                    );
-                                                }
-                                                painter.rect_stroke(
-                                                    bar_rect,
-                                                    CornerRadius::same(5),
-                                                    Stroke::new(1.0, CARD_BORDER),
-                                                    egui::StrokeKind::Inside,
-                                                );
-                                            },
-                                        );
-                                        // Keep the pulse animating while
-                                        // the download runs.
-                                        ui.ctx().request_repaint_after(
-                                            std::time::Duration::from_millis(16),
-                                        );
-                                    } else if row.installed {
-                                        let remove = ui.add(
-                                            egui::Button::new(RichText::new("Remove").size(12.0))
-                                                .corner_radius(CornerRadius::same(10)),
-                                        );
-                                        super::theme::hover_polish(
-                                            ui,
-                                            ("hub-jdk-remove", row.major),
-                                            &remove,
-                                            10,
-                                        );
-                                        if remove.clicked() {
-                                            actions.push(Action::RemoveJdk(row.major));
-                                        }
-                                    } else if system_rt.is_some() {
-                                        // Satisfied by a system JDK: the inline
-                                        // badge carries the state, right side
-                                        // stays clean with no Download action.
-                                    } else {
-                                        let free = state.runtimes.busy_major.is_none();
-                                        let download = ui.add_enabled(
-                                            free,
-                                            egui::Button::new(
-                                                RichText::new("Download Temurin")
-                                                    .size(12.0)
-                                                    .strong(),
-                                            )
-                                            .fill(TEAL)
-                                            .corner_radius(CornerRadius::same(10)),
-                                        );
-                                        super::theme::hover_polish(
-                                            ui,
-                                            ("hub-jdk-download", row.major),
-                                            &download,
-                                            10,
-                                        );
-                                        if download.clicked() {
-                                            actions.push(Action::DownloadJdk(row.major));
-                                        }
-                                    }
-                                },
-                            );
-                        });
+                        let browse_temurin = ui
+                            .add_enabled(
+                                !scanning,
+                                egui::Button::new(RichText::new("Browse…").size(12.0))
+                                    .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text("Locate a Java executable manually (JDK bin\\java.exe)");
+                        super::theme::hover_polish(ui, "hub-browse-temurin", &browse_temurin, 10);
+                        if browse_temurin.clicked() {
+                            actions.push(Action::BrowseTemurin);
+                        }
                     });
-                ui.add_space(CARD_GAP);
-            }
+                });
+                ui.add_space(8.0);
 
-            if !state.runtimes.error.is_empty() {
-                ui.colored_label(ui.visuals().error_fg_color, &state.runtimes.error);
-            }
+                for row in state.runtimes.rows.iter() {
+                    // A missing workspace JDK may still be satisfied by a
+                    // system-wide install of the same major (e.g. Temurin 21 under
+                    // Program Files). Prefer a Temurin system install over other
+                    // vendors when several match.
+                    let system_rt = state
+                        .runtimes
+                        .detected
+                        .iter()
+                        .filter(|r| {
+                            r.major == row.major
+                                && (!has_ws || !r.java_exe.starts_with(&managed_root))
+                        })
+                        .max_by_key(|r| (java::is_temurin(r, &managed_root), r.java_exe.clone()))
+                        .cloned();
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(CARD_PAD))
+                        .show(ui, |ui| {
+                            ui.set_width(card_inner_width(card_w));
+                            ui.horizontal(|ui| {
+                                Frame::new()
+                                    .fill(WELL)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("J{}", row.major))
+                                                .size(15.0)
+                                                .strong()
+                                                .color(TEAL),
+                                        );
+                                    });
+                                ui.add_space(10.0);
+
+                                // Left column: title + inline status pill, then the
+                                // resolved java path, given the width the action
+                                // column leaves free.
+                                // 68 Cancel + 8 + 186 progress cluster, fixed.
+                                let busy_here = state.runtimes.busy_major == Some(row.major);
+                                let status = if row.installed {
+                                    (
+                                        format!("✓ Installed • {}", bytes_label(row.bytes)),
+                                        EMERALD,
+                                        Color32::from_rgb(6, 46, 34),
+                                        Color32::from_rgb(16, 110, 78),
+                                    )
+                                } else if busy_here {
+                                    ("Downloading…".to_string(), TEAL, WELL, CARD_BORDER)
+                                } else if system_rt.is_some() {
+                                    ("Installed on system".to_string(), TEAL, WELL, CARD_BORDER)
+                                } else {
+                                    ("Not Installed".to_string(), TEXT_MUTED, WELL, CARD_BORDER)
+                                };
+                                let action_width = 270.0;
+                                let text_width =
+                                    (ui.available_width() - action_width - 8.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(text_width, 40.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Eclipse Temurin {}",
+                                                    row.major
+                                                ))
+                                                .size(14.0)
+                                                .strong()
+                                                .color(TEXT),
+                                            );
+                                            ui.add_space(8.0);
+                                            pill(ui, &status.0, status.1, status.2, status.3);
+                                        });
+                                        let resolved_exe = row
+                                            .java_exe
+                                            .clone()
+                                            .or_else(|| {
+                                                system_rt.as_ref().map(|r| r.java_exe.clone())
+                                            })
+                                            .unwrap_or_else(|| {
+                                                state
+                                                    .workspace
+                                                    .runtimes_dir()
+                                                    .join(format!("jdk-{}/bin/java", row.major))
+                                            });
+                                        let hint = win_path(&resolved_exe.display().to_string());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(hint).size(11.0).color(TEXT_DIM),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+
+                                // Right-hand action column: only actions live here.
+                                // While downloading, Cancel + the progress cluster
+                                // replace the single action button in place.
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if busy_here {
+                                            // Fixed-width Cancel so the whole
+                                            // progress cluster never shifts.
+                                            let cancel = ui.add_sized(
+                                                [68.0, 26.0],
+                                                egui::Button::new(
+                                                    RichText::new("Cancel").size(12.0).color(TEXT),
+                                                )
+                                                .fill(CARD_HOVER)
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgb(127, 29, 29),
+                                                ))
+                                                .corner_radius(CornerRadius::same(10)),
+                                            );
+                                            super::theme::hover_polish(
+                                                ui,
+                                                ("hub-jdk-cancel", row.major),
+                                                &cancel,
+                                                10,
+                                            );
+                                            if cancel.clicked() {
+                                                actions.push(Action::CancelJdk(row.major));
+                                            }
+                                            ui.add_space(8.0);
+                                            let (done, total) = state.runtimes.progress;
+                                            let fraction = match total {
+                                                Some(t) if t > 0 => {
+                                                    (done as f32 / t as f32).clamp(0.0, 1.0)
+                                                }
+                                                _ => 0.0,
+                                            };
+                                            let shown = super::theme::anim_f32(
+                                                ui,
+                                                ("hub-temurin-bar", row.major),
+                                                fraction,
+                                                super::theme::ANIM_SLIDE,
+                                            );
+                                            let pct = (fraction * 100.0).round() as u32;
+                                            let readout = match total {
+                                                Some(t) => format!(
+                                                    "{}%  ·  {} MB / {} MB",
+                                                    pct,
+                                                    done >> 20,
+                                                    t >> 20
+                                                ),
+                                                None => format!("{} MB", done >> 20),
+                                            };
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(186.0, 30.0),
+                                                egui::Layout::top_down(egui::Align::Max),
+                                                |ui| {
+                                                    ui.set_width(186.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(readout)
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(TEXT_MUTED),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    let (bar_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(186.0, 9.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let painter = ui.painter();
+                                                    painter.rect_filled(
+                                                        bar_rect,
+                                                        CornerRadius::same(5),
+                                                        WELL,
+                                                    );
+                                                    let fill_w =
+                                                        bar_rect.width() * shown.clamp(0.0, 1.0);
+                                                    if fill_w > 0.0 {
+                                                        painter.rect_filled(
+                                                            egui::Rect::from_min_size(
+                                                                bar_rect.min,
+                                                                egui::vec2(
+                                                                    fill_w,
+                                                                    bar_rect.height(),
+                                                                ),
+                                                            ),
+                                                            CornerRadius::same(5),
+                                                            TEAL,
+                                                        );
+                                                    }
+                                                    painter.rect_stroke(
+                                                        bar_rect,
+                                                        CornerRadius::same(5),
+                                                        Stroke::new(1.0, CARD_BORDER),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                },
+                                            );
+                                            // Keep the pulse animating while
+                                            // the download runs.
+                                            ui.ctx().request_repaint_after(
+                                                std::time::Duration::from_millis(16),
+                                            );
+                                        } else if row.installed {
+                                            let remove = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new("Remove").size(12.0),
+                                                )
+                                                .corner_radius(CornerRadius::same(10)),
+                                            );
+                                            super::theme::hover_polish(
+                                                ui,
+                                                ("hub-jdk-remove", row.major),
+                                                &remove,
+                                                10,
+                                            );
+                                            if remove.clicked() {
+                                                actions.push(Action::RemoveJdk(row.major));
+                                            }
+                                        } else if system_rt.is_some() {
+                                            // Satisfied by a system JDK: the inline
+                                            // badge carries the state, right side
+                                            // stays clean with no Download action.
+                                        } else {
+                                            let free = state.runtimes.busy_major.is_none();
+                                            let download = ui.add_enabled(
+                                                free,
+                                                egui::Button::new(
+                                                    RichText::new("Download Temurin")
+                                                        .size(12.0)
+                                                        .strong(),
+                                                )
+                                                .fill(TEAL)
+                                                .corner_radius(CornerRadius::same(10)),
+                                            );
+                                            super::theme::hover_polish(
+                                                ui,
+                                                ("hub-jdk-download", row.major),
+                                                &download,
+                                                10,
+                                            );
+                                            if download.clicked() {
+                                                actions.push(Action::DownloadJdk(row.major));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(CARD_GAP);
+                }
+
+                if !state.runtimes.error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &state.runtimes.error);
+                }
             });
         });
     actions
@@ -3935,6 +5268,12 @@ pub fn runtimes(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
 // Playit Tunnels
 // ---------------------------------------------------------------------------
 
+const PLAYIT_AGENT_DOWNLOAD_URL: &str =
+    "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64.exe";
+const PLAYIT_TUNNELS_URL: &str = "https://playit.gg/account/tunnels";
+/// How long a tunnel Copy button shows its "Copied" confirmation.
+const TUNNEL_COPY_FEEDBACK: std::time::Duration = std::time::Duration::from_millis(1600);
+
 /// The shared playit agent and one row per server's tunnel.
 pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
     let mut actions = Vec::new();
@@ -3943,16 +5282,65 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             pane_column(ui, |ui| {
-            pane_title(ui, HubTab::Tunnels);
-            let card_w = ui.available_width();
+                pane_title(ui, HubTab::Tunnels);
+                let card_w = ui.available_width();
 
-            // Bounded 32px status row, same rhythm as the other panes'
-            // header toolbars: status pill left, Refresh right.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    if state.playit_installed {
+                agent_status_card(ui, card_w, state, &mut actions);
+                ui.add_space(CARD_GAP);
+
+                // A card already publishing a tunnel hostname proves the link
+                // across sessions; `playit.linked` keeps the confirmation up
+                // while the agent reports the link directly.
+                let tunnel_published = state.cards.iter().any(|c| !c.tunnel.is_empty());
+                let linked = state.playit.linked || tunnel_published;
+                playit_setup_section(ui, card_w, state, linked, tunnel_published, &mut actions);
+                published_tunnels(ui, card_w, state, &mut actions);
+            });
+        });
+    actions
+}
+
+/// Compact Playit agent card: the resolved binary path, health badge, the
+/// single next required step as a teal primary button, and quiet maintenance
+/// actions.
+fn agent_status_card(ui: &mut egui::Ui, width: f32, state: &HubState, actions: &mut Vec<Action>) {
+    let installed = state.playit_installed;
+    let linked = state.playit.linked || state.cards.iter().any(|c| !c.tunnel.is_empty());
+    let tools_dir = win_path(&state.workspace.tools_dir().display().to_string());
+    let agent_path = win_path(
+        &state
+            .workspace
+            .tools_dir()
+            .join("playit.exe")
+            .display()
+            .to_string(),
+    );
+
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PAD))
+        .show(ui, |ui| {
+            ui.set_width(card_inner_width(width));
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Agent Status")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if hub_refresh_button(ui, "hub-tunnels-refresh", "Refresh", !state.refreshing)
+                        .on_hover_text("Re-check the playit agent and tunnels")
+                        .clicked()
+                    {
+                        actions.push(Action::Refresh);
+                    }
+                    super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
+                    if installed {
                         pill(
                             ui,
                             "● Agent Ready",
@@ -3963,208 +5351,70 @@ pub fn tunnels(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     } else {
                         pill(ui, "Agent not installed", TEXT_MUTED, WELL, CARD_BORDER);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if hub_refresh_button(
-                            ui,
-                            "hub-tunnels-refresh",
-                            "Refresh",
-                            !state.refreshing,
-                        )
-                        .on_hover_text("Re-check the playit agent and tunnels")
-                        .clicked()
-                        {
-                            actions.push(Action::Refresh);
-                        }
-                        super::theme::refresh_indicator(ui, state.refreshing, "Refreshing…");
-                    });
-                },
-            );
-            ui.add_space(CARD_GAP);
-
-            // Until the agent is in tools/ *and* the account is linked, a
-            // guided 3-step card replaces the bare "drop it in tools/"
-            // guesswork. A card already publishing a tunnel hostname proves
-            // the link across sessions; `playit.linked` keeps the card up
-            // through its own "✓ Agent Linked & Connected" confirmation.
-            let linked = state.playit.linked || state.cards.iter().any(|c| !c.tunnel.is_empty());
-            if !state.playit_installed || !linked || state.playit.linked {
-                playit_setup_card(ui, card_w, state, &mut actions);
-            }
-
-            for card in &state.cards {
-                Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(CARD_PAD))
-                    .show(ui, |ui| {
-                        ui.set_width(card_inner_width(card_w));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            icons::tile(ui, &card.icon, 30.0);
-                            ui.add_space(2.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&card.name).size(14.0).strong().color(TEXT));
-                                let endpoint = if card.tunnel.is_empty() {
-                                    format!("localhost:{}", card.port)
-                                } else {
-                                    format!("{} → localhost:{}", card.tunnel, card.port)
-                                };
-                                ui.label(RichText::new(endpoint).size(11.5).color(TEXT_DIM));
-                            });
-                            ui.add_space(12.0);
-                            let live = card.online() && !card.tunnel.is_empty();
-                            if live {
-                                pill_dot(
-                                    ui,
-                                    "Tunnel Active",
-                                    EMERALD,
-                                    Color32::from_rgb(6, 46, 34),
-                                    Color32::from_rgb(16, 110, 78),
-                                    matches!(
-                                        card.state,
-                                        ServerState::Starting | ServerState::Online
-                                    ),
-                                );
-                            } else {
-                                pill(ui, "○ Standby", TEXT_MUTED, WELL, CARD_BORDER);
-                            }
-                            let copy = ui.add_enabled(
-                                !card.tunnel.is_empty(),
-                                egui::Button::new(RichText::new("Copy Address").size(11.5))
-                                    .corner_radius(CornerRadius::same(10)),
-                            );
-                            super::theme::hover_polish(ui, ("tunnel-copy", &card.slug), &copy, 10);
-                            if copy.clicked() {
-                                ui.ctx().copy_text(card.tunnel.clone());
-                            }
-                            let toggle = if card.playit {
-                                "Playit: on"
-                            } else {
-                                "Playit: off"
-                            };
-                            let playit = ui.add(
-                                egui::Button::new(RichText::new(toggle).size(11.5))
-                                    .corner_radius(CornerRadius::same(10)),
-                            );
-                            super::theme::hover_polish(ui, ("tunnel-playit", &card.slug), &playit, 10);
-                            if playit.clicked() {
-                                actions.push(Action::SetPlayit(card.slug.clone(), !card.playit));
-                            }
-                        });
-                    });
-                ui.add_space(CARD_GAP);
-            }
+                });
             });
-        });
-    actions
-}
-
-/// The guided 3-step Playit setup card: get `playit.exe`, link the account
-/// (one-click claim), then create the tunnel and paste the join address.
-fn playit_setup_card(
-    ui: &mut egui::Ui,
-    width: f32,
-    state: &mut HubState,
-    actions: &mut Vec<Action>,
-) {
-    let button = |ui: &mut egui::Ui, id: &'static str, text: &str, enabled: bool| {
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new(RichText::new(text).size(11.5))
-                .fill(CARD_HOVER)
-                .stroke(Stroke::new(1.0, CARD_BORDER))
-                .corner_radius(CornerRadius::same(8)),
-        );
-        let response = if enabled {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else {
-            response
-        };
-        super::theme::hover_polish(ui, ("playit-step", id), &response, 8);
-        response
-    };
-    section(ui, width, "Set up Playit.gg tunnels", |ui| {
-        // Step 1 — Get playit.exe (Windows x64)
-        ui.label(
-            RichText::new("Step 1 — Get playit.exe (Windows x64)")
-                .size(12.0)
-                .strong()
-                .color(TEXT),
-        );
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "Playit.gg lets friends join your server over the internet \
-                 without router port forwarding. Download the console agent \
-                 (playit.exe) below — not the Playit desktop app or the .msi \
-                 installer — then import it here.",
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&agent_path)
+                        .monospace()
+                        .size(11.0)
+                        .color(if installed { TEXT_MUTED } else { TEXT_DIM }),
+                )
+                .truncate(),
             )
-            .size(11.5)
-            .color(TEXT_MUTED),
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if button(ui, "download-agent", "Download playit Agent (exe)", true).clicked() {
-                actions.push(Action::OpenUrl(
-                    "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64.exe"
-                        .to_string(),
-                ));
-            }
-            if button(ui, "scan-import", "⟳ Scan & Import playit.exe", true).clicked() {
-                actions.push(Action::ScanImportPlayit);
-            }
-            if button(ui, "browse-agent", "Browse for playit.exe...", true).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("playit agent", &["exe"])
-                    .pick_file()
-                {
-                    actions.push(Action::ImportPlayit(path.display().to_string()));
+            .on_hover_text(if installed {
+                "The Playit agent binary in use"
+            } else {
+                "Where the Playit agent will live once imported"
+            });
+            ui.add_space(12.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // Exactly one primary action: whatever the setup needs next.
+                if !installed {
+                    if playit_primary_button(ui, "download-agent", "Download playit Agent (exe)")
+                        .on_hover_text("Get the console agent from GitHub")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenUrl(PLAYIT_AGENT_DOWNLOAD_URL.to_string()));
+                    }
+                } else if !linked {
+                    if playit_primary_button(ui, "link-account", "Link Playit Account")
+                        .on_hover_text("Claim this agent for your Playit.gg account")
+                        .clicked()
+                    {
+                        actions.push(Action::ClaimPlayit);
+                    }
                 }
-            }
-            if button(ui, "open-tools", "Open tools folder", true).clicked() {
-                let tools = win_path(&state.workspace.tools_dir().display().to_string());
-                actions.push(Action::RevealPath(tools));
-            }
-        });
-        if !state.playit.error.is_empty() {
-            ui.add_space(6.0);
-            error_box(ui, &state.playit.error);
-        }
+                if playit_secondary_button(ui, "open-tools", "Open tools folder")
+                    .on_hover_text("Show the folder that holds the shared agent")
+                    .clicked()
+                {
+                    actions.push(Action::RevealPath(tools_dir));
+                }
+                if playit_secondary_button(ui, "scan-import", "Scan & Import")
+                    .on_hover_text("Find playit.exe in Downloads and import it here")
+                    .clicked()
+                {
+                    actions.push(Action::ScanImportPlayit);
+                }
+                if playit_secondary_button(ui, "browse-agent", "Browse...")
+                    .on_hover_text("Pick a playit.exe from anywhere on disk")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("playit agent", &["exe"])
+                        .pick_file()
+                    {
+                        actions.push(Action::ImportPlayit(path.display().to_string()));
+                    }
+                }
+            });
 
-        ui.add_space(12.0);
-
-        // Step 2 — Link Your Playit Account (One-Click Claim)
-        ui.label(
-            RichText::new("Step 2 — Link Your Playit Account (One-Click Claim)")
-                .size(12.0)
-                .strong()
-                .color(TEXT),
-        );
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if button(
-                ui,
-                "link-account",
-                "Link Playit Account",
-                state.playit_installed,
-            )
-            .clicked()
-            {
-                actions.push(Action::ClaimPlayit);
-            }
-            if state.playit.linked {
-                pill(
-                    ui,
-                    "✓ Agent Linked & Connected",
-                    EMERALD,
-                    Color32::from_rgb(6, 46, 34),
-                    Color32::from_rgb(16, 110, 78),
-                );
-            } else if state.playit.claiming {
+            if state.playit.claiming {
+                ui.add_space(8.0);
                 pill(
                     ui,
                     "Waiting for browser claim...",
@@ -4174,47 +5424,641 @@ fn playit_setup_card(
                 );
             }
             if let Some(url) = state.playit.claim_url.clone() {
-                if button(ui, "open-claim", "Open Claim URL in Browser", true).clicked() {
-                    actions.push(Action::OpenUrl(url));
+                ui.add_space(8.0);
+                if playit_secondary_button(ui, "open-claim", "Open Claim URL in Browser").clicked()
+                {
+                    actions.push(Action::OpenUrl(url.clone()));
                 }
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(url).size(11.0).color(TEXT_DIM)).truncate());
+            }
+            if !state.playit.error.is_empty() {
+                ui.add_space(8.0);
+                error_box(ui, &state.playit.error);
             }
         });
-        if let Some(url) = &state.playit.claim_url {
-            ui.add_space(4.0);
-            ui.label(RichText::new(url).size(11.0).color(TEXT_DIM));
+}
+
+/// The teal primary button for the one next required setup step.
+fn playit_primary_button(ui: &mut egui::Ui, id: &'static str, text: &str) -> egui::Response {
+    let response = ui
+        .add(
+            egui::Button::new(RichText::new(text).size(11.5).strong())
+                .fill(TEAL)
+                .stroke(Stroke::new(1.0, TEAL.gamma_multiply(0.55)))
+                .corner_radius(CornerRadius::same(8)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    super::theme::hover_polish(ui, ("playit-primary", id), &response, 8);
+    response
+}
+
+/// Quiet outlined button for secondary Playit actions.
+fn playit_secondary_button(ui: &mut egui::Ui, id: &'static str, text: &str) -> egui::Response {
+    let response = ui
+        .add(
+            egui::Button::new(RichText::new(text).size(11.5).color(TEXT))
+                .fill(CARD_HOVER)
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(8)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    super::theme::hover_polish(ui, ("playit-secondary", id), &response, 8);
+    response
+}
+
+/// Circular step badge: an emerald checkmark once the step is done, its
+/// number outlined while it still needs doing, then the step title.
+fn step_heading(ui: &mut egui::Ui, number: &str, done: bool, title: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+        let center = rect.center();
+        if done {
+            ui.painter()
+                .circle_filled(center, 9.0, EMERALD.gamma_multiply(0.18));
+            ui.painter()
+                .circle_stroke(center, 8.5, Stroke::new(1.0, EMERALD.gamma_multiply(0.55)));
+            ui.painter().text(
+                center + egui::vec2(0.0, 0.5),
+                egui::Align2::CENTER_CENTER,
+                "✓",
+                egui::FontId::proportional(10.5),
+                Color32::from_rgb(110, 231, 183),
+            );
+        } else {
+            ui.painter()
+                .circle_stroke(center, 8.5, Stroke::new(1.0, CARD_BORDER_HOVER));
+            ui.painter().text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                number,
+                egui::FontId::proportional(9.5),
+                TEXT_MUTED,
+            );
         }
+        ui.label(RichText::new(title).size(12.0).strong().color(TEXT));
+    });
+}
 
-        ui.add_space(12.0);
-
-        // Step 3 — Create Tunnel & Paste Your Join Address
+/// One-line toggle for the collapsed setup card: chevron + label, with the
+/// completion summary pinned right. The whole row is the hit target.
+fn setup_section_header(ui: &mut egui::Ui, progress: f32, done_count: usize) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover_t = super::theme::anim_bool(
+        ui,
+        "playit-setup-header-hover",
+        response.hovered(),
+        super::theme::ANIM_HOVER,
+    );
+    if hover_t > 0.0 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            CARD_HOVER.gamma_multiply(hover_t),
+        );
+    }
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 6.0;
+    let (chev_rect, _) = row.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
+    super::theme::paint_chevron_right(row.painter(), chev_rect.center(), 4.0, TEXT_MUTED, progress);
+    row.label(
+        RichText::new("Setup & Reconfigure")
+            .size(13.0)
+            .strong()
+            .color(TEXT),
+    );
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.label(
-            RichText::new("Step 3 — Create Tunnel & Paste Your Join Address")
-                .size(12.0)
+            RichText::new(format!("{done_count} of 3 steps complete"))
+                .size(11.0)
+                .color(TEXT_DIM),
+        );
+    });
+    response
+}
+
+/// One row per workspace server: its local `127.0.0.1:<port>` address and the
+/// public `.ply.gg` / `.joinmc.link` address the agent publishes, with a
+/// one-click Copy button. An empty workspace gets the shared empty state.
+fn published_tunnels(
+    ui: &mut egui::Ui,
+    width: f32,
+    state: &mut HubState,
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Published Server Tunnels")
+                .size(13.0)
                 .strong()
                 .color(TEXT),
         );
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("In the Playit dashboard: Add Tunnel → Minecraft Java → 127.0.0.1:25565")
-                .size(11.5)
-                .color(TEXT_MUTED),
-        );
-        ui.add_space(8.0);
-        if button(ui, "open-tunnels-page", "Open Playit Tunnels Page", true).clicked() {
-            actions.push(Action::OpenUrl(
-                "https://playit.gg/account/tunnels".to_string(),
-            ));
+        if !state.cards.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let count = state.cards.len();
+                ui.label(
+                    RichText::new(format!(
+                        "{count} server{}",
+                        if count == 1 { "" } else { "s" }
+                    ))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+            });
         }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "Paste your .ply.gg / .joinmc.link address using the ✎ button \
-                 on your server's Overview page.",
-            )
-            .size(11.5)
-            .color(TEXT_DIM),
-        );
     });
+    ui.add_space(8.0);
+
+    if state.cards.is_empty() {
+        hub_empty_state(
+            ui,
+            width,
+            icons::NavIcon::Globe,
+            "No servers yet",
+            "Create or import a server and its public Playit.gg address \
+             will appear here.",
+        );
+        ui.add_space(CARD_GAP);
+        return;
+    }
+
+    let cards = state.cards.clone();
+    for card in &cards {
+        let now = std::time::Instant::now();
+        let copied = state
+            .tunnel_copied
+            .as_ref()
+            .is_some_and(|(slug, until)| slug == &card.slug && now < *until);
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(CARD_PAD))
+            .show(ui, |ui| {
+                let inner_w = card_inner_width(width);
+                ui.set_width(inner_w);
+                let full_controls_w = tunnel_badge_full_width(ui, card)
+                    + tunnel_controls_tail_width(ui, card, copied);
+                let info_comfort = 30.0 + 8.0 + 2.0 + 8.0 + 220.0;
+                let compact_badge = inner_w < info_comfort + full_controls_w + 12.0;
+                let badge_t = super::theme::anim_bool(
+                    ui,
+                    ("tunnel-badge-collapse", &card.slug),
+                    compact_badge,
+                    CARD_RESPONSIVE_ANIM,
+                );
+                let badge_w = lerp_f32(tunnel_badge_full_width(ui, card), 22.0, badge_t);
+                let controls_w = badge_w + tunnel_controls_tail_width(ui, card, copied);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    icons::tile(ui, &card.icon, 30.0);
+                    ui.add_space(2.0);
+                    let info_w = (inner_w - 30.0 - 8.0 - 2.0 - controls_w - 12.0).max(24.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(info_w, 40.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(info_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&card.name).size(14.0).strong().color(TEXT),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(2.0);
+                            tunnel_address_line(ui, card);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        tunnel_playit_button(ui, card, actions);
+                        tunnel_copy_button(ui, card, state, copied, now);
+                        tunnel_state_badge_animated(ui, card, badge_t, badge_w);
+                    });
+                });
+            });
+        ui.add_space(CARD_GAP);
+    }
+}
+
+fn tunnel_badge_full_width(ui: &egui::Ui, card: &Card) -> f32 {
+    let live = card.online() && !card.tunnel.is_empty();
+    let badge_text = if live { "Tunnel Active" } else { "○ Standby" };
+    super::sidebar::text_width(ui, badge_text, egui::FontId::proportional(10.5))
+        + 20.0
+        + if live { 12.0 } else { 0.0 }
+}
+
+fn tunnel_controls_tail_width(ui: &egui::Ui, card: &Card, copied: bool) -> f32 {
+    let playit_text = if card.playit {
+        "Playit: on"
+    } else {
+        "Playit: off"
+    };
+    let playit_w =
+        super::sidebar::text_width(ui, playit_text, egui::FontId::proportional(11.5)) + 20.0;
+    let copy_w = if copied { 78.0 } else { 74.0 };
+    playit_w + copy_w + 16.0
+}
+
+fn tunnel_address_line(ui: &mut egui::Ui, card: &Card) {
+    let font = egui::FontId::monospace(11.0);
+    let local = format!("127.0.0.1:{}", card.port);
+    let arrow = "→";
+    let gap = 6.0;
+    let avail = ui.available_width().max(0.0);
+    let arrow_w = super::sidebar::text_width(ui, arrow, egui::FontId::proportional(11.0));
+    let local_natural = super::sidebar::text_width(ui, &local, font.clone());
+    let local_fits_without_url = arrow_w + 2.0 * gap + 16.0;
+    if avail <= local_fits_without_url {
+        let label = ui.add_sized(
+            [avail.max(0.0), 16.0],
+            egui::Label::new(
+                RichText::new(local.clone())
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            )
+            .truncate(),
+        );
+        if local_natural > avail {
+            label.on_hover_text(local);
+        }
+        return;
+    }
+    let remaining = avail - arrow_w - 2.0 * gap;
+    let local_max = (remaining - 16.0).max(8.0);
+    let local_pref = (remaining * 0.58).max(20.0);
+    let local_w = local_natural.min(local_max).min(local_pref);
+    let url_avail = (remaining - local_w).max(0.0);
+    let local_truncated = local_natural > local_w + 0.5;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let local_label = ui.add_sized(
+            [local_w, 16.0],
+            egui::Label::new(
+                RichText::new(local.clone())
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            )
+            .truncate(),
+        );
+        if local_truncated {
+            local_label.on_hover_text(local);
+        }
+        ui.label(RichText::new(arrow).size(11.0).color(TEXT_DIM));
+        if card.tunnel.is_empty() {
+            let empty = "No public address configured";
+            let natural = super::sidebar::text_width(ui, empty, egui::FontId::proportional(11.0));
+            let w = (natural + 1.0).min(url_avail);
+            if w >= 8.0 {
+                ui.add_sized(
+                    [w, 16.0],
+                    egui::Label::new(RichText::new(empty).size(11.0).color(TEXT_DIM)).truncate(),
+                )
+                .on_hover_text(empty);
+            }
+        } else {
+            let url = card.tunnel.clone();
+            let url_natural = super::sidebar::text_width(ui, &url, font.clone());
+            let url_w = (url_natural + 1.0).min(url_avail);
+            if url_w >= 8.0 {
+                ui.add_sized(
+                    [url_w, 16.0],
+                    egui::Label::new(
+                        RichText::new(url.clone())
+                            .monospace()
+                            .size(11.0)
+                            .color(Color32::from_rgb(94, 234, 212)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(url);
+            }
+        }
+    });
+}
+
+fn tunnel_playit_button(ui: &mut egui::Ui, card: &Card, actions: &mut Vec<Action>) {
+    let toggle = if card.playit {
+        "Playit: on"
+    } else {
+        "Playit: off"
+    };
+    let playit = ui.add(
+        egui::Button::new(RichText::new(toggle).size(11.5))
+            .min_size(egui::vec2(0.0, 24.0))
+            .corner_radius(CornerRadius::same(10)),
+    );
+    let playit = playit.on_hover_text(if card.playit {
+        "Turn Playit off — stops publishing this server's public join address"
+    } else {
+        "Turn Playit on — publishes this server's public join address"
+    });
+    super::theme::hover_polish(ui, ("tunnel-playit", &card.slug), &playit, 10);
+    if playit.clicked() {
+        actions.push(Action::SetPlayit(card.slug.clone(), !card.playit));
+    }
+}
+
+fn tunnel_copy_button(
+    ui: &mut egui::Ui,
+    card: &Card,
+    state: &mut HubState,
+    copied: bool,
+    now: std::time::Instant,
+) {
+    if copied {
+        ui.add_enabled(
+            false,
+            egui::Button::new(
+                RichText::new("✓ Copied")
+                    .size(11.5)
+                    .strong()
+                    .color(Color32::from_rgb(110, 231, 183)),
+            )
+            .min_size(egui::vec2(74.0, 24.0))
+            .fill(Color32::from_rgb(6, 46, 34))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(16, 110, 78)))
+            .corner_radius(CornerRadius::same(10)),
+        );
+        if let Some((_, until)) = &state.tunnel_copied {
+            ui.ctx().request_repaint_after(*until - now);
+        }
+    } else {
+        let copy = ui
+            .add_enabled(
+                !card.tunnel.is_empty(),
+                egui::Button::new(RichText::new("Copy").size(11.5))
+                    .min_size(egui::vec2(74.0, 24.0))
+                    .corner_radius(CornerRadius::same(10)),
+            )
+            .on_hover_text(if card.tunnel.is_empty() {
+                "No public address configured yet"
+            } else {
+                "Copy the public join address"
+            });
+        super::theme::hover_polish(ui, ("tunnel-copy", &card.slug), &copy, 10);
+        if copy.clicked() {
+            ui.ctx().copy_text(card.tunnel.clone());
+            state.tunnel_copied = Some((card.slug.clone(), now + TUNNEL_COPY_FEEDBACK));
+        }
+    }
+}
+
+/// Status badge for the Published Server Tunnels row, animated between the
+/// full labelled pill and the compact dot-only pill. Width and label opacity
+/// glide with `compact_t`, keeping the dot anchored cleanly inside the pill.
+fn tunnel_state_badge_animated(ui: &mut egui::Ui, card: &Card, compact_t: f32, width: f32) {
+    let live = card.online() && !card.tunnel.is_empty();
+    let (fg, fill, border, label) = if live {
+        (
+            EMERALD,
+            Color32::from_rgb(6, 46, 34),
+            Color32::from_rgb(16, 110, 78),
+            "Tunnel Active",
+        )
+    } else {
+        (TEXT_MUTED, WELL, CARD_BORDER, "○ Standby")
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    if live {
+        let center = egui::pos2(
+            rect.left() + lerp_f32(14.0, 11.0, compact_t),
+            rect.center().y,
+        );
+        painter.circle_filled(center, lerp_f32(2.6, 3.0, compact_t), fg);
+        if compact_t < 0.999 {
+            let phase = ui.input(|i| i.time) * std::f64::consts::TAU / 2.2;
+            let breath = (0.5 + 0.5 * phase.sin()) as f32;
+            let ring_fade = 1.0 - compact_t;
+            painter.circle_stroke(
+                center,
+                4.6 + breath * 2.4,
+                Stroke::new(1.1, fg.gamma_multiply((0.34 - breath * 0.22) * ring_fade)),
+            );
+            if compact_t <= 0.001 {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        if compact_t < 0.999 {
+            let alpha = 1.0 - compact_t;
+            let galley = painter.layout_no_wrap(
+                label.to_string(),
+                egui::FontId::proportional(10.5),
+                fg.gamma_multiply(alpha),
+            );
+            let text_x = rect.left() + lerp_f32(22.0, 11.0, compact_t);
+            painter.galley(
+                egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg.gamma_multiply(alpha),
+            );
+        }
+    } else {
+        if compact_t < 0.999 {
+            let alpha = 1.0 - compact_t;
+            let galley = painter.layout_no_wrap(
+                label.to_string(),
+                egui::FontId::proportional(10.5),
+                fg.gamma_multiply(alpha),
+            );
+            let text_x = rect.left() + lerp_f32(10.0, 11.0, compact_t);
+            painter.galley(
+                egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg.gamma_multiply(alpha),
+            );
+        }
+        if compact_t > 0.001 {
+            let center = egui::pos2(rect.left() + 11.0, rect.center().y);
+            painter.circle_stroke(center, 2.5, Stroke::new(1.3, fg.gamma_multiply(compact_t)));
+        }
+    }
+    if compact_t > 0.5 {
+        response.on_hover_text(if live { "Tunnel Active" } else { "Standby" });
+    }
+}
+
+/// Painted status badge with a fixed 24px height, matching the height of the
+/// row's Copy / Playit buttons. Unlike a Frame it cannot stretch to the row's
+/// height, so it never turns into a tall oval beside the two-line server info.
+fn tunnel_status_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: Color32,
+    fill: Color32,
+    border: Color32,
+    live_dot: bool,
+) {
+    let font = egui::FontId::proportional(10.5);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let dot_w = if live_dot { 12.0 } else { 0.0 };
+    let size = egui::vec2(galley.size().x + dot_w + 20.0, 24.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let content_w = galley.size().x + dot_w;
+    let mut text_x = rect.center().x - content_w * 0.5;
+    if live_dot {
+        let center = egui::pos2(text_x + 4.0, rect.center().y);
+        painter.circle_filled(center, 2.6, fg);
+        let phase = ui.input(|i| i.time) * std::f64::consts::TAU / 2.2;
+        let breath = (0.5 + 0.5 * phase.sin()) as f32;
+        painter.circle_stroke(
+            center,
+            4.6 + breath * 2.4,
+            Stroke::new(1.1, fg.gamma_multiply(0.34 - breath * 0.22)),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+        text_x += dot_w;
+    }
+    painter.galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+/// The 3-step guided setup card. While the agent is missing it is the pane's
+/// main body; once `playit.exe` is ready it folds into a one-line
+/// "Setup & Reconfigure" header with per-step completion badges.
+fn playit_setup_section(
+    ui: &mut egui::Ui,
+    width: f32,
+    state: &mut HubState,
+    linked: bool,
+    tunnel_published: bool,
+    actions: &mut Vec<Action>,
+) {
+    let installed = state.playit_installed;
+    let mut expanded = !installed || state.playit.setup_open;
+    let done = [installed, linked, tunnel_published];
+    let done_count = done.iter().filter(|d| **d).count();
+
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PAD))
+        .show(ui, |ui| {
+            ui.set_width(card_inner_width(width));
+            let progress = super::theme::anim_bool(
+                ui,
+                "playit-setup-open",
+                expanded,
+                super::theme::ANIM_ACCORDION,
+            );
+
+            if installed {
+                if setup_section_header(ui, progress, done_count).clicked() {
+                    state.playit.setup_open = !expanded;
+                    expanded = !expanded;
+                }
+            } else {
+                ui.label(
+                    RichText::new("Set up Playit.gg tunnels")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+            }
+
+            super::theme::accordion(
+                ui,
+                "playit-setup-body",
+                expanded,
+                super::theme::ANIM_ACCORDION,
+                |ui| {
+                    ui.add_space(10.0);
+
+                    // Step 1 — Get playit.exe (Windows x64)
+                    step_heading(ui, "1", done[0], "Step 1 — Get playit.exe (Windows x64)");
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Playit.gg lets friends join your server over the internet \
+                             without router port forwarding. Download the console agent \
+                             (playit.exe) above — not the Playit desktop app or the .msi \
+                             installer — then import it here.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+
+                    // Step 2 — Link Your Playit Account (One-Click Claim)
+                    step_heading(
+                        ui,
+                        "2",
+                        done[1],
+                        "Step 2 — Link Your Playit Account (One-Click Claim)",
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Link Playit Account opens a browser page that claims this \
+                             agent for your Playit.gg account. Once claimed, it reconnects \
+                             automatically and can publish tunnels.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+
+                    // Step 3 — Create Tunnel & Paste Your Join Address
+                    step_heading(
+                        ui,
+                        "3",
+                        done[2],
+                        "Step 3 — Create Tunnel & Paste Your Join Address",
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "In the Playit dashboard: Add Tunnel → Minecraft Java → keep \
+                             the default local address (127.0.0.1:25565) and click \
+                             Continue. Then copy the public .ply.gg / .joinmc.link \
+                             address from the next step and paste it into your server's \
+                             Overview page.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    if playit_secondary_button(ui, "open-tunnels-page", "Open Playit Tunnels Page")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenUrl(PLAYIT_TUNNELS_URL.to_string()));
+                    }
+                },
+            );
+        });
+    ui.add_space(CARD_GAP);
 }
 
 // ---------------------------------------------------------------------------
@@ -4245,13 +6089,9 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let refresh = hub_refresh_button(
-                            ui,
-                            "hub-backups-refresh",
-                            "Refresh",
-                            !loading,
-                        )
-                        .on_hover_text("Re-walk every server's backup snapshots");
+                        let refresh =
+                            hub_refresh_button(ui, "hub-backups-refresh", "Refresh", !loading)
+                                .on_hover_text("Re-walk every server's backup snapshots");
                         if refresh.clicked() {
                             actions.push(Action::RescanBackups);
                         }
@@ -4295,13 +6135,13 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                             icons::NavIcon::SnapshotClock,
                             "No snapshots yet",
                             "World snapshots taken before version switches and \
-                             restores land here, one folder per server.",
+                         restores land here, one folder per server.",
                         );
                     }
                     return;
                 }
 
-                for row in &rows {
+                for row in rows.iter() {
                     Frame::new()
                         .fill(CARD)
                         .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -4327,9 +6167,7 @@ pub fn backups(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                             .inner_margin(Margin::symmetric(8, 2))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new(&row.id)
-                                                        .size(10.5)
-                                                        .color(TEAL),
+                                                    RichText::new(&row.id).size(10.5).color(TEAL),
                                                 );
                                             });
                                     });
@@ -4422,8 +6260,7 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                         // differs from the current root.
                         let changed = win_path(state.settings.root_edit.trim())
                             != win_path(&state.workspace.path.display().to_string());
-                        let can_move =
-                            changed && !state.settings.root_edit.trim().is_empty();
+                        let can_move = changed && !state.settings.root_edit.trim().is_empty();
                         let move_root = ui.add_enabled(
                             can_move,
                             egui::Button::new(RichText::new("Move Root").size(12.0).strong())
@@ -4453,9 +6290,7 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                 section(ui, card_w, "Free Edition Limits", |ui| {
                     let inner_w = ui.available_width();
                     let col_w = ((inner_w - 12.0) * 0.5).max(150.0);
-                    let row = |ui: &mut egui::Ui,
-                                   left: (&str, String),
-                                   right: (&str, String)| {
+                    let row = |ui: &mut egui::Ui, left: (&str, String), right: (&str, String)| {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             stat_tile(ui, col_w, left.0, &left.1);
@@ -4473,10 +6308,7 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                     ui.add_space(12.0);
                     row(
                         ui,
-                        (
-                            "Max players cap",
-                            format!("{}", limits.max_players_cap),
-                        ),
+                        ("Max players cap", format!("{}", limits.max_players_cap)),
                         (
                             "Remote servers",
                             if limits.allow_remote_servers {
@@ -4508,7 +6340,7 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                 egui::Label::new(
                                     RichText::new(
                                         "Allows switching between dashboards or managing multiple \
-                                         servers concurrently.",
+                                     servers concurrently.",
                                     )
                                     .size(11.5)
                                     .color(TEXT_MUTED),
@@ -4516,27 +6348,389 @@ pub fn settings(ui: &mut egui::Ui, state: &mut HubState) -> Vec<Action> {
                                 .wrap(),
                             );
                         });
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                // Static read-only badge (matching the Java
-                                // Runtimes status pills), not a toggle: keeping
-                                // servers alive while navigating is the product
-                                // invariant.
-                                pill(
-                                    ui,
-                                    "Always Active",
-                                    EMERALD,
-                                    Color32::from_rgb(6, 46, 34),
-                                    Color32::from_rgb(16, 110, 78),
-                                );
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Static read-only badge (matching the Java
+                            // Runtimes status pills), not a toggle: keeping
+                            // servers alive while navigating is the product
+                            // invariant.
+                            pill(
+                                ui,
+                                "Always Active",
+                                EMERALD,
+                                Color32::from_rgb(6, 46, 34),
+                                Color32::from_rgb(16, 110, 78),
+                            );
+                        });
                     });
                 });
+
+                let mut open_remove = false;
+                let mut open_delete = false;
+                danger_section(ui, card_w, "Danger Zone", |ui| {
+                    let count = state.usage.server_count;
+                    let plural = if count == 1 { "" } else { "s" };
+                    let used = state.usage.used_bytes;
+                    let path = win_path(&state.workspace.path.to_string_lossy());
+                    let running = state.cards.iter().any(|c| c.online());
+
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Removing or deleting this workspace affects every server \
+                                 inside its root folder.",
+                            )
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(WELL)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Active workspace root")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(TEXT_DIM),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&path).monospace().size(11.0).color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(
+                                    RichText::new(format!("{count} Server{plural}"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(TEXT),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{} on disk", bytes_label(used)))
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    if running {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Stop every running server in this workspace before \
+                                     removing or deleting it.",
+                                )
+                                .size(11.5)
+                                .strong()
+                                .color(AMBER),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(12.0);
+
+                    danger_option(
+                        ui,
+                        "Remove Workspace (Keep Files)",
+                        "Unlinks this workspace root from the registry. Server folders and \
+                         all files on disk stay untouched.",
+                        "Remove Workspace…",
+                        "hub-settings-remove-workspace",
+                        &mut open_remove,
+                    );
+                    ui.add_space(10.0);
+                    danger_option(
+                        ui,
+                        "Delete Workspace & Servers (Permanent)",
+                        "Permanently deletes the workspace root folder and every server \
+                         inside it from disk. This cannot be undone.",
+                        "Delete Workspace & Servers…",
+                        "hub-settings-delete-workspace",
+                        &mut open_delete,
+                    );
+                });
+
+                if open_remove || open_delete {
+                    state.settings.removal = Some(WorkspaceRemovalDialog {
+                        delete_files: open_delete,
+                        workspace_name: if state.workspace.name.is_empty() {
+                            "Workspace".to_string()
+                        } else {
+                            state.workspace.name.clone()
+                        },
+                        workspace_path: state.workspace.path.to_string_lossy().into_owned(),
+                        server_count: state.usage.server_count,
+                        used_bytes: state.usage.used_bytes,
+                        confirm: String::new(),
+                    });
+                }
             });
         });
+    workspace_removal_modal(ui.ctx(), state, &mut actions);
     actions
+}
+
+/// A red-tinted destructive-option row in the Danger Zone card.
+fn danger_option(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    button_label: &str,
+    id: &str,
+    clicked: &mut bool,
+) {
+    let red = Color32::from_rgb(248, 113, 113);
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0, red.gamma_multiply(0.28)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(12.5).strong().color(TEXT));
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(RichText::new(description).size(11.5).color(TEXT_MUTED)).wrap(),
+            );
+            ui.add_space(9.0);
+            let button = ui.add(
+                egui::Button::new(RichText::new(button_label).size(12.0).strong().color(TEXT))
+                    .fill(Color32::from_rgb(92, 30, 34))
+                    .stroke(Stroke::new(1.0, red.gamma_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(8)),
+            );
+            super::theme::hover_polish(ui, id, &button, 8);
+            if button.clicked() {
+                *clicked = true;
+            }
+        });
+}
+
+/// Danger Zone card frame: subtle red border and header accent on the dark
+/// card surface, sharing the same outer width as every other Settings card.
+fn danger_section(ui: &mut egui::Ui, width: f32, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let red = Color32::from_rgb(248, 113, 113);
+    Frame::new()
+        .fill(CARD.lerp_to_gamma(red, 0.035))
+        .stroke(Stroke::new(1.0, red.gamma_multiply(0.38)))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PAD))
+        .show(ui, |ui| {
+            ui.set_width(card_inner_width(width));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⚠").size(12.5).strong().color(red));
+                ui.label(
+                    RichText::new(title)
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::from_rgb(252, 165, 165)),
+                );
+            });
+            ui.add_space(10.0);
+            body(ui);
+        });
+    ui.add_space(CARD_GAP);
+}
+
+/// Confirmation modal for removing or permanently deleting the workspace.
+fn workspace_removal_modal(ctx: &egui::Context, state: &mut HubState, actions: &mut Vec<Action>) {
+    let Some(mut dialog) = state.settings.removal.take() else {
+        return;
+    };
+    let running = state.cards.iter().any(|c| c.online());
+    let folder = Path::new(&dialog.workspace_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| dialog.workspace_name.clone());
+    let typed_ok = !dialog.delete_files || {
+        let typed = dialog.confirm.trim();
+        !typed.is_empty()
+            && (typed.eq_ignore_ascii_case(&folder) || typed.eq_ignore_ascii_case("DELETE"))
+    };
+    let can_confirm = !running && typed_ok;
+
+    let mut confirmed = false;
+    let mut dismissed = false;
+    const WIDTH: f32 = 440.0;
+    let response = if super::theme::modal_backdrop(ctx) {
+        Some(
+            egui::Modal::new(egui::Id::unique("hub-workspace-removal"))
+                .backdrop_color(Color32::TRANSPARENT)
+                .frame(super::theme::modal_frame())
+                .show(ctx, |ui| {
+                    ui.set_width(WIDTH - 2.0 * super::theme::MODAL_PADDING as f32);
+                    let title = if dialog.delete_files {
+                        format!("Delete Workspace \"{}\"?", dialog.workspace_name)
+                    } else {
+                        format!("Remove Workspace \"{}\"?", dialog.workspace_name)
+                    };
+                    super::theme::modal_title(ui, &title);
+                    ui.add_space(8.0);
+                    let body = if dialog.delete_files {
+                        "This permanently deletes the workspace root folder and every \
+                         server inside it from disk. This cannot be undone."
+                    } else {
+                        "This unlinks the workspace root from the registry. Server folders \
+                         and all files on disk stay untouched."
+                    };
+                    super::theme::modal_body(ui, body);
+                    ui.add_space(14.0);
+
+                    let count = dialog.server_count;
+                    let plural = if count == 1 { "" } else { "s" };
+                    Frame::new()
+                        .fill(WELL)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Workspace root")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(TEXT_DIM),
+                            );
+                            ui.add_space(3.0);
+                            let path = win_path(&dialog.workspace_path);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(path).monospace().size(11.0).color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            if dialog.delete_files {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{count} server{plural} will be permanently deleted"
+                                    ))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{count} server{plural} will be unlinked (files stay on disk)"
+                                    ))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(TEXT),
+                                );
+                            }
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} on disk",
+                                    bytes_label(dialog.used_bytes)
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+
+                    if running {
+                        ui.add_space(12.0);
+                        Frame::new()
+                            .fill(Color32::from_rgb(42, 28, 22))
+                            .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Cannot continue while servers are running. \
+                                             Stop every running server in this workspace first.",
+                                        )
+                                        .size(11.5)
+                                        .strong()
+                                        .color(AMBER),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+
+                    if dialog.delete_files && !running {
+                        ui.add_space(12.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Type the workspace folder name \"{folder}\" or DELETE to confirm."
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.confirm)
+                                .hint_text(format!("{folder} or DELETE"))
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+
+                    let delete_files = dialog.delete_files;
+                    super::theme::modal_actions(ui, |ui| {
+                        let label = if delete_files {
+                            "Delete Workspace & Servers"
+                        } else {
+                            "Remove Workspace"
+                        };
+                        let kind = if delete_files {
+                            super::theme::ModalButtonKind::Danger
+                        } else {
+                            super::theme::ModalButtonKind::Primary
+                        };
+                        let confirm = super::theme::modal_button(
+                            ui,
+                            "hub-workspace-removal-ok",
+                            label,
+                            kind,
+                            can_confirm,
+                        );
+                        if confirm.clicked() {
+                            confirmed = true;
+                        }
+                        let cancel = super::theme::modal_button(
+                            ui,
+                            "hub-workspace-removal-cancel",
+                            "Cancel",
+                            super::theme::ModalButtonKind::Ghost,
+                            true,
+                        );
+                        if cancel.clicked() {
+                            dismissed = true;
+                        }
+                    });
+                }),
+        )
+    } else {
+        None
+    };
+
+    if confirmed {
+        actions.push(Action::RemoveWorkspace {
+            path: dialog.workspace_path.clone(),
+            delete_files: dialog.delete_files,
+        });
+    } else if !(dismissed || response.as_ref().is_some_and(|r| r.should_close())) {
+        state.settings.removal = Some(dialog);
+    }
 }
 
 /// One static stat tile in the Free Edition Limits 2×2 grid.
@@ -4599,10 +6793,7 @@ fn truncate_icon_filename(name: &str, max_stem: usize) -> String {
     if stem.chars().count() <= max_stem {
         return name.to_string();
     }
-    let kept: String = stem
-        .chars()
-        .take(max_stem.saturating_sub(1))
-        .collect();
+    let kept: String = stem.chars().take(max_stem.saturating_sub(1)).collect();
     format!("{kept}…{ext}")
 }
 
@@ -4614,34 +6805,9 @@ fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, fill: Color32, border: Color
         .corner_radius(CornerRadius::same(128))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            // truncate: pills appear in both row and column flows; never wrap.
-            ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(fg)).truncate());
-        });
-}
-
-/// [`pill`] with the leading status dot split out so the live pulse halo
-/// can breathe around it while the server runs or starts.
-fn pill_dot(
-    ui: &mut egui::Ui,
-    text: &str,
-    fg: Color32,
-    fill: Color32,
-    border: Color32,
-    active: bool,
-) {
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(128))
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let dot = ui.label(RichText::new("●").size(10.5).strong().color(fg));
-                super::theme::pulse_halo(ui, &dot, fg, active);
-                ui.add(
-                    egui::Label::new(RichText::new(text).size(10.5).strong().color(fg)).truncate(),
-                );
-            });
+            // Extend keeps a pill one line tall in any layout; truncate lets a
+            // narrow row squash it into a tall oval.
+            ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(fg)).extend());
         });
 }
 
@@ -4904,7 +7070,7 @@ mod tests {
     }
 
     #[test]
-    fn the_search_box_and_stats_pill_share_one_baseline() {
+    fn the_search_box_spans_full_width_with_refresh_below() {
         let ctx = egui::Context::default();
         let mut state = HubState::default();
         state.apply(snapshot(
@@ -4913,8 +7079,8 @@ mod tests {
         ));
 
         crate::gui::theme::apply(&ctx);
-        for width in [1100.0, 1440.0] {
-            let mut rects = None;
+        for width in [900.0, 1200.0, 1500.0] {
+            let mut search_rect = None;
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -4925,34 +7091,52 @@ mod tests {
                 },
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        rects = Some(filter_row(ui, &mut state));
+                        let mut actions = Vec::new();
+                        search_rect = Some(filter_row(ui, &mut state, &mut actions).rect);
                     });
                 },
             );
+            let search = search_rect.expect("the filter row renders");
+            assert!(
+                (search.height() - 36.0).abs() < 0.01,
+                "search box is 36px tall at {width}px window, got {}",
+                search.height()
+            );
+            assert!(
+                search.width() >= width - 80.0,
+                "search spans nearly the full pane at {width}px, got {}",
+                search.width()
+            );
+            let texts = painted_texts(&output);
+            let refresh = texts
+                .iter()
+                .find(|(_, _, t)| t.contains("Refresh"))
+                .expect("Refresh label");
+            assert!(
+                refresh.0.y > search.bottom(),
+                "Refresh sits below the search row at {width}px"
+            );
+            assert!(
+                refresh.0.x < width * 0.3,
+                "Refresh is left-aligned under the search box at {width}px"
+            );
+            let stats = texts
+                .iter()
+                .find(|(_, _, t)| t == "1 · 1 · 1 · 0")
+                .expect("compact stats pill label");
+            assert!(
+                (stats.0.y - refresh.0.y).abs() < 12.0,
+                "stats pill shares the Refresh row at {width}px"
+            );
+            assert!(
+                stats.0.x > width * 0.5,
+                "stats pill sits at the far right of the row at {width}px"
+            );
+            assert!(
+                texts.iter().any(|(_, _, t)| t == "◂"),
+                "collapsed pill shows the expand arrow at {width}px"
+            );
             output.drop_without_applying_deltas();
-
-            let (search, pill) = rects.expect("the filter row renders");
-            for (name, rect) in [("search box", search.rect), ("stats pill", pill.rect)] {
-                assert!(
-                    (rect.height() - 36.0).abs() < 0.01,
-                    "{name} is 36px tall at {width}px window, got {}",
-                    rect.height()
-                );
-            }
-            assert!(
-                (search.rect.width() - pill.rect.width()).abs() < 0.01,
-                "search and pill are the same width at {width}px window: {} vs {}",
-                search.rect.width(),
-                pill.rect.width()
-            );
-            assert!(
-                (search.rect.top() - pill.rect.top()).abs() < 0.01,
-                "shared top y at {width}px"
-            );
-            assert!(
-                (search.rect.bottom() - pill.rect.bottom()).abs() < 0.01,
-                "shared bottom y at {width}px"
-            );
         }
     }
 
@@ -4995,16 +7179,20 @@ mod tests {
     }
 
     /// The Tunnels pane guides a fresh install through all three Playit
-    /// setup steps instead of the bare "drop it in tools/" hint.
+    /// setup steps, leads with the download as the single primary action,
+    /// and shows the empty published-tunnels state.
     #[test]
     fn tunnels_show_the_guided_setup_card_with_every_step() {
         let ctx = egui::Context::default();
         crate::gui::theme::apply(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
-        let render = |state: &mut HubState| {
+        let mut at = 0.0f64;
+        let mut render = |state: &mut HubState| {
+            at += 0.5;
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    time: Some(at),
                     ..Default::default()
                 },
                 |ui| {
@@ -5025,26 +7213,40 @@ mod tests {
 
         let joined = render(&mut HubState::default());
         for expected in [
+            "Agent Status",
+            "Agent not installed",
+            "Download playit Agent (exe)",
+            "Open tools folder",
+            "Scan & Import",
+            "Browse...",
+            "Published Server Tunnels",
+            "No servers yet",
+            "Set up Playit.gg tunnels",
             "Step 1 — Get playit.exe (Windows x64)",
             "Playit.gg lets friends join your server over the internet",
             "not the Playit desktop app",
-            "Download playit Agent (exe)",
-            "⟳ Scan & Import playit.exe",
-            "Browse for playit.exe...",
             "Step 2 — Link Your Playit Account (One-Click Claim)",
-            "Link Playit Account",
             "Step 3 — Create Tunnel & Paste Your Join Address",
-            "Add Tunnel → Minecraft Java → 127.0.0.1:25565",
+            "keep the default local address (127.0.0.1:25565) and click Continue",
+            "paste it into your server's Overview page",
             "Open Playit Tunnels Page",
-            "✎ button",
         ] {
             assert!(
                 joined.contains(expected),
                 "missing {expected:?} in:\n{joined}"
             );
         }
+        assert!(
+            !joined.contains("<workspace>"),
+            "the pane blurb speaks human, not placeholder paths:\n{joined}"
+        );
+        assert!(
+            !joined.lines().any(|line| line == "Link Playit Account"),
+            "Link is not proposed before the agent exists:\n{joined}"
+        );
 
-        // Claim in flight: the live status and the claim link are up.
+        // Claim in flight: the agent card surfaces the live status and the
+        // claim link, while the steps fold into the reconfigurable header.
         let mut state = HubState {
             playit_installed: true,
             ..HubState::default()
@@ -5064,23 +7266,56 @@ mod tests {
             joined.contains("https://playit.gg/claim/AbC123"),
             "claim URL missing in:\n{joined}"
         );
+        assert!(
+            joined.lines().any(|line| line == "Link Playit Account"),
+            "linking is the single primary next action:\n{joined}"
+        );
+        assert!(
+            joined.contains("Setup & Reconfigure") && !joined.contains("Step 1 —"),
+            "the setup steps start collapsed once the agent is ready:\n{joined}"
+        );
+        assert!(
+            joined.contains("1 of 3 steps complete"),
+            "only Step 1 is complete:\n{joined}"
+        );
 
-        // Account linked: the confirmation stays visible.
+        // Expanding shows the emerald checkmark badge on Step 1 only.
+        state.playit.setup_open = true;
+        let joined = render(&mut state);
+        assert!(joined.contains("Step 1 — Get playit.exe (Windows x64)"));
+        assert_eq!(
+            joined.lines().filter(|line| *line == "✓").count(),
+            1,
+            "exactly Step 1 carries the completion check:\n{joined}"
+        );
+
+        // Account linked: the status stays in one place, so the extra linked
+        // pill is gone and the next-step button retires.
         state.playit.claiming = false;
         state.playit.linked = true;
         let joined = render(&mut state);
         assert!(
-            joined.contains("✓ Agent Linked & Connected"),
-            "linked pill missing in:\n{joined}"
+            !joined.contains("Agent Linked & Connected"),
+            "no duplicate linked badge below the buttons:\n{joined}"
+        );
+        assert!(
+            !joined.lines().any(|line| line == "Link Playit Account"),
+            "linking is done, so no primary step remains:\n{joined}"
+        );
+        assert!(
+            joined.contains("2 of 3 steps complete"),
+            "Steps 1 and 2 are complete:\n{joined}"
         );
     }
 
-    /// The setup card stands down once the agent is installed and a card
-    /// already publishes a tunnel hostname — the account is linked.
+    /// Once the agent is ready, the 3-step setup folds into a one-line
+    /// "Setup & Reconfigure" header that expands on click; the per-step
+    /// completion badges stay intact inside.
     #[test]
-    fn the_guided_setup_card_stands_down_once_linked() {
+    fn ready_agent_collapses_setup_into_setup_and_reconfigure() {
         let ctx = egui::Context::default();
         crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
         let mut state = state_with(vec![card(
             "alpha",
             "Alpha",
@@ -5089,48 +7324,301 @@ mod tests {
         )]);
         state.playit_installed = true;
         state.cards[0].tunnel = "cool-name.joinmc.link".to_string();
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1400.0, 900.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                ui.style_mut().interaction.selectable_labels = false;
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let _ = tunnels(ui, &mut state);
-                });
-            },
-        );
-        let texts = painted_texts(&output);
-        output.drop_without_applying_deltas();
-        let joined = texts
-            .iter()
-            .map(|(_, _, t)| t.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut at = 0.0f64;
+
+        let mut frame = |state: &mut HubState, events: Vec<egui::Event>| {
+            at += 0.5;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(at),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = tunnels(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let joined_of = |texts: &[(egui::Pos2, egui::Vec2, String)]| -> String {
+            texts
+                .iter()
+                .map(|(_, _, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let texts = frame(&mut state, Vec::new());
+        let joined = joined_of(&texts);
+        assert!(joined.contains("● Agent Ready"), "agent badge:\n{joined}");
         assert!(
-            !joined.contains("Step 1"),
-            "the card stands down once linked:\n{joined}"
+            joined.contains("Setup & Reconfigure"),
+            "the collapsed setup toggle is shown:\n{joined}"
         );
-        assert!(!joined.contains("Scan & Import playit.exe"));
+        assert!(
+            joined.contains("3 of 3 steps complete"),
+            "the summary reports every completed step:\n{joined}"
+        );
+        for hidden in ["Step 1 —", "Step 2 —", "Step 3 —"] {
+            assert!(
+                !joined.contains(hidden),
+                "the setup steps start collapsed ({hidden} painted):\n{joined}"
+            );
+        }
+        assert!(joined.contains("Published Server Tunnels"));
+        assert!(
+            joined.contains("127.0.0.1:25565"),
+            "local address shown:\n{joined}"
+        );
         assert!(
             joined.contains("cool-name.joinmc.link"),
-            "the per-server card still shows the tunnel:\n{joined}"
+            "the per-server row still shows the tunnel:\n{joined}"
+        );
+        assert!(joined.contains("Tunnel Active"));
+
+        // Clicking the header expands the steps again.
+        let (pos, size, _) = texts
+            .iter()
+            .find(|(_, _, t)| t == "Setup & Reconfigure")
+            .expect("setup header painted");
+        let at = *pos + *size * 0.5;
+        for events in [
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame(&mut state, events);
+        }
+        assert!(
+            state.playit.setup_open,
+            "clicking the header expands the setup"
+        );
+        let joined = joined_of(&frame(&mut state, Vec::new()));
+        assert!(joined.contains("Step 1 — Get playit.exe (Windows x64)"));
+        assert!(joined.contains("Step 2 — Link Your Playit Account (One-Click Claim)"));
+        assert!(joined.contains("Step 3 — Create Tunnel & Paste Your Join Address"));
+        assert_eq!(
+            joined.lines().filter(|line| *line == "✓").count(),
+            3,
+            "every finished step carries a check badge:\n{joined}"
         );
     }
 
-    /// The setup buttons commit exactly the actions the app wires to the
-    /// worker (import, claim) and the browser (download, tunnels, claim URL).
+    #[test]
+    fn playit_setup_accordion_slides_fades_and_rotates_the_chevron_both_ways() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.playit_installed = true;
+        state.cards[0].tunnel = "cool-name.joinmc.link".to_string();
+        let mut at = 0.0f64;
+        let mut frame = |state: &mut HubState, events: Vec<egui::Event>| -> egui::FullOutput {
+            at += 0.03;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(at),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = tunnels(ui, state);
+                    });
+                },
+            )
+        };
+        fn click_at<F>(state: &mut HubState, frame: &mut F, pos: egui::Pos2)
+        where
+            F: FnMut(&mut HubState, Vec<egui::Event>) -> egui::FullOutput,
+        {
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let output = frame(state, events);
+                output.drop_without_applying_deltas();
+            }
+        }
+
+        let closed = frame(&mut state, Vec::new());
+        let closed_texts = painted_texts(&closed);
+        let closed_y = y_of(&closed_texts, "Published Server Tunnels");
+        let closed_axis = chevron_axis(&closed).expect("collapsed chevron painted");
+        closed.drop_without_applying_deltas();
+        assert!(
+            closed_axis.x > 3.0 && closed_axis.y.abs() < 0.5,
+            "collapsed chevron points right: {closed_axis:?}"
+        );
+        let (hpos, hsize, _) = closed_texts
+            .iter()
+            .find(|(_, _, t)| t == "Setup & Reconfigure")
+            .expect("setup header painted")
+            .clone();
+        let header_center = hpos + hsize * 0.5;
+
+        click_at(&mut state, &mut frame, header_center);
+        assert!(state.playit.setup_open, "clicking the header expands");
+
+        let mut saw_mid_fade = false;
+        let mut mid_clip: Option<egui::Rect> = None;
+        let mut mid_published_y: Option<f32> = None;
+        let mut saw_mid_rotation = false;
+        let mut final_details: Option<(egui::Rect, f32)> = None;
+        let mut final_published_y = closed_y;
+        let mut final_axis = closed_axis;
+        let mut last_texts = Vec::new();
+        for _ in 0..15 {
+            let output = frame(&mut state, Vec::new());
+            let texts = painted_texts(&output);
+            let published_y = texts
+                .iter()
+                .find(|(_, _, t)| t == "Published Server Tunnels")
+                .map(|(p, _, _)| p.y);
+            if let Some((_, clip, alpha)) =
+                painted_text_details(&output, "Step 1 — Get playit.exe (Windows x64)")
+            {
+                if alpha > 0.0 && alpha < 0.999 {
+                    saw_mid_fade = true;
+                    mid_clip.get_or_insert(clip);
+                    if let Some(py) = published_y {
+                        if py > closed_y + 2.0 {
+                            mid_published_y.get_or_insert(py);
+                        }
+                    }
+                }
+                final_details = Some((clip, alpha));
+            }
+            if let Some(axis) = chevron_axis(&output) {
+                if axis.x > 0.5 && axis.y > 0.5 {
+                    saw_mid_rotation = true;
+                }
+                final_axis = axis;
+            }
+            if let Some(py) = published_y {
+                final_published_y = py;
+            }
+            last_texts = texts;
+            output.drop_without_applying_deltas();
+        }
+
+        assert!(saw_mid_fade, "expanding body fades in");
+        let (final_clip, final_alpha) =
+            final_details.expect("expanded setup body paints its steps");
+        assert!(
+            (final_alpha - 1.0).abs() < 0.01,
+            "expanded body reaches full opacity, got {final_alpha}"
+        );
+        let mid_clip = mid_clip.expect("mid-expand clip rect");
+        assert!(
+            mid_clip.height() < final_clip.height() - 20.0,
+            "body is clipped while sliding open ({}px vs {}px)",
+            mid_clip.height(),
+            final_clip.height()
+        );
+        let mid_y = mid_published_y.expect("sections below slide down");
+        assert!(
+            final_published_y > mid_y + 5.0,
+            "sections below move down as the body expands ({mid_y} → {final_published_y})"
+        );
+        assert!(saw_mid_rotation, "chevron rotates through a mid angle");
+        assert!(
+            final_axis.x.abs() < 0.5 && final_axis.y > 3.0,
+            "expanded chevron points down: {final_axis:?}"
+        );
+
+        let (hpos, hsize, _) = last_texts
+            .iter()
+            .find(|(_, _, t)| t == "Setup & Reconfigure")
+            .expect("setup header still painted")
+            .clone();
+        click_at(&mut state, &mut frame, hpos + hsize * 0.5);
+        assert!(!state.playit.setup_open, "second click collapses");
+
+        let mut closing_painted = false;
+        let mut closing_fade = false;
+        let mut gone = false;
+        let mut closing_axis = final_axis;
+        for _ in 0..20 {
+            let output = frame(&mut state, Vec::new());
+            let step = painted_text_details(&output, "Step 1 — Get playit.exe (Windows x64)");
+            if let Some((_, _, alpha)) = step {
+                closing_painted = true;
+                closing_fade |= alpha > 0.0 && alpha < 0.999;
+            }
+            if let Some(axis) = chevron_axis(&output) {
+                closing_axis = axis;
+            }
+            let gone_now = step.is_none();
+            output.drop_without_applying_deltas();
+            if gone_now {
+                gone = true;
+                break;
+            }
+        }
+        assert!(
+            closing_painted,
+            "closing body keeps painting while it shrinks"
+        );
+        assert!(closing_fade, "closing body fades out");
+        assert!(gone, "collapsed body unmounts after the animation");
+        assert!(
+            closing_axis.x > 3.0 && closing_axis.y.abs() < 0.5,
+            "chevron rotates back to pointing right: {closing_axis:?}"
+        );
+    }
+
+    /// The Agent Status actions commit exactly the actions the app wires to
+    /// the worker (import, claim, reveal) and the browser (download, tunnels).
     #[test]
     fn the_setup_buttons_commit_their_actions() {
         let ctx = egui::Context::default();
         crate::gui::theme::apply(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
-        let mut state = HubState {
-            playit_installed: true,
+        let workspace = Workspace {
+            name: "Default".to_string(),
+            path: PathBuf::from("C:/ws"),
+        };
+        let mut missing = HubState {
+            workspace: workspace.clone(),
             ..HubState::default()
         };
         let render = |state: &mut HubState| {
@@ -5195,31 +7683,236 @@ mod tests {
             pos + size * 0.5
         };
 
-        let texts = render(&mut state);
-        let out = click(&mut state, button_at(&texts, "⟳ Scan & Import playit.exe"));
-        assert_eq!(out, vec![Action::ScanImportPlayit], "scan button wiring");
-
-        let out = click(&mut state, button_at(&texts, "Link Playit Account"));
-        assert_eq!(out, vec![Action::ClaimPlayit], "claim button wiring");
-
-        let out = click(&mut state, button_at(&texts, "Download playit Agent (exe)"));
+        // Missing agent: Download is the primary next action; the utility
+        // actions and the tunnels page stay reachable.
+        let texts = render(&mut missing);
+        assert!(
+            !texts.iter().any(|(_, _, t)| t == "Link Playit Account"),
+            "Link is not offered before the agent exists"
+        );
+        let out = click(
+            &mut missing,
+            button_at(&texts, "Download playit Agent (exe)"),
+        );
         assert_eq!(
             out,
-            vec![Action::OpenUrl(
-                "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64.exe"
-                    .to_string()
-            )],
+            vec![Action::OpenUrl(PLAYIT_AGENT_DOWNLOAD_URL.to_string())],
             "console agent download wiring"
         );
 
-        let out = click(&mut state, button_at(&texts, "Open Playit Tunnels Page"));
+        let texts = render(&mut missing);
+        let out = click(&mut missing, button_at(&texts, "Scan & Import"));
+        assert_eq!(out, vec![Action::ScanImportPlayit], "scan button wiring");
+
+        let out = click(&mut missing, button_at(&texts, "Open tools folder"));
         assert_eq!(
             out,
-            vec![Action::OpenUrl(
-                "https://playit.gg/account/tunnels".to_string()
-            )],
+            vec![Action::RevealPath("C:\\ws\\tools".to_string())],
+            "tools folder wiring"
+        );
+
+        let out = click(&mut missing, button_at(&texts, "Open Playit Tunnels Page"));
+        assert_eq!(
+            out,
+            vec![Action::OpenUrl(PLAYIT_TUNNELS_URL.to_string())],
             "tunnels page wiring"
         );
+
+        // Agent ready, account not claimed yet: Link becomes the primary.
+        let mut ready = HubState {
+            playit_installed: true,
+            workspace,
+            ..HubState::default()
+        };
+        let texts = render(&mut ready);
+        assert!(
+            !texts
+                .iter()
+                .any(|(_, _, t)| t == "Download playit Agent (exe)"),
+            "the download step stands down once the agent is ready"
+        );
+        let out = click(&mut ready, button_at(&texts, "Link Playit Account"));
+        assert_eq!(out, vec![Action::ClaimPlayit], "claim button wiring");
+    }
+
+    /// The tunnel-row status badge is a fixed 24px pill that lines up with
+    /// the Copy / Playit buttons instead of stretching to the row height.
+    #[test]
+    fn standby_badge_stays_compact_and_aligned_in_tunnel_rows() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Offline,
+        )]);
+        state.playit_installed = true;
+        state.cards[0].playit = true;
+        state.cards[0].tunnel = "cool-name.joinmc.link".to_string();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = tunnels(ui, &mut state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        fn rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.rect),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut painted_rects = Vec::new();
+        for clipped in &output.shapes {
+            rects(&clipped.shape, &mut painted_rects);
+        }
+        output.drop_without_applying_deltas();
+
+        let center_of = |needle: &str| -> egui::Pos2 {
+            texts
+                .iter()
+                .find(|(_, _, t)| t == needle)
+                .map(|(pos, size, _)| *pos + *size * 0.5)
+                .unwrap_or_else(|| panic!("label not painted: {needle:?}"))
+        };
+        let badge_center = center_of("○ Standby");
+        let smallest_badge_rect = painted_rects
+            .iter()
+            .filter(|r| r.contains(badge_center))
+            .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
+            .expect("badge background painted");
+        assert!(
+            (22.0..=25.0).contains(&smallest_badge_rect.height()),
+            "badge stays compact, got {}px tall",
+            smallest_badge_rect.height()
+        );
+        for button in ["Copy", "Playit: on"] {
+            let dy = (center_of(button).y - badge_center.y).abs();
+            assert!(
+                dy <= 2.0,
+                "{button} and the badge share a baseline, off by {dy}px"
+            );
+        }
+    }
+
+    /// Each tunnel row's Copy button puts its public address on the clipboard;
+    /// Copy stays inert without a public address.
+    #[test]
+    fn tunnel_copy_controls_copy_the_right_address() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0));
+        let render = |state: &mut HubState, events: Vec<egui::Event>| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = tunnels(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let copied: Vec<String> = output
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            (texts, copied)
+        };
+        let copy_at = |state: &mut HubState, at: egui::Pos2| -> Vec<String> {
+            let mut copied = Vec::new();
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                copied.extend(render(state, events).1);
+            }
+            copied
+        };
+        let text_at = |texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str| -> egui::Pos2 {
+            let (pos, size) = texts
+                .iter()
+                .find(|(_, _, t)| t.as_str() == needle)
+                .map(|(p, s, _)| (*p, *s))
+                .unwrap_or_else(|| panic!("clickable label not painted: {needle:?}"));
+            pos + size * 0.5
+        };
+
+        // A published tunnel row's Copy button copies the public address.
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.playit_installed = true;
+        state.cards[0].tunnel = "cool-name.joinmc.link".to_string();
+        let (texts, _) = render(&mut state, Vec::new());
+        let copied = copy_at(&mut state, text_at(&texts, "Copy"));
+        assert_eq!(copied, vec!["cool-name.joinmc.link".to_string()]);
+
+        // The button confirms with a green ✓ Copied and stays inert while
+        // the confirmation is up.
+        let (texts, _) = render(&mut state, Vec::new());
+        assert!(
+            texts.iter().any(|(_, _, t)| t == "✓ Copied"),
+            "Copy button confirms with ✓ Copied"
+        );
+        assert!(!texts.iter().any(|(_, _, t)| t == "Copy"));
+        let copied = copy_at(&mut state, text_at(&texts, "✓ Copied"));
+        assert!(copied.is_empty(), "Copied button is inert during cooldown");
+
+        // Once the cooldown lapses it reverts to Copy.
+        state.tunnel_copied = Some((
+            "alpha".to_string(),
+            std::time::Instant::now() - std::time::Duration::from_millis(1),
+        ));
+        let (texts, _) = render(&mut state, Vec::new());
+        assert!(texts.iter().any(|(_, _, t)| t == "Copy"));
+        assert!(!texts.iter().any(|(_, _, t)| t == "✓ Copied"));
+
+        // No public address yet: Copy is present but stays inert.
+        state.tunnel_copied = None;
+        state.cards[0].tunnel.clear();
+        let (texts, _) = render(&mut state, Vec::new());
+        let copied = copy_at(&mut state, text_at(&texts, "Copy"));
+        assert!(copied.is_empty(), "disabled Copy must not copy anything");
     }
 
     #[test]
@@ -5276,8 +7969,9 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_card_body_focuses_without_opening_the_dashboard() {
+    fn clicking_the_card_body_does_nothing_and_open_dashboard_is_dedicated() {
         let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
         let mut state = HubState::default();
         state.apply(snapshot(
             vec![entry("alpha", "Alpha", ServerKind::Managed)],
@@ -5286,12 +7980,188 @@ mod tests {
         let card = state.cards[0].clone();
         let mut actions = Vec::new();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut at = 0.0f64;
 
         let frame = |ctx: &egui::Context,
                      state: &mut HubState,
                      actions: &mut Vec<Action>,
                      events: Vec<egui::Event>,
-                     pos: &mut egui::Pos2| {
+                     at: &mut f64,
+                     texts_out: &mut Vec<(egui::Pos2, egui::Vec2, String)>| {
+            *at += 0.5;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(*at),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        server_card(ui, &card, state, actions);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            *texts_out = texts;
+        };
+
+        let mut texts = Vec::new();
+        frame(
+            &ctx,
+            &mut state,
+            &mut actions,
+            Vec::new(),
+            &mut at,
+            &mut texts,
+        );
+        actions.clear();
+
+        // Clicking the card's empty body (the icon area) does nothing.
+        let empty = egui::pos2(screen.center().x - 400.0, 120.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(empty),
+                egui::Event::PointerButton {
+                    pos: empty,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: empty,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame(&ctx, &mut state, &mut actions, events, &mut at, &mut texts);
+        }
+        assert!(
+            actions.is_empty(),
+            "empty card space is inert, got {actions:?}"
+        );
+
+        // Open Dashboard remains the dedicated way into the dashboard.
+        let click_text = |ctx: &egui::Context,
+                          state: &mut HubState,
+                          actions: &mut Vec<Action>,
+                          at: &mut f64,
+                          texts: &mut Vec<(egui::Pos2, egui::Vec2, String)>,
+                          needle: &str| {
+            let (pos, size, _) = texts
+                .iter()
+                .find(|(_, _, t)| t == needle)
+                .unwrap_or_else(|| panic!("missing button label {needle:?}"))
+                .clone();
+            let click = pos + size * 0.5;
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                frame(ctx, state, actions, events, at, texts);
+            }
+        };
+        click_text(
+            &ctx,
+            &mut state,
+            &mut actions,
+            &mut at,
+            &mut texts,
+            "Open Dashboard",
+        );
+        assert_eq!(actions, vec![Action::Open("alpha".to_string())]);
+        assert_eq!(state.tab, HubTab::Projects);
+
+        // The ••• menu toggles on its own click.
+        actions.clear();
+        click_text(&ctx, &mut state, &mut actions, &mut at, &mut texts, "•••");
+        assert_eq!(state.card_menu.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn a_focused_snapshot_never_outlines_the_card_in_teal() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = HubState::default();
+        let mut snap = snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 1)],
+        );
+        snap.focused = Some("alpha".to_string());
+        state.apply(snap);
+        assert_eq!(state.focused.as_deref(), Some("alpha"));
+
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let card = state.cards[0].clone();
+                    server_card(ui, &card, &mut state, &mut Vec::new());
+                });
+            },
+        );
+        let styles = painted_rect_styles(&output);
+        output.drop_without_applying_deltas();
+
+        let (_, _, fill, _) = styles
+            .iter()
+            .find(|(r, rad, _, _)| *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5)
+            .cloned()
+            .expect("server card plate");
+        let (_, _, _, stroke) = styles
+            .iter()
+            .find(|(r, rad, _, stroke)| {
+                *rad == 14
+                    && (r.height() - CARD_HEIGHT).abs() < 0.5
+                    && stroke.color != Color32::TRANSPARENT
+            })
+            .cloned()
+            .expect("server card outline");
+        assert_eq!(fill, CARD, "resting card fill stays neutral");
+        assert_eq!(
+            stroke.color, CARD_BORDER,
+            "a focused snapshot must not paint a persistent teal outline"
+        );
+        assert_eq!(stroke.width, 1.0);
+    }
+
+    #[test]
+    fn card_hover_border_appears_and_clears_immediately() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Offline,
+        )]);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let card = state.cards[0].clone();
+        let mut render = |events: Vec<egui::Event>| -> Vec<(egui::Rect, u8, Color32, Stroke)> {
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -5299,83 +8169,185 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    // Same opt-out as `App::ui`: labels must not steal the
-                    // click from the card beneath them.
                     ui.style_mut().interaction.selectable_labels = false;
                     egui::CentralPanel::default().show(ui, |ui| {
-                        if *pos == egui::Pos2::ZERO {
-                            // Where the card lands: top-left of the panel.
-                            *pos = ui.cursor().min + egui::vec2(40.0, 96.0);
-                        }
-                        server_card(ui, &card, state, actions);
+                        server_card(ui, &card, &mut state, &mut Vec::new());
                     });
                 },
             );
+            let styles = painted_rect_styles(&output);
             output.drop_without_applying_deltas();
+            styles
+        };
+        let card_plate = |styles: &[(egui::Rect, u8, Color32, Stroke)]| {
+            styles
+                .iter()
+                .find(|(r, rad, _, _)| *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5)
+                .cloned()
+                .expect("server card plate")
+        };
+        let card_outline = |styles: &[(egui::Rect, u8, Color32, Stroke)]| {
+            styles
+                .iter()
+                .find(|(r, rad, _, stroke)| {
+                    *rad == 14
+                        && (r.height() - CARD_HEIGHT).abs() < 0.5
+                        && stroke.color != Color32::TRANSPARENT
+                })
+                .cloned()
+                .expect("server card outline")
         };
 
-        let mut pos = egui::Pos2::ZERO;
-        frame(&ctx, &mut state, &mut actions, Vec::new(), &mut pos);
-        actions.clear();
+        let initial = render(Vec::new());
+        let (rect, _, fill, _) = card_plate(&initial);
+        let (_, _, _, stroke) = card_outline(&initial);
+        assert_eq!(fill, CARD);
+        assert_eq!(stroke.color, CARD_BORDER);
 
-        // Pointer down on the card's empty body…
-        frame(
-            &ctx,
-            &mut state,
-            &mut actions,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            &mut pos,
-        );
-        // …and release: the click belongs to the card, not to a button.
-        frame(
-            &ctx,
-            &mut state,
-            &mut actions,
-            vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            &mut pos,
-        );
+        let inside = rect.min + egui::vec2(10.0, 10.0);
+        let hovered = render(vec![egui::Event::PointerMoved(inside)]);
+        let (_, _, fill, _) = card_plate(&hovered);
+        let (_, _, _, stroke) = card_outline(&hovered);
+        assert_eq!(fill, CARD_HOVER, "hovered card fill");
+        assert_eq!(stroke.color, CARD_BORDER_HOVER, "subtle hover border");
 
+        let outside = egui::pos2(screen.max.x - 4.0, screen.max.y - 4.0);
+        let cleared = render(vec![egui::Event::PointerMoved(outside)]);
+        let (_, _, fill, _) = card_plate(&cleared);
+        let (_, _, _, stroke) = card_outline(&cleared);
+        assert_eq!(fill, CARD, "hover fill clears when the cursor leaves");
         assert_eq!(
-            actions,
-            vec![Action::Focus("alpha".to_string())],
-            "the card body focuses the server"
-        );
-        assert_eq!(
-            state.tab,
-            HubTab::Projects,
-            "and never navigates away from the hub"
+            stroke.color, CARD_BORDER,
+            "hover border clears immediately when the cursor leaves"
         );
     }
 
     #[test]
-    fn the_focused_server_is_marked_on_its_card() {
-        let mut state = HubState::default();
-        let mut snap = snapshot(
-            vec![
-                entry("alpha", "Alpha", ServerKind::Managed),
-                entry("beta", "Beta", ServerKind::Linked),
-            ],
-            vec![],
-        );
-        snap.focused = Some("alpha".to_string());
-        state.apply(snap);
+    fn card_menu_is_compact_and_right_aligned_under_the_dots_button() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Offline,
+        )]);
+        state.card_menu = Some("alpha".to_string());
+        let card = state.cards[0].clone();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut at = 10.0f64;
+        let mut frame = || {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(at),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        server_card(ui, &card, &mut state, &mut Vec::new());
+                    });
+                },
+            );
+            at += 1.0;
+            let styles = painted_rect_styles(&output);
+            let rects = painted_rects(&output);
+            let texts = painted_texts(&output);
+            let lines = painted_line_segments(&output);
+            output.drop_without_applying_deltas();
+            (styles, rects, texts, lines)
+        };
+        // The first frame sizes the floating Area; it paints on the next pass.
+        let _ = frame();
+        let (styles, rects, texts, lines) = frame();
 
-        assert!(state.is_focused("alpha"), "the attached card is marked");
-        assert!(!state.is_focused("beta"));
-        assert!(!state.is_focused("ghost"), "unknown slugs never match");
+        let (card_rect, _, _, _) = styles
+            .iter()
+            .find(|(r, rad, _, _)| *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5)
+            .cloned()
+            .expect("card plate");
+        let (menu_rect, _, _, _menu_stroke) = styles
+            .iter()
+            .find(|(_, rad, _, stroke)| *rad == 12 && stroke.color == Color32::from_rgb(49, 64, 86))
+            .cloned()
+            .unwrap_or_else(|| panic!("card menu frame; styles: {styles:#?}; texts: {texts:#?}"));
+
+        let buttons: Vec<egui::Rect> = rects
+            .iter()
+            .filter(|(r, rad, fill)| {
+                *rad == 10 && (r.height() - 34.0).abs() < 0.5 && *fill != Color32::TRANSPARENT
+            })
+            .map(|(r, _, _)| *r)
+            .collect();
+        assert_eq!(buttons.len(), 2, "Open Dashboard + •••");
+        let menu_button = buttons
+            .iter()
+            .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .copied()
+            .expect("••• button");
+
+        assert!(
+            (170.0..=200.0).contains(&menu_rect.width()),
+            "menu stays compact, got {}px",
+            menu_rect.width()
+        );
+        assert!(
+            (menu_rect.width() - CARD_MENU_WIDTH).abs() <= 0.5,
+            "menu width matches the fit-to-content constant, got {}px",
+            menu_rect.width()
+        );
+        assert!(
+            (menu_rect.height() - 119.0).abs() <= 1.0,
+            "menu rows stay compact, got {}px tall",
+            menu_rect.height()
+        );
+        assert!(
+            (menu_rect.right() - menu_button.right()).abs() <= 0.5,
+            "menu right edge {} must be flush with ••• right edge {}",
+            menu_rect.right(),
+            menu_button.right()
+        );
+        assert!(
+            menu_rect.right() <= card_rect.right(),
+            "menu never spills past the card border"
+        );
+        assert!(
+            (menu_rect.top() - (menu_button.bottom() + 6.0)).abs() <= 0.5,
+            "menu hangs just below the ••• button"
+        );
+
+        let center_y = |label: &str| -> f32 {
+            texts
+                .iter()
+                .find(|(_, _, t)| t == label)
+                .map(|(p, s, _)| p.y + s.y * 0.5)
+                .unwrap_or_else(|| panic!("menu label painted: {label}"))
+        };
+        let copy_y = center_y("Copy Folder Path");
+        let unlink_y = center_y("Unlink Server");
+        let divider_y = lines
+            .iter()
+            .find_map(|points| {
+                let mid = egui::pos2(
+                    (points[0].x + points[1].x) * 0.5,
+                    (points[0].y + points[1].y) * 0.5,
+                );
+                ((points[0].y - points[1].y).abs() < 0.01 && menu_rect.contains(mid))
+                    .then_some(mid.y)
+            })
+            .expect("menu divider line");
+        let above = divider_y - copy_y;
+        let below = unlink_y - divider_y;
+        assert!(
+            (above - below).abs() <= 0.75,
+            "divider has consistent padding above/below ({above}px vs {below}px)"
+        );
+        assert!(
+            (unlink_y - copy_y - 33.0).abs() <= 1.0,
+            "tight rows around the divider, got {}px",
+            unlink_y - copy_y
+        );
     }
 
     #[test]
@@ -5422,6 +8394,237 @@ mod tests {
     }
 
     #[test]
+    fn workspace_popup_animates_open_and_closes_on_outside_click() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut state = HubState::default();
+        let mut snap = snapshot(vec![], vec![]);
+        snap.workspaces = vec![
+            Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws"),
+            },
+            Workspace {
+                name: "SMP".to_string(),
+                path: PathBuf::from("C:/ws/smp"),
+            },
+        ];
+        state.apply(snap);
+        let mut actions = Vec::new();
+        let mut at = 0.0f64;
+        let mut frame = |state: &mut HubState,
+                         actions: &mut Vec<Action>,
+                         events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            at += 0.03;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(at),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        header(ui, state, actions);
+                    });
+                },
+            )
+        };
+
+        let closed = frame(&mut state, &mut actions, Vec::new());
+        assert!(
+            painted_text_details(&closed, "WORKSPACES").is_none(),
+            "closed workspace menu paints nothing"
+        );
+        closed.drop_without_applying_deltas();
+
+        state.ws_menu_open = true;
+        let mut saw_scale = false;
+        let mut saw_fade = false;
+        let mut settled = false;
+        for _ in 0..20 {
+            let output = frame(&mut state, &mut actions, Vec::new());
+            if let Some((xf, _clip, alpha)) = painted_text_details(&output, "WORKSPACES") {
+                if xf.scaling > 0.92 && xf.scaling < 0.999 {
+                    saw_scale = true;
+                    saw_fade |= alpha > 0.0 && alpha < 0.999;
+                }
+                if xf == egui::emath::TSTransform::IDENTITY && (alpha - 1.0).abs() < 0.01 {
+                    settled = true;
+                    output.drop_without_applying_deltas();
+                    break;
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(saw_scale, "workspace popup grows from 0.92→1.0");
+        assert!(saw_fade, "workspace popup fades in");
+        assert!(settled, "workspace popup settles at full size");
+
+        let away = egui::pos2(20.0, 820.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(away),
+                egui::Event::PointerButton {
+                    pos: away,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: away,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let output = frame(&mut state, &mut actions, events);
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            !state.ws_menu_open,
+            "outside click closes the workspace menu"
+        );
+
+        let mut still_painted = false;
+        let mut saw_shrink = false;
+        let mut saw_fade_out = false;
+        let mut unmounted = false;
+        for _ in 0..20 {
+            let output = frame(&mut state, &mut actions, Vec::new());
+            match painted_text_details(&output, "WORKSPACES") {
+                Some((xf, _clip, alpha)) => {
+                    still_painted = true;
+                    if xf.scaling > 0.91 && xf.scaling < 0.999 {
+                        saw_shrink = true;
+                        saw_fade_out |= alpha > 0.0 && alpha < 0.999;
+                    }
+                }
+                None => {
+                    unmounted = true;
+                    output.drop_without_applying_deltas();
+                    break;
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(still_painted, "closing popup paints while shrinking back");
+        assert!(saw_shrink, "closing popup scales back toward 0.92");
+        assert!(saw_fade_out, "closing popup fades out");
+        assert!(unmounted, "closing popup unmounts after the animation");
+    }
+
+    #[test]
+    fn workspace_popup_is_compact_and_right_aligned_under_the_button() {
+        for width in [1400.0f32, 900.0] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::apply(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+            let mut state = HubState::default();
+            let mut snap = snapshot(vec![], vec![]);
+            snap.workspaces = vec![
+                Workspace {
+                    name: "Default".to_string(),
+                    path: PathBuf::from("C:/ws"),
+                },
+                Workspace {
+                    name: "SMP".to_string(),
+                    path: PathBuf::from("C:/ws/smp"),
+                },
+            ];
+            state.apply(snap);
+            state.ws_menu_open = true;
+            let mut actions = Vec::new();
+            let mut at = 0.0f64;
+            let render = |state: &mut HubState,
+                          actions: &mut Vec<Action>,
+                          at: &mut f64|
+             -> (
+                Vec<(egui::Rect, u8, Color32, egui::Stroke)>,
+                Vec<(egui::Pos2, egui::Vec2, String)>,
+            ) {
+                *at += 1.0;
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(*at),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            header(ui, state, actions);
+                        });
+                    },
+                );
+                let styles = painted_rect_styles(&output);
+                let texts = painted_texts(&output);
+                output.drop_without_applying_deltas();
+                (styles, texts)
+            };
+            // The first frame sizes the floating Area; it paints on the next.
+            let _ = render(&mut state, &mut actions, &mut at);
+            let (styles, texts) = render(&mut state, &mut actions, &mut at);
+
+            let (tpos, tsize, _) = texts
+                .iter()
+                .find(|(_, _, t)| t.contains("Workspace: Default"))
+                .expect("workspace trigger label painted")
+                .clone();
+            let trigger_center = tpos + tsize * 0.5;
+            let (button, _, _, _) = styles
+                .iter()
+                .find(|(r, rad, _, _)| *rad == 10 && r.contains(trigger_center))
+                .cloned()
+                .expect("workspace trigger button");
+            let (menu, _, _, _) = styles
+                .iter()
+                .find(|(_, rad, _, stroke)| {
+                    *rad == 12 && stroke.color == Color32::from_rgb(49, 64, 86)
+                })
+                .cloned()
+                .expect("workspace popup frame");
+
+            assert!(
+                (280.0..=320.0).contains(&menu.width())
+                    && (menu.width() - WORKSPACE_MENU_WIDTH).abs() <= 0.75,
+                "popup stays compact at {width}px window, got {}px",
+                menu.width()
+            );
+            assert!(
+                (menu.right() - button.right()).abs() <= 0.75,
+                "popup right edge {} is flush with trigger right edge {}",
+                menu.right(),
+                button.right()
+            );
+            assert!(
+                (menu.top() - (button.bottom() + 6.0)).abs() <= 0.75,
+                "popup hangs just below the trigger"
+            );
+            assert!(
+                menu.left() >= screen.left() && menu.right() <= screen.right(),
+                "popup stays inside the window at {width}px: {menu:?}"
+            );
+
+            for label in ["New workspace name", "Create"] {
+                let (pos, size, _) = texts
+                    .iter()
+                    .find(|(_, _, t)| t == label)
+                    .unwrap_or_else(|| panic!("{label:?} missing from create row"));
+                let text_rect = egui::Rect::from_min_size(*pos, *size);
+                assert!(
+                    menu.contains_rect(text_rect),
+                    "{label:?} stays inside the compact popup ({text_rect:?} in {menu:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_sidebar_and_every_pane_render_headless() {
         let ctx = egui::Context::default();
         let mut state = HubState::default();
@@ -5436,7 +8639,12 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let mut action = None;
                     egui::Panel::left("rail").show(ui, |ui| {
-                        action = sidebar(ui, &mut state, 1);
+                        action = sidebar(
+                            ui,
+                            &mut state,
+                            1,
+                            crate::gui::sidebar::SidebarLayout::full(),
+                        );
                     });
                     assert!(action.is_none(), "no click → no action");
                     match tab {
@@ -5485,7 +8693,7 @@ mod tests {
                 |ui| {
                     ui.style_mut().interaction.selectable_labels = false;
                     egui::CentralPanel::default().show(ui, |ui| {
-                        action = sidebar(ui, state, 0);
+                        action = sidebar(ui, state, 0, crate::gui::sidebar::SidebarLayout::full());
                     });
                 },
             );
@@ -5657,42 +8865,976 @@ mod tests {
             out
         };
 
-        // Empty workspace: find where the header's add-server affordances
-        // actually live by clicking across the header band.
-        let mut create_at = None;
-        let mut import_at = None;
-        'scan: for y in [16.0f32, 24.0, 32.0, 40.0, 48.0] {
-            for x in (850..=1390).step_by(10) {
-                let pos = egui::pos2(x as f32, y);
-                match click(&ctx, &mut state, &mut actions, pos).as_slice() {
-                    [Action::OpenCreate] => create_at = Some(pos),
-                    [Action::OpenImport] => import_at = Some(pos),
-                    _ => {}
-                }
-                // A stray hit on the workspace switcher must not shift the
-                // popup into later scan frames.
-                state.ws_menu_open = false;
-                if create_at.is_some() && import_at.is_some() {
-                    break 'scan;
-                }
-            }
-        }
-        let create_at = create_at.expect("+ Create Server is clickable below the cap");
-        let import_at = import_at.expect("Import Existing Folder… is clickable below the cap");
+        // Empty workspace: the centered empty-state card owns both buttons.
+        let label_centers = |ctx: &egui::Context,
+                             state: &mut HubState,
+                             actions: &mut Vec<Action>|
+         -> Vec<(egui::Pos2, String)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        *actions = projects(ui, state);
+                    });
+                },
+            );
+            let found = painted_texts(&output)
+                .into_iter()
+                .map(|(p, s, t)| (p + s * 0.5, t))
+                .collect();
+            output.drop_without_applying_deltas();
+            found
+        };
+        let labels = label_centers(&ctx, &mut state, &mut actions);
+        let create_at = labels
+            .iter()
+            .find(|(_, t)| t == "+ Create Server")
+            .map(|(p, _)| *p)
+            .expect("+ Create Server is clickable below the cap");
+        let import_at = labels
+            .iter()
+            .find(|(_, t)| t == "Import Existing Folder…")
+            .map(|(p, _)| *p)
+            .expect("Import Existing Folder… is clickable below the cap");
+        assert_eq!(
+            click(&ctx, &mut state, &mut actions, create_at),
+            vec![Action::OpenCreate]
+        );
+        assert_eq!(
+            click(&ctx, &mut state, &mut actions, import_at),
+            vec![Action::OpenImport]
+        );
 
-        // One server fills the free edition: both affordances stand down.
+        // One server fills the free edition: the bottom strip keeps both
+        // actions visible but disabled.
         state.apply(snapshot(
             vec![entry("alpha", "Alpha", ServerKind::Managed)],
             vec![],
         ));
+        let labels = label_centers(&ctx, &mut state, &mut actions);
+        let capped_create = labels
+            .iter()
+            .find(|(_, t)| t == "+ Create Server")
+            .map(|(p, _)| *p)
+            .expect("+ Create Server stays in the bottom strip");
+        let capped_import = labels
+            .iter()
+            .find(|(_, t)| t == "Import Existing Folder…")
+            .map(|(p, _)| *p)
+            .expect("Import Existing Folder… stays in the bottom strip");
         assert!(
-            click(&ctx, &mut state, &mut actions, create_at).is_empty(),
+            click(&ctx, &mut state, &mut actions, capped_create).is_empty(),
             "the cap disables + Create Server"
         );
         assert!(
-            click(&ctx, &mut state, &mut actions, import_at).is_empty(),
+            click(&ctx, &mut state, &mut actions, capped_import).is_empty(),
             "the cap disables Import Existing Folder…"
         );
+    }
+
+    /// At the Free Edition cap the dashed create tile disappears so the
+    /// active server gets the row; the card folds its kind into the meta
+    /// line and the stats bar says "1 Server", while an empty workspace
+    /// keeps its centered CTA.
+    #[test]
+    fn the_capped_projects_screen_drops_the_create_tile_and_tidies_copy() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let render = |state: &mut HubState| -> Vec<String> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = projects(ui, state);
+                    });
+                },
+            );
+            let texts: Vec<String> = painted_texts(&output)
+                .into_iter()
+                .map(|(_, _, t)| t)
+                .collect();
+            output.drop_without_applying_deltas();
+            texts
+        };
+
+        // Empty workspace: the centered empty-state CTA stays.
+        let mut empty = HubState::default();
+        let texts = render(&mut empty);
+        assert!(texts
+            .iter()
+            .any(|t| t == "No servers in this workspace yet"));
+        assert!(texts.iter().any(|t| t == "+ Create Server"));
+
+        // One server fills the free edition: no dashed create tile.
+        let mut state = state_with(vec![card(
+            "creative",
+            "creative",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        let texts = render(&mut state);
+        assert!(state.at_cap());
+        let joined = texts.join("\n");
+        for gone in ["Start Setup", "Auto-Java 8-25", "Create Server"] {
+            assert!(
+                !texts.iter().any(|t| t == gone),
+                "the disabled create tile is gone at the cap (found {gone:?}):\n{joined}"
+            );
+        }
+        assert!(texts.iter().any(|t| t == "creative"), "server card painted");
+        assert!(
+            joined.contains("Paper 1.21.11 (build 132) • Java 21 · Managed"),
+            "kind folded into the metadata line:\n{joined}"
+        );
+        assert!(
+            !joined.contains("Managed Workspace Server"),
+            "the standalone managed pill is gone:\n{joined}"
+        );
+        assert!(
+            joined.contains("1 · 1 · 1 · 0"),
+            "compact stats pill shows the workspace counts:\n{joined}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "+ Create Server")
+                && texts.iter().any(|t| t == "Import Existing Folder…"),
+            "bottom create/import actions stay available (disabled) at the cap"
+        );
+        assert!(joined.contains("Free Edition allows"), "amber notice kept");
+    }
+
+    /// Dragging the window wider never makes a Projects card shrink: the
+    /// card width only grows, then holds steady at CARD_MAX_WIDTH while the
+    /// grid wraps instead of snapping to a narrower column.
+    #[test]
+    fn resizing_wider_never_shrinks_a_server_card() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = state_with(vec![
+            card(
+                "creative",
+                "creative",
+                ServerKind::Managed,
+                ServerState::Online,
+            ),
+            card(
+                "survival",
+                "survival",
+                ServerKind::Managed,
+                ServerState::Offline,
+            ),
+        ]);
+        let card_width_at = |state: &mut HubState, width: f32| -> f32 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = projects(ui, state);
+                    });
+                },
+            );
+            let w = painted_rects(&output)
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5 && *fill == CARD
+                })
+                .map(|(r, _, _)| r.width())
+                .fold(0.0f32, f32::max);
+            output.drop_without_applying_deltas();
+            assert!(w > 0.0, "server card painted at {width}px");
+            w
+        };
+
+        let mut prev = 0.0f32;
+        for step in 0..=48 {
+            let width = 700.0 + step as f32 * 25.0;
+            let w = card_width_at(&mut state, width);
+            assert!(
+                w + 0.5 >= prev,
+                "card shrank from {prev}px to {w}px when the window widened to {width}px"
+            );
+            assert!(
+                w <= CARD_MAX_WIDTH + 0.5,
+                "card stays within the steady max width at {width}px, got {w}px"
+            );
+            assert!(
+                w <= width + 0.5,
+                "card fits the pane at {width}px, got {w}px"
+            );
+            prev = w;
+        }
+        assert!(
+            (prev - CARD_MAX_WIDTH).abs() < 0.5,
+            "a wide window settles the card at {CARD_MAX_WIDTH}px, got {prev}px"
+        );
+    }
+
+    /// A lone server at the edition cap spans the full pane width as one
+    /// horizontal row instead of a narrow vertical card on the left half.
+    #[test]
+    fn a_single_server_spans_the_full_hub_width() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut state = state_with(vec![card(
+            "creative",
+            "creative",
+            ServerKind::Managed,
+            ServerState::Offline,
+        )]);
+        let mut pane_w = 0.0f32;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    pane_w = ui.available_width();
+                    let _ = projects(ui, &mut state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        let rects = painted_rects(&output);
+        output.drop_without_applying_deltas();
+
+        let title_x = texts
+            .iter()
+            .find(|(_, _, t)| t == "Projects")
+            .map(|(p, _, _)| p.x)
+            .expect("Projects title painted");
+        let row = rects
+            .iter()
+            .find(|(r, rad, fill)| {
+                *rad == 14 && (r.height() - SERVER_ROW_HEIGHT).abs() < 0.5 && *fill == CARD
+            })
+            .map(|(r, _, _)| *r)
+            .expect("single server paints a horizontal row");
+        assert!(
+            (row.left() - title_x).abs() <= 1.0,
+            "the row starts on the column axis: row {} vs title {title_x}",
+            row.left()
+        );
+        assert!(
+            (row.width() - pane_w).abs() <= 1.0,
+            "the row spans the full pane width ({pane_w}px), got {}px",
+            row.width()
+        );
+        assert!(
+            !rects.iter().any(|(r, rad, fill)| {
+                *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5 && *fill == CARD
+            }),
+            "no narrow vertical server card is stranded beside the row"
+        );
+    }
+
+    /// All six Hub tabs stretch edge-to-edge across the full pane width at
+    /// both default and maximized sizes: every title lands on the same X, and
+    /// the amber cap banner spans that same full width wherever it shows.
+    #[test]
+    fn every_hub_tab_fills_the_full_pane_width() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = state_with(vec![card(
+            "creative",
+            "creative",
+            ServerKind::Managed,
+            ServerState::Offline,
+        )]);
+        state.migration.path = "C:\\Old".to_string();
+
+        for width in [1100.0f32, 1920.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
+            let mut title_x = Vec::new();
+            let mut banner_rects = Vec::new();
+            for tab in [
+                HubTab::Projects,
+                HubTab::Migration,
+                HubTab::Runtimes,
+                HubTab::Tunnels,
+                HubTab::Backups,
+                HubTab::Settings,
+            ] {
+                state.tab = tab;
+                let mut pane_left = 0.0f32;
+                let mut pane_w = 0.0f32;
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let rect = ui.available_rect_before_wrap();
+                            pane_left = rect.left();
+                            pane_w = ui.available_width();
+                            let _ = match tab {
+                                HubTab::Projects => projects(ui, &mut state),
+                                HubTab::Migration => migration(ui, &mut state),
+                                HubTab::Runtimes => runtimes(ui, &mut state),
+                                HubTab::Tunnels => tunnels(ui, &mut state),
+                                HubTab::Backups => backups(ui, &mut state),
+                                HubTab::Settings => settings(ui, &mut state),
+                            };
+                        });
+                    },
+                );
+                let texts = painted_texts(&output);
+                let rects = painted_rects(&output);
+                output.drop_without_applying_deltas();
+                let x = texts
+                    .iter()
+                    .find(|(_, _, t)| {
+                        t == match tab {
+                            HubTab::Projects => "Projects",
+                            _ => tab.label(),
+                        }
+                    })
+                    .map(|(p, _, _)| p.x)
+                    .unwrap_or_else(|| panic!("{tab:?} title painted at {width}px"));
+                assert!(
+                    (x - pane_left).abs() <= 1.0,
+                    "{tab:?} title x={x} should hug the full-width pane left {pane_left} at {width}px"
+                );
+                assert!(
+                    pane_w > 900.0,
+                    "pane keeps its usable width at {width}px, got {pane_w}px"
+                );
+                title_x.push((tab, x));
+                if let Some(rect) = rects
+                    .iter()
+                    .find(|(r, rad, fill)| {
+                        *rad == 10 && *fill == AMBER.gamma_multiply(0.12) && r.width() > 400.0
+                    })
+                    .map(|(r, _, _)| *r)
+                {
+                    banner_rects.push((tab, rect, pane_w));
+                }
+            }
+            let (_, first_x) = title_x[0];
+            for (tab, x) in &title_x {
+                assert!(
+                    (x - first_x).abs() <= 0.5,
+                    "{tab:?} title x={x} drifted from Projects x={first_x} at {width}px"
+                );
+            }
+            assert_eq!(
+                banner_rects.len(),
+                2,
+                "Projects and Migration both show the cap banner at {width}px"
+            );
+            for (tab, rect, pane_w) in &banner_rects {
+                assert!(
+                    (rect.left() - first_x).abs() <= 1.0,
+                    "{tab:?} banner left={} drifts from the title axis {first_x} at {width}px",
+                    rect.left()
+                );
+                assert!(
+                    rect.width() >= pane_w - 11.0,
+                    "{tab:?} banner spans the full pane ({pane_w}px; up to 10px may go to the solid scroll bar gutter), got {}px at {width}px",
+                    rect.width()
+                );
+            }
+        }
+    }
+
+    /// The status pill now sits beside the server name, and the right edge of
+    /// the card keeps only Open Dashboard and the ••• menu.
+    #[test]
+    fn status_sits_beside_the_name_with_only_actions_on_the_right() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut state = state_with(vec![card(
+            "creative",
+            "creative",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = projects(ui, &mut state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        let rects = painted_rects(&output);
+        output.drop_without_applying_deltas();
+
+        let center = |needle: &str| -> egui::Pos2 {
+            texts
+                .iter()
+                .find(|(_, _, t)| t == needle)
+                .map(|(p, s, _)| *p + *s * 0.5)
+                .unwrap_or_else(|| panic!("painted label: {needle:?}"))
+        };
+        let name = center("creative");
+        let online = center("ONLINE");
+        assert!(
+            online.x > name.x && (online.y - name.y).abs() <= 14.0,
+            "status pill sits right beside the server name: name={name:?} status={online:?}"
+        );
+        assert!(
+            !texts.iter().any(|(_, _, t)| t.contains("Players")),
+            "players badge is no longer on the card"
+        );
+        assert!(
+            texts.iter().any(|(_, _, t)| t == "Open Dashboard"),
+            "Open Dashboard remains on the right"
+        );
+        assert!(
+            texts.iter().any(|(_, _, t)| t.contains('•')),
+            "the ••• menu remains on the right"
+        );
+        let h = rects
+            .iter()
+            .filter(|(r, rad, fill)| {
+                *rad == 12 && *fill != egui::Color32::TRANSPARENT && r.contains(online)
+            })
+            .map(|(r, _, _)| r.height())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (22.0..=25.0).contains(&h),
+            "status pill stays compact, got {h}px tall"
+        );
+    }
+
+    /// The server card's tunnel row has a one-click Copy button that copies
+    /// the join address and confirms with ✓ Copied.
+    #[test]
+    fn the_server_card_copies_its_tunnel_address() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let mut state = state_with(vec![card(
+            "creative",
+            "creative",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.cards[0].playit = true;
+        state.cards[0].tunnel = "mcgraw-peru.tun.ply.gg".to_string();
+        let render = |state: &mut HubState, events: Vec<egui::Event>| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = projects(ui, state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let copied: Vec<String> = output
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            (texts, copied)
+        };
+
+        let (texts, _) = render(&mut state, Vec::new());
+        assert!(
+            texts
+                .iter()
+                .any(|(_, _, t)| t == "Tunnel: mcgraw-peru.tun.ply.gg"),
+            "tunnel row painted"
+        );
+        let (pos, size, _) = texts
+            .iter()
+            .find(|(_, _, t)| t == "Copy")
+            .cloned()
+            .expect("Copy button painted next to the tunnel address");
+        let at = pos + size * 0.5;
+        let mut copied = Vec::new();
+        for events in [
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            copied.extend(render(&mut state, events).1);
+        }
+        assert_eq!(copied, vec!["mcgraw-peru.tun.ply.gg".to_string()]);
+
+        let (texts, _) = render(&mut state, Vec::new());
+        assert!(
+            texts.iter().any(|(_, _, t)| t == "✓ Copied"),
+            "the card Copy confirms with ✓ Copied"
+        );
+    }
+
+    /// The sidebar Workspace Root card keeps the usage and server count on
+    /// tidy lines so `Server` is never orphaned on its own line.
+    #[test]
+    fn the_sidebar_usage_line_keeps_the_server_count_together() {
+        let ctx = egui::Context::default();
+        let mut state = HubState::default();
+        state.usage = WorkspaceUsage {
+            used_bytes: 560 << 20,
+            total_volume_bytes: 475_900_000_000,
+            server_count: 1,
+        };
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(198.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    footer_block(ui, &state, 0, 1.0);
+                });
+            },
+        );
+        let texts: Vec<String> = painted_texts(&output)
+            .into_iter()
+            .map(|(_, _, t)| t)
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(
+            texts
+                .iter()
+                .any(|t| *t == format!("560 MB / {} used", bytes_label(475_900_000_000))),
+            "usage line stays whole: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "1 Server"),
+            "server count stays one unit: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.trim() == "Server"),
+            "never an orphaned Server label: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_sidebar_shows_stacked_server_and_disk_indicators() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let total = (475.9 * (1u64 << 30) as f64) as u64;
+        let used = 733 * (1u64 << 20);
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws/MyWorkspace"),
+            },
+            usage: WorkspaceUsage {
+                used_bytes: used,
+                total_volume_bytes: total,
+                server_count: 1,
+            },
+            ..Default::default()
+        };
+        let layout = crate::gui::sidebar::SidebarLayout::from_width(64.0);
+        assert!(layout.compact, "64px is the icon-only rail");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 600.0));
+        let render = |state: &mut HubState, events: Vec<egui::Event>, time: f64| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::Panel::left("test-compact-hub-nav")
+                        .resizable(false)
+                        .exact_size(64.0)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::gui::theme::SHELL)
+                                .inner_margin(egui::Margin::symmetric(12, 12)),
+                        )
+                        .show(ui, |ui| {
+                            let action = sidebar(ui, state, 0, layout);
+                            assert!(action.is_none());
+                        });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+            (texts, rects)
+        };
+
+        let (texts, rects) = render(&mut state, Vec::new(), 0.0);
+        let all: Vec<&str> = texts.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert!(all.contains(&"1"), "compact server count painted: {all:?}");
+        assert!(
+            !all.iter()
+                .any(|t| *t == "Workspace Root" || t.contains("MB /")),
+            "the expanded workspace card is replaced, not duplicated: {all:?}"
+        );
+        let accent_bar = rects
+            .iter()
+            .find(|(r, _, fill)| {
+                *fill == crate::gui::theme::ACCENT
+                    && (r.height() - 4.0).abs() < 0.5
+                    && r.width() > 1.0
+            })
+            .expect("compact disk usage paints a mini accent progress bar");
+        let count = texts
+            .iter()
+            .find(|(_, _, t)| t == "1")
+            .expect("server count text");
+        assert!(
+            count.0.x >= 0.0 && count.0.x + count.1.x <= 64.0,
+            "server count stays inside the narrow rail: {count:?}"
+        );
+        assert!(
+            count.0.y > 450.0,
+            "server count is pinned at the bottom of the rail: {count:?}"
+        );
+        assert!(
+            accent_bar.0.right() <= 64.0 && accent_bar.0.left() >= 0.0,
+            "disk bar stays inside the narrow rail: {:?}",
+            accent_bar.0
+        );
+
+        // Hover tooltips carry the exact count and exact disk math + root path.
+        assert_eq!(server_count_tooltip(1), "1 Server");
+        assert_eq!(server_count_tooltip(3), "3 Servers");
+        let shown_path = win_path("C:/ws/MyWorkspace");
+        let expected_disk = format!(
+            "{} / {} used (0.2%)\n{}",
+            bytes_label(used),
+            bytes_label(total),
+            shown_path
+        );
+        assert_eq!(disk_usage_tooltip(used, total, &shown_path), expected_disk);
+        assert!(expected_disk.contains("733 MB / 475.9 GB used (0.2%)"));
+        assert_eq!(
+            disk_usage_tooltip(0, 0, "C:\\ws"),
+            "0 B / 0 B used (0.0%)\nC:\\ws"
+        );
+
+        // Hovering the server indicator shows the exact count tooltip. egui
+        // only opens a tooltip after the pointer rests in place, so move once
+        // and then advance time with no further input events.
+        let server_center = egui::pos2(32.0, count.0.y + count.1.y * 0.5);
+        let mut hovered_texts = Vec::new();
+        let _ = render(
+            &mut state,
+            vec![egui::Event::PointerMoved(server_center)],
+            0.1,
+        );
+        for step in 1..=8 {
+            let (texts, _) = render(&mut state, Vec::new(), 0.1 + step as f64 * 0.15);
+            hovered_texts = texts;
+        }
+        let joined = hovered_texts
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            joined.contains("1 Server"),
+            "hovering the count shows the exact server tooltip, got {joined}"
+        );
+
+        // Hovering the disk indicator shows percentage, capacity and root path.
+        let disk_center = egui::pos2(32.0, accent_bar.0.center().y - 8.0);
+        let _ = render(
+            &mut state,
+            vec![egui::Event::PointerMoved(disk_center)],
+            1.5,
+        );
+        for step in 1..=8 {
+            let (texts, _) = render(&mut state, Vec::new(), 1.5 + step as f64 * 0.15);
+            hovered_texts = texts;
+        }
+        let joined = hovered_texts
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            joined.contains("used (0.2%)") && joined.contains(&shown_path),
+            "hovering the disk mini bar shows usage, capacity and path, got {joined}"
+        );
+    }
+
+    #[test]
+    fn narrow_sidebar_truncates_long_labels_with_ellipsis() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = HubState::default();
+        let width = crate::gui::sidebar::MIN_WIDTH;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+        let layout = crate::gui::sidebar::SidebarLayout::from_width(width);
+        let render = |state: &mut HubState| -> Vec<String> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::Panel::left("test-narrow-hub-nav")
+                        .resizable(false)
+                        .exact_size(width)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::gui::theme::SHELL)
+                                .inner_margin(egui::Margin::symmetric(12, 12)),
+                        )
+                        .show(ui, |ui| {
+                            let action = sidebar(ui, state, 0, layout);
+                            assert!(action.is_none());
+                        });
+                },
+            );
+            let texts = painted_row_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+
+        let labels = render(&mut state);
+        let migration = labels
+            .iter()
+            .find(|t| t.starts_with("Migration As"))
+            .unwrap_or_else(|| panic!("Migration Assistant label disappeared: {labels:?}"));
+        assert!(
+            migration.ends_with('…'),
+            "Migration Assistant truncates with an ellipsis: {migration:?}"
+        );
+        assert!(
+            migration.len() < "Migration Assistant".len(),
+            "label is shortened, not overflowing: {migration:?}"
+        );
+        let backups = labels
+            .iter()
+            .find(|t| t.starts_with("Workspace B"))
+            .unwrap_or_else(|| panic!("Workspace Backups label disappeared: {labels:?}"));
+        assert!(
+            backups.ends_with('…'),
+            "Workspace Backups truncates with an ellipsis: {backups:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Playit Tunnels"),
+            "short labels stay intact: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_sidebar_splits_workspace_and_disk_cards() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let total = (475.9 * (1u64 << 30) as f64) as u64;
+        let used = 733 * (1u64 << 20);
+        let mut state = HubState {
+            workspace: Workspace {
+                name: "Default".to_string(),
+                path: PathBuf::from("C:/ws/MyWorkspace"),
+            },
+            usage: WorkspaceUsage {
+                used_bytes: used,
+                total_volume_bytes: total,
+                server_count: 1,
+            },
+            ..Default::default()
+        };
+        let width = crate::gui::sidebar::DEFAULT_WIDTH;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+        let render = |state: &mut HubState, layout: crate::gui::sidebar::SidebarLayout| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::Panel::left("test-expanded-hub-nav")
+                        .resizable(false)
+                        .exact_size(width)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::gui::theme::SHELL)
+                                .inner_margin(egui::Margin::symmetric(12, 12)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = sidebar(ui, state, 0, layout);
+                        });
+                },
+            );
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            texts.into_iter().map(|(_, _, t)| t).collect::<Vec<_>>()
+        };
+
+        let labels = render(&mut state, crate::gui::sidebar::SidebarLayout::full());
+        for needle in [
+            "Servers",
+            "Default",
+            "1 Server",
+            "Disk Usage",
+            &format!("{} / {} used", bytes_label(used), bytes_label(total)),
+            "0.2%",
+        ] {
+            assert!(
+                labels.iter().any(|t| t == needle),
+                "expanded footer missing {needle:?}: {labels:?}"
+            );
+        }
+        let shown_path = win_path("C:/ws/MyWorkspace");
+        assert!(
+            labels.iter().any(|t| t == &shown_path),
+            "servers/workspace card shows the root path: {labels:?}"
+        );
+        assert_eq!(
+            server_workspace_tooltip(1, "Default", &shown_path),
+            format!(
+                "1 Server
+Default · {shown_path}"
+            )
+        );
+
+        // Mid-animation both the compact indicators and the card content are
+        // present, so the swap is a morph rather than an abrupt branch flip.
+        let mid = render(
+            &mut state,
+            crate::gui::sidebar::SidebarLayout {
+                width: 120.0,
+                label_t: 0.5,
+                compact: false,
+            },
+        );
+        assert!(
+            mid.iter().any(|t| t == "1"),
+            "compact count still fades: {mid:?}"
+        );
+        assert!(
+            mid.iter().any(|t| t == "Disk Usage"),
+            "expanded disk card starts revealing: {mid:?}"
+        );
+        assert!(
+            mid.iter().any(|t| t == "Servers"),
+            "expanded server card starts revealing: {mid:?}"
+        );
+    }
+
+    fn shape_text_alpha(shape: &egui::Shape, needle: &str) -> Option<f32> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == needle => {
+                Some(t.fallback_color.a() as f32 / 255.0)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| shape_text_alpha(s, needle)),
+            _ => None,
+        }
+    }
+
+    /// `(layer transform, clip rect, opacity)` of the first painted `needle`.
+    fn painted_text_details(
+        output: &egui::FullOutput,
+        needle: &str,
+    ) -> Option<(egui::emath::TSTransform, egui::Rect, f32)> {
+        output.shapes.iter().find_map(|clipped| {
+            shape_text_alpha(&clipped.shape, needle).map(|alpha| {
+                (
+                    clipped.transform_after_tessellation,
+                    clipped.clip_rect,
+                    alpha,
+                )
+            })
+        })
+    }
+
+    /// Direction from the tip midpoint to the apex of the setup header's
+    /// 4px chevron, used to verify its smooth rotation.
+    fn chevron_axis(output: &egui::FullOutput) -> Option<egui::Vec2> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<[egui::Pos2; 2]>) {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    let len = (points[1] - points[0]).length();
+                    if (stroke.width - 1.5).abs() < 0.01
+                        && (len - 5.657).abs() < 0.25
+                        && stroke.color == TEXT_MUTED
+                    {
+                        out.push(*points);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut segs = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut segs);
+        }
+        for (i, a) in segs.iter().enumerate() {
+            for b in &segs[i + 1..] {
+                let shared = a
+                    .iter()
+                    .copied()
+                    .find(|p| b.iter().any(|q| (*q - *p).length() < 0.05));
+                let Some(apex) = shared else { continue };
+                let tip_a = if (a[0] - apex).length() < 0.05 {
+                    a[1]
+                } else {
+                    a[0]
+                };
+                let tip_b = if (b[0] - apex).length() < 0.05 {
+                    b[1]
+                } else {
+                    b[0]
+                };
+                let mid = egui::pos2((tip_a.x + tip_b.x) * 0.5, (tip_a.y + tip_b.y) * 0.5);
+                return Some(apex - mid);
+            }
+        }
+        None
     }
 
     /// `(top-left, galley size, text)` for every painted label in a frame,
@@ -5722,6 +9864,30 @@ mod tests {
                 .unwrap()
                 .then(a.0.x.partial_cmp(&b.0.x).unwrap())
         });
+        out
+    }
+
+    /// Text actually on screen after LayoutJob elision (`Galley::text` keeps the
+    /// full input string even when the final row was shortened with `…`).
+    fn painted_row_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let text: String = t.galley.rows.iter().map(|row| row.row.text()).collect();
+                    out.push(text);
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
         out
     }
 
@@ -5908,10 +10074,8 @@ mod tests {
             texts.iter().map(|t| &t.2).collect::<Vec<_>>()
         );
         assert!(
-            !texts
-                .iter()
-                .any(|t| t.2.contains("Scanning installed Java")
-                    || t.2.contains("Scanning Eclipse Temurin")),
+            !texts.iter().any(|t| t.2.contains("Scanning installed Java")
+                || t.2.contains("Scanning Eclipse Temurin")),
             "the old full-width scan bars are gone"
         );
 
@@ -6348,7 +10512,9 @@ mod tests {
         state.create.name.clear();
         let (texts, _, _, _) = render(&mut state, 1400.0);
         assert!(
-            texts.iter().any(|t| t.2 == "Target: C:\\ws\\servers\\server"),
+            texts
+                .iter()
+                .any(|t| t.2 == "Target: C:\\ws\\servers\\server"),
             "an empty name falls back to the server slug"
         );
     }
@@ -6381,7 +10547,10 @@ mod tests {
             .on_versions("paper".to_string(), vec![group(&["1.21.11"])]);
         state.create.on_builds("1.21.11", vec![build(132)]);
 
-        state.create.set_custom_icon(&src).expect("valid PNG accepted");
+        state
+            .create
+            .set_custom_icon(&src)
+            .expect("valid PNG accepted");
         assert_eq!(state.create.icon, "custom");
         assert_eq!(state.create.custom_icon_name, "avatar.png");
         assert_eq!(
@@ -6432,9 +10601,9 @@ mod tests {
         };
         let (texts, tiles) = render(&mut state);
         assert!(
-            texts
-                .iter()
-                .any(|t| t.2 == "✓ Custom icon loaded (avatar.png · saved as 64×64 server-icon.png)"),
+            texts.iter().any(
+                |t| t.2 == "✓ Custom icon loaded (avatar.png · saved as 64×64 server-icon.png)"
+            ),
             "custom selection caption confirms the preview, got {:?}",
             texts
                 .iter()
@@ -6498,9 +10667,7 @@ mod tests {
         assert!(!state.create.custom_icon_error.is_empty());
         let (texts, _) = render(&mut state);
         assert!(
-            texts
-                .iter()
-                .any(|t| t.2.starts_with("Custom icon failed:")),
+            texts.iter().any(|t| t.2.starts_with("Custom icon failed:")),
             "decode failure is shown inline"
         );
 
@@ -6560,15 +10727,11 @@ mod tests {
         let required = java::required_java("1.21.11");
         state.create.runtimes_scanned = true;
         state.create.runtimes = vec![java::Runtime {
-            java_exe: PathBuf::from(format!(
-                "C:/ws/runtimes/jdk-{required}/bin/java.exe"
-            )),
+            java_exe: PathBuf::from(format!("C:/ws/runtimes/jdk-{required}/bin/java.exe")),
             major: required,
         }];
 
-        let run = |state: &mut HubState,
-                   actions: &mut Vec<Action>,
-                   events: Vec<egui::Event>| {
+        let run = |state: &mut HubState, actions: &mut Vec<Action>, events: Vec<egui::Event>| {
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -6654,7 +10817,11 @@ mod tests {
 
         panel.icon = "grass".to_string();
         assert!(
-            panel.request(0, &PlanLimits::free()).unwrap().icon_png.is_none(),
+            panel
+                .request(0, &PlanLimits::free())
+                .unwrap()
+                .icon_png
+                .is_none(),
             "a preset ignores stale custom bytes"
         );
     }
@@ -6679,9 +10846,7 @@ mod tests {
         state.create.runtimes_scanned = true;
         state.create.runtimes = vec![
             java::Runtime {
-                java_exe: PathBuf::from(
-                    "C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe",
-                ),
+                java_exe: PathBuf::from("C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe"),
                 major: 21,
             },
             java::Runtime {
@@ -6763,9 +10928,7 @@ mod tests {
         ];
         state.runtimes.detected = vec![
             java::Runtime {
-                java_exe: PathBuf::from(
-                    "C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe",
-                ),
+                java_exe: PathBuf::from("C:/Program Files/Eclipse Adoptium/jdk-21/bin/java.exe"),
                 major: 21,
             },
             java::Runtime {
@@ -6918,7 +11081,7 @@ mod tests {
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
         assert!(
             all.iter()
-                .any(|t| *t == "Managed Runtimes (downloaded by MC-Supervisor)"),
+                .any(|t| *t == "Managed Runtimes (downloaded by this app)"),
             "the single unified section header is shown, got {all:?}"
         );
         assert!(
@@ -6972,7 +11135,7 @@ mod tests {
         let texts = render(&mut state);
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
         assert!(
-            scanning_beside(&texts, "Managed Runtimes (downloaded by MC-Supervisor)"),
+            scanning_beside(&texts, "Managed Runtimes (downloaded by this app)"),
             "a system scan shows its inline indicator beside the section header, got {all:?}"
         );
         let out = click(&mut state, button_at(&texts, "⟳ Scan System"));
@@ -6986,7 +11149,7 @@ mod tests {
         let texts = render(&mut state);
         let all: Vec<&str> = texts.iter().map(|t| t.2.as_str()).collect();
         assert!(
-            scanning_beside(&texts, "Managed Runtimes (downloaded by MC-Supervisor)"),
+            scanning_beside(&texts, "Managed Runtimes (downloaded by this app)"),
             "a managed scan shows its inline indicator beside the section header, got {all:?}"
         );
         let out = click(&mut state, button_at(&texts, "⟳ Scan System"));
@@ -6995,8 +11158,9 @@ mod tests {
             "Scan System is disabled while scanning, got {out:?}"
         );
         assert!(
-            !all.iter().any(|t| t.contains("Scanning installed Java")
-                || t.contains("Scanning Eclipse Temurin")),
+            !all.iter()
+                .any(|t| t.contains("Scanning installed Java")
+                    || t.contains("Scanning Eclipse Temurin")),
             "no old full-width scan bar labels remain, got {all:?}"
         );
     }
@@ -7134,9 +11298,7 @@ mod tests {
             "the EULA link stays clickable"
         );
         assert!(
-            !texts
-                .iter()
-                .any(|t| t.2 == "Managed Workspace Directory"),
+            !texts.iter().any(|t| t.2 == "Managed Workspace Directory"),
             "the old separate directory row is gone"
         );
         // …with a concise description directly underneath.
@@ -7235,21 +11397,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("option title not painted: {needle:?}"));
             pos + size * 0.5
         };
-        let toggle_at =
-            |texts: &[(egui::Pos2, egui::Vec2, String)], caption: &str, near_y: f32| -> egui::Pos2 {
-                let (pos, size) = texts
-                    .iter()
-                    .filter(|(_, _, t)| t.as_str() == caption)
-                    .min_by(|(a, _, _), (b, _, _)| {
-                        (a.y - near_y)
-                            .abs()
-                            .partial_cmp(&(b.y - near_y).abs())
-                            .unwrap()
-                    })
-                    .map(|(p, s, _)| (*p, *s))
-                    .unwrap_or_else(|| panic!("toggle caption not painted: {caption:?}"));
-                pos + size * 0.5
-            };
+        let toggle_at = |texts: &[(egui::Pos2, egui::Vec2, String)],
+                         caption: &str,
+                         near_y: f32|
+         -> egui::Pos2 {
+            let (pos, size) = texts
+                .iter()
+                .filter(|(_, _, t)| t.as_str() == caption)
+                .min_by(|(a, _, _), (b, _, _)| {
+                    (a.y - near_y)
+                        .abs()
+                        .partial_cmp(&(b.y - near_y).abs())
+                        .unwrap()
+                })
+                .map(|(p, s, _)| (*p, *s))
+                .unwrap_or_else(|| panic!("toggle caption not painted: {caption:?}"));
+            pos + size * 0.5
+        };
 
         let texts = run(&mut state, vec![]);
         let online_y = texts
@@ -7513,7 +11677,14 @@ mod tests {
     fn migration_picker_is_a_drop_hero_with_collapsible_manual_path() {
         let ctx = egui::Context::default();
         let mut state = HubState::default();
-        let (texts, _) = run_migration(&ctx, &mut state, egui::RawInput::default());
+        let (texts, _) = run_migration(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+        );
         for needle in [
             "Drag & drop an existing Minecraft server folder here",
             "Browse Folder…",
@@ -7528,7 +11699,14 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "▸ Enter path manually"));
 
         state.migration.manual_open = false;
-        let (texts, _) = run_migration(&ctx, &mut state, egui::RawInput::default());
+        let (texts, _) = run_migration(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
         assert!(texts.iter().any(|t| t == "▸ Enter path manually"));
         assert!(
             !texts.iter().any(|t| t == "Scan Folder"),
@@ -7540,7 +11718,7 @@ mod tests {
     fn settings_renders_limit_tiles_and_right_aligned_behavior_pill() {
         let ctx = egui::Context::default();
         crate::gui::theme::apply(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1600.0));
         let mut state = HubState {
             workspace: Workspace {
                 name: "Default".to_string(),
@@ -7577,6 +11755,11 @@ mod tests {
             "Local-only",
             "Behavior",
             "Always Active",
+            "Danger Zone",
+            "Remove Workspace (Keep Files)",
+            "Delete Workspace & Servers (Permanent)",
+            "Remove Workspace…",
+            "Delete Workspace & Servers…",
         ] {
             assert!(
                 all.contains(&needle),
@@ -7585,8 +11768,8 @@ mod tests {
         }
         assert_eq!(
             texts.iter().filter(|(_, _, t)| t == "C:\\ws").count(),
-            1,
-            "the workspace path is shown only inside the input, not duplicated above it"
+            2,
+            "the workspace path appears in the root input and the Danger Zone scope summary"
         );
 
         let pos = |name: &str| {
@@ -7611,7 +11794,10 @@ mod tests {
             (players.y - remote.y).abs() < 2.0,
             "tiles form a 2x2 grid (players {players:?}, remote {remote:?})"
         );
-        assert!(ram.x > servers.x + 100.0, "RAM tile sits in the right column");
+        assert!(
+            ram.x > servers.x + 100.0,
+            "RAM tile sits in the right column"
+        );
         assert!(players.y > servers.y + 20.0, "players tile sits in row two");
 
         let title = pos("Keep Servers Running When Returning to Projects Hub");
@@ -7628,11 +11814,314 @@ mod tests {
             title.y,
             enabled.y
         );
-        assert!(enabled.x < 1300.0, "settings column stays constrained at 1600px");
+        assert!(
+            enabled.x > 1400.0 && enabled.x < 1592.0,
+            "Always Active badge stays flush right in the full-width settings pane at 1600px (badge x {})",
+            enabled.x
+        );
         assert!(
             !all.contains(&"Enabled"),
             "the behavior row uses a static read-only badge, not a toggle label"
         );
+    }
+
+    fn settings_frame(
+        ctx: &egui::Context,
+        state: &mut HubState,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(egui::Pos2, egui::Vec2, String)>, Vec<Action>) {
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    actions = settings(ui, state);
+                });
+            },
+        );
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        (texts, actions)
+    }
+
+    fn text_center(texts: &[(egui::Pos2, egui::Vec2, String)], needle: &str) -> egui::Pos2 {
+        texts
+            .iter()
+            .find(|(_, _, t)| t == needle)
+            .map(|(p, size, _)| *p + *size * 0.5)
+            .unwrap_or_else(|| {
+                panic!(
+                    "painted text not found: {needle:?}, got {:?}",
+                    texts.iter().map(|(_, _, t)| t).collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn click_settings(
+        ctx: &egui::Context,
+        state: &mut HubState,
+        screen: egui::Rect,
+        pos: egui::Pos2,
+    ) -> Vec<Action> {
+        let _ = settings_frame(
+            ctx,
+            state,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        settings_frame(
+            ctx,
+            state,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .1
+    }
+
+    fn danger_state(online: bool) -> HubState {
+        const WS: &str = "C:/ws/MyWorkspace";
+        let total = (475.9 * (1u64 << 30) as f64) as u64;
+        let mut state = HubState::default();
+        let server_state = if online {
+            ServerState::Online
+        } else {
+            ServerState::Offline
+        };
+        state.apply(snapshot(
+            vec![
+                entry("alpha", "Alpha", ServerKind::Managed),
+                entry("beta", "Beta", ServerKind::Managed),
+            ],
+            vec![
+                status("alpha", server_state, 0),
+                status("beta", ServerState::Offline, 0),
+            ],
+        ));
+        state.workspace = Workspace {
+            name: "My Workspace".to_string(),
+            path: PathBuf::from(WS),
+        };
+        state.usage = WorkspaceUsage {
+            used_bytes: 733 * (1u64 << 20),
+            total_volume_bytes: total,
+            server_count: 2,
+        };
+        state
+    }
+
+    /// Danger Zone: lists the exact workspace root, server count and disk
+    /// size, and permanent deletion only enables after typing the folder
+    /// name (or DELETE) in the confirmation modal.
+    #[test]
+    fn danger_zone_lists_scope_and_permanent_delete_requires_typing() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1600.0));
+        let mut state = danger_state(false);
+        let path = state.workspace.path.to_string_lossy().into_owned();
+        let shown_path = win_path(&path);
+
+        let (texts, actions) = settings_frame(&ctx, &mut state, screen, Vec::new());
+        assert!(actions.is_empty());
+        let all: Vec<&str> = texts.iter().map(|(_, _, t)| t.as_str()).collect();
+        for needle in [
+            "Danger Zone",
+            "Remove Workspace (Keep Files)",
+            "Delete Workspace & Servers (Permanent)",
+            "2 Servers",
+            "733 MB on disk",
+        ] {
+            assert!(
+                all.iter().any(|t| t.contains(needle) || *t == needle),
+                "danger zone missing {needle:?}, got {all:?}"
+            );
+        }
+        assert!(
+            all.contains(&shown_path.as_str()),
+            "danger zone shows the workspace root path, got {all:?}"
+        );
+
+        let delete_button = text_center(&texts, "Delete Workspace & Servers…");
+        let out = click_settings(&ctx, &mut state, screen, delete_button);
+        assert!(out.is_empty(), "opening the modal never deletes on click");
+        let dialog = state
+            .settings
+            .removal
+            .as_ref()
+            .expect("Delete opens a confirmation modal");
+        assert!(dialog.delete_files);
+        assert_eq!(dialog.workspace_path, path);
+        assert_eq!(dialog.server_count, 2);
+
+        let (texts, actions) = settings_frame(&ctx, &mut state, screen, Vec::new());
+        assert!(actions.is_empty());
+        let all: Vec<&str> = texts.iter().map(|(_, _, t)| t.as_str()).collect();
+        for needle in [
+            "Delete Workspace \"My Workspace\"?",
+            "2 servers will be permanently deleted",
+            "733 MB on disk",
+        ] {
+            assert!(
+                all.iter().any(|t| t.contains(needle) || *t == needle),
+                "delete modal missing {needle:?}, got {all:?}"
+            );
+        }
+        assert!(
+            all.iter()
+                .any(|t| t.contains("Type the workspace folder name") && t.contains("DELETE")),
+            "delete modal asks for the folder name or DELETE, got {all:?}"
+        );
+        assert!(
+            all.contains(&shown_path.as_str()),
+            "delete modal lists the workspace path, got {all:?}"
+        );
+
+        // Disabled until the right text is typed: wrong/empty input is inert.
+        let confirm = text_center(&texts, "Delete Workspace & Servers");
+        for typed in ["", "wrong-name"] {
+            state.settings.removal.as_mut().unwrap().confirm = typed.to_string();
+            let _ = settings_frame(&ctx, &mut state, screen, Vec::new());
+            let out = click_settings(&ctx, &mut state, screen, confirm);
+            assert!(
+                out.is_empty(),
+                "typed {typed:?} must not enable permanent deletion"
+            );
+            assert!(state.settings.removal.is_some(), "modal stays open");
+        }
+
+        // Typing the workspace folder name enables the red confirm button.
+        state.settings.removal.as_mut().unwrap().confirm = "MyWorkspace".to_string();
+        let _ = settings_frame(&ctx, &mut state, screen, Vec::new());
+        let out = click_settings(&ctx, &mut state, screen, confirm);
+        assert_eq!(
+            out,
+            vec![Action::RemoveWorkspace {
+                path: path.clone(),
+                delete_files: true,
+            }]
+        );
+        assert!(state.settings.removal.is_none(), "confirmed modal closes");
+
+        // DELETE (case-insensitive) is accepted as well.
+        state.settings.removal = Some(WorkspaceRemovalDialog {
+            delete_files: true,
+            workspace_name: "My Workspace".to_string(),
+            workspace_path: path.clone(),
+            server_count: 2,
+            used_bytes: 733 * (1u64 << 20),
+            confirm: "delete".to_string(),
+        });
+        let (texts, _) = settings_frame(&ctx, &mut state, screen, Vec::new());
+        let confirm = text_center(&texts, "Delete Workspace & Servers");
+        let out = click_settings(&ctx, &mut state, screen, confirm);
+        assert_eq!(
+            out,
+            vec![Action::RemoveWorkspace {
+                path: path.clone(),
+                delete_files: true,
+            }]
+        );
+    }
+
+    /// Keep-files removal takes effect from its modal, while any running
+    /// server hard-blocks both options with a clear message.
+    #[test]
+    fn workspace_removal_modal_handles_keep_files_and_running_guard() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1600.0));
+        let mut state = danger_state(false);
+        let path = state.workspace.path.to_string_lossy().into_owned();
+
+        let (texts, _) = settings_frame(&ctx, &mut state, screen, Vec::new());
+        let remove_button = text_center(&texts, "Remove Workspace…");
+        let out = click_settings(&ctx, &mut state, screen, remove_button);
+        assert!(out.is_empty(), "opening the modal never removes on click");
+        assert_eq!(
+            state.settings.removal.as_ref().map(|d| d.delete_files),
+            Some(false)
+        );
+
+        let (texts, _) = settings_frame(&ctx, &mut state, screen, Vec::new());
+        let all: Vec<&str> = texts.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert!(
+            all.iter()
+                .any(|t| t.contains("Remove Workspace \"My Workspace\"?")),
+            "remove modal title names the workspace, got {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|t| t.contains("2 servers will be unlinked (files stay on disk)")),
+            "remove modal explains files stay on disk, got {all:?}"
+        );
+        assert!(
+            !all.iter()
+                .any(|t| t.contains("Type the workspace folder name")),
+            "keep-files removal does not require typing"
+        );
+
+        let confirm = text_center(&texts, "Remove Workspace");
+        let out = click_settings(&ctx, &mut state, screen, confirm);
+        assert_eq!(
+            out,
+            vec![Action::RemoveWorkspace {
+                path: path.clone(),
+                delete_files: false,
+            }]
+        );
+        assert!(state.settings.removal.is_none());
+
+        // A running server blocks the confirmation even with the exact name.
+        let mut running = danger_state(true);
+        running.settings.removal = Some(WorkspaceRemovalDialog {
+            delete_files: true,
+            workspace_name: "My Workspace".to_string(),
+            workspace_path: path.clone(),
+            server_count: 2,
+            used_bytes: 733 * (1u64 << 20),
+            confirm: "MyWorkspace".to_string(),
+        });
+        let (texts, actions) = settings_frame(&ctx, &mut running, screen, Vec::new());
+        assert!(actions.is_empty());
+        let all: Vec<&str> = texts.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert!(
+            all.iter()
+                .any(|t| t.contains("Cannot continue while servers are running")
+                    && t.contains("Stop every running server")),
+            "running warning explains what to do first, got {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| t.contains(
+                "Stop every running server in this workspace before removing or deleting it"
+            )),
+            "danger zone also warns inline while a server is running, got {all:?}"
+        );
+        let confirm = text_center(&texts, "Delete Workspace & Servers");
+        let out = click_settings(&ctx, &mut running, screen, confirm);
+        assert!(
+            out.is_empty(),
+            "running server blocks permanent deletion even with typed confirmation"
+        );
+        assert!(running.settings.removal.is_some(), "modal stays open");
     }
 
     #[test]
@@ -7720,11 +12209,53 @@ mod tests {
         out
     }
 
+    /// Every painted rectangle with its stroke: `(rect, radius, fill, stroke)`.
+    fn painted_rect_styles(
+        output: &egui::FullOutput,
+    ) -> Vec<(egui::Rect, u8, egui::Color32, egui::Stroke)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, u8, egui::Color32, egui::Stroke)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((r.rect, r.corner_radius.nw, r.fill, r.stroke)),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
     /// Endpoints of every painted straight segment (the dashed borders).
     fn painted_line_endpoints(output: &egui::FullOutput) -> Vec<egui::Pos2> {
         fn walk(shape: &egui::Shape, out: &mut Vec<egui::Pos2>) {
             match shape {
                 egui::Shape::LineSegment { points, .. } => out.extend_from_slice(points),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Paired endpoints of every painted straight line segment.
+    fn painted_line_segments(output: &egui::FullOutput) -> Vec<[egui::Pos2; 2]> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<[egui::Pos2; 2]>) {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => out.push(*points),
                 egui::Shape::Vec(shapes) => {
                     for s in shapes {
                         walk(s, out);
@@ -7817,7 +12348,6 @@ mod tests {
     #[test]
     fn the_dashed_border_traces_the_rounded_corners() {
         let ctx = egui::Context::default();
-        let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -7828,7 +12358,21 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    create_tile(ui, true, &mut actions);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(320.0, 160.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(16),
+                        crate::gui::theme::SURFACE,
+                    );
+                    dashed_border(
+                        ui.painter(),
+                        rect,
+                        16.0,
+                        crate::gui::theme::ACCENT,
+                        8.0,
+                        5.0,
+                    );
                 });
             },
         );
@@ -7904,8 +12448,8 @@ mod tests {
     }
 
     /// Every secondary Hub pane (Migration, Runtimes, Tunnels, Backups and
-    /// Settings) shares the centered ~940px reading column with 14px gaps and
-    /// 18px card padding so cards don't stretch across a 16:9 widescreen.
+    /// Settings) stretches its cards across the full scrollable pane width,
+    /// matching the Server Dashboard's edge-to-edge layout.
     #[test]
     fn cards_stretch_across_the_full_pane() {
         let ctx = egui::Context::default();
@@ -7986,12 +12530,1734 @@ mod tests {
                 | HubTab::Tunnels
                 | HubTab::Backups
                 | HubTab::Settings => assert!(
-                    (800.0..=960.0).contains(&widest),
-                    "{tab:?} cards sit in the centered ~940px column (widest {widest}px)"
+                    (1550.0..=1586.0).contains(&widest),
+                    "{tab:?} cards span the full pane at 1600px (widest {widest}px)"
                 ),
                 HubTab::Projects => {}
             }
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn hub_toolbar_aligns_refresh_and_stats_pill() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        for width in [560.0f32, 900.0, 1400.0] {
+            let mut state = HubState::default();
+            state.apply(snapshot(
+                vec![entry("alpha", "Alpha", ServerKind::Managed)],
+                vec![status("alpha", ServerState::Online, 1)],
+            ));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 760.0));
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = projects(ui, &mut state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let refresh = texts
+                .iter()
+                .find(|(_, _, t)| t.contains("Refresh"))
+                .expect("Refresh label painted");
+            let stats = texts
+                .iter()
+                .find(|(_, _, t)| t == "1 \u{b7} 1 \u{b7} 1 \u{b7} 0")
+                .expect("stats pill compact label painted");
+            let refresh_cy = refresh.0.y + refresh.1.y * 0.5;
+            let stats_cy = stats.0.y + stats.1.y * 0.5;
+            assert!(
+                (refresh_cy - stats_cy).abs() < 1.0,
+                "Refresh and stats pill sit on the same horizontal level at {width}px \
+                 ({refresh_cy:.1} vs {stats_cy:.1})"
+            );
+            // Both controls are 34px pills with matching top/bottom edges.
+            let mut pills: Vec<egui::Rect> = painted_rects(&output)
+                .into_iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 10 && *fill == CARD && (r.height() - 34.0).abs() < 0.5
+                })
+                .map(|(r, _, _)| r)
+                .collect();
+            pills.dedup_by(|a, b| {
+                (a.min.x - b.min.x).abs() < 0.5 && (a.min.y - b.min.y).abs() < 0.5
+            });
+            let refresh_rect = pills
+                .iter()
+                .find(|r| (r.center().y - refresh_cy).abs() < 4.0 && r.min.x < width * 0.5)
+                .expect("Refresh pill rect");
+            let stats_rect = pills
+                .iter()
+                .find(|r| (r.center().y - stats_cy).abs() < 4.0 && r.max.x > width * 0.5)
+                .expect("stats pill rect");
+            assert!((refresh_rect.top() - stats_rect.top()).abs() < 0.5);
+            assert!((refresh_rect.bottom() - stats_rect.bottom()).abs() < 0.5);
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn hub_card_inline_controls_dispatch_lifecycle_actions() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 800.0));
+        let render =
+            |state: &mut HubState, events: Vec<egui::Event>| -> (egui::FullOutput, Vec<Action>) {
+                let mut actions = Vec::new();
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let card = state.cards[0].clone();
+                            server_card(ui, &card, state, &mut actions);
+                        });
+                    },
+                );
+                (out, actions)
+            };
+        let click_card = |state: &mut HubState, pos: egui::Pos2| -> Vec<Action> {
+            let mut all = Vec::new();
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let (out, actions) = render(state, events);
+                all.extend(actions);
+                out.drop_without_applying_deltas();
+            }
+            all
+        };
+
+        // Offline card: one labelled emerald Start button with a play glyph.
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha",
+            ServerKind::Managed,
+            ServerState::Offline,
+        )]);
+        let (out, _) = render(&mut state, Vec::new());
+        let texts = painted_texts(&out);
+        assert!(texts.iter().any(|(_, _, t)| t == "Start"));
+        let start_rect = painted_rects(&out)
+            .into_iter()
+            .find(|(r, rad, fill)| {
+                *rad == 8
+                    && *fill != egui::Color32::TRANSPARENT
+                    && (r.height() - 30.0).abs() < 0.5
+                    && (r.width() - 108.0).abs() < 0.5
+            })
+            .map(|(r, _, _)| r)
+            .expect("offline Start button");
+        out.drop_without_applying_deltas();
+        let actions = click_card(&mut state, start_rect.center());
+        assert!(
+            actions.contains(&Action::Start("alpha".into())),
+            "offline Start dispatches Start: {actions:?}"
+        );
+
+        // Online card: three compact icon-only buttons (Restart, Pause, Stop).
+        let enabled_states = [
+            (ServerState::Online, Action::Pause("alpha".into())),
+            (ServerState::Paused, Action::Resume("alpha".into())),
+        ];
+        for (server_state, middle_action) in enabled_states {
+            let mut state = state_with(vec![card(
+                "alpha",
+                "Alpha",
+                ServerKind::Managed,
+                server_state,
+            )]);
+            let (out, _) = render(&mut state, Vec::new());
+            let texts = painted_texts(&out);
+            assert!(
+                !texts.iter().any(|(_, _, t)| t == "Start"),
+                "online/paused card hides labelled Start"
+            );
+            let card_rect = painted_rects(&out)
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5 && *fill == CARD
+                })
+                .map(|(r, _, _)| *r)
+                .expect("card plate");
+            let mut controls: Vec<egui::Rect> = painted_rects(&out)
+                .into_iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 8
+                        && *fill != egui::Color32::TRANSPARENT
+                        && (r.height() - 30.0).abs() < 0.5
+                        && (r.width() - 34.0).abs() < 0.5
+                })
+                .map(|(r, _, _)| r)
+                .collect();
+            controls.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
+            controls.dedup_by(|a, b| (a.min.x - b.min.x).abs() < 0.5);
+            assert_eq!(
+                controls.len(),
+                3,
+                "{server_state:?} card has three icon controls"
+            );
+            for c in &controls {
+                assert!(
+                    card_rect.shrink(8.0).contains_rect(*c),
+                    "control {c:?} stays inside the card"
+                );
+            }
+            let footer_top = painted_rects(&out)
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 10
+                        && (r.height() - 34.0).abs() < 0.5
+                        && *fill != egui::Color32::TRANSPARENT
+                })
+                .map(|(r, _, _)| r.top())
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                controls.iter().all(|c| c.bottom() < footer_top - 2.0),
+                "quick controls sit above the footer"
+            );
+            out.drop_without_applying_deltas();
+            for (i, expected) in [
+                Action::Restart("alpha".into()),
+                middle_action,
+                Action::Stop("alpha".into()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let actions = click_card(&mut state, controls[i].center());
+                assert!(
+                    actions.contains(&expected),
+                    "{server_state:?} control {i} dispatches {expected:?}: {actions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stats_pill_expands_and_collapses_on_click() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = HubState::default();
+        state.apply(snapshot(
+            vec![entry("alpha", "Alpha", ServerKind::Managed)],
+            vec![status("alpha", ServerState::Online, 1)],
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 720.0));
+        let mut pill_rect = None;
+        let render = |ctx: &egui::Context,
+                      state: &mut HubState,
+                      events: Vec<egui::Event>,
+                      pill_rect: &mut Option<egui::Rect>|
+         -> Vec<String> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let response = stats_pill(ui, state);
+                        *pill_rect = Some(response.rect);
+                    });
+                },
+            );
+            let texts = painted_texts(&output)
+                .into_iter()
+                .map(|(_, _, t)| t)
+                .collect();
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let texts = render(&ctx, &mut state, Vec::new(), &mut pill_rect);
+        assert!(texts.iter().any(|t| t == "1 · 1 · 1 · 0"));
+        assert!(texts.iter().any(|t| t == "◂"), "expanded arrow prompt");
+        assert!(!texts.iter().any(|t| t == "▸"));
+        let collapsed_w = pill_rect.unwrap().width();
+        let center = pill_rect.unwrap().center();
+        // Two frames: down then up.
+        render(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut pill_rect,
+        );
+        render(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut pill_rect,
+        );
+        assert!(state.stats_expanded, "clicking the pill expands it");
+        let texts = render(&ctx, &mut state, Vec::new(), &mut pill_rect);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "1 Server · 1 Online · 1 Managed · 0 Linked"),
+            "expanded pill shows full labelled stats: {texts:?}"
+        );
+        assert!(
+            pill_rect.unwrap().width() > collapsed_w + 1.0,
+            "expanded pill is wider than collapsed"
+        );
+        assert!(texts.iter().any(|t| t == "▸"), "collapse arrow shown");
+        assert!(!texts.iter().any(|t| t == "◂"));
+    }
+
+    #[test]
+    fn empty_state_stacks_create_above_import_dead_center() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        for width in [760.0f32, 1100.0, 1500.0] {
+            let mut state = HubState::default();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = projects(ui, &mut state);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let create = texts
+                .iter()
+                .find(|(_, _, t)| t == "+ Create Server")
+                .expect("create action");
+            let import = texts
+                .iter()
+                .find(|(_, _, t)| t == "Import Existing Folder…")
+                .expect("import action");
+            assert!(create.0.y < import.0.y, "Create sits above Import");
+            fn button_rect(
+                output: &egui::FullOutput,
+                text: &(egui::Pos2, egui::Vec2, String),
+            ) -> egui::Rect {
+                fn walk(shape: &egui::Shape, center: egui::Pos2, out: &mut Option<egui::Rect>) {
+                    match shape {
+                        egui::Shape::Rect(r) if r.rect.contains(center) => {
+                            let w = r.rect.width();
+                            if w > 60.0 && w < 400.0 && r.rect.height() < 60.0 {
+                                if out.map_or(true, |b: egui::Rect| w > b.width()) {
+                                    *out = Some(r.rect);
+                                }
+                            }
+                        }
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, center, out)),
+                        _ => {}
+                    }
+                }
+                let center = text.0 + text.1 * 0.5;
+                let mut best = None;
+                for c in &output.shapes {
+                    walk(&c.shape, center, &mut best);
+                }
+                best.expect("button rect")
+            }
+            let create_rect = button_rect(&output, create);
+            let import_rect = button_rect(&output, import);
+            let gap = import_rect.top() - create_rect.bottom();
+            assert!(
+                gap >= 6.0 && gap <= 24.0,
+                "buttons stack directly at {width}px (gap {gap})"
+            );
+            let create_cx = create.0.x + create.1.x * 0.5;
+            let import_cx = import.0.x + import.1.x * 0.5;
+            assert!(
+                (create_cx - import_cx).abs() < 1.0,
+                "both buttons share the centered axis"
+            );
+            assert!(
+                (create_cx - width * 0.5).abs() < 12.0,
+                "stack centered in the pane at {width}px (center {create_cx})"
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn hub_sidebar_footer_shows_beta_badge_with_status_clear_at_all_widths() {
+        for (width, online, status_label) in [
+            (
+                crate::gui::sidebar::DEFAULT_WIDTH,
+                0usize,
+                "Idle".to_string(),
+            ),
+            (
+                crate::gui::sidebar::DEFAULT_WIDTH,
+                1,
+                "● 1 Online".to_string(),
+            ),
+            (crate::gui::sidebar::MIN_WIDTH, 0usize, "Idle".to_string()),
+            (crate::gui::sidebar::MIN_WIDTH, 1, "● 1 Online".to_string()),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::apply(&ctx);
+            let mut state = HubState::default();
+            let layout = crate::gui::sidebar::SidebarLayout::from_width(width);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::Panel::left("test-beta-hub-nav")
+                        .resizable(false)
+                        .exact_size(width)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::gui::theme::SHELL)
+                                .inner_margin(egui::Margin::symmetric(12, 12)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = sidebar(ui, &mut state, online, layout);
+                        });
+                },
+            );
+            let texts = painted_texts(&output);
+            let visible = painted_row_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+
+            let find = |needle: &str| {
+                texts
+                    .iter()
+                    .find(|(_, _, t)| t == needle)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("expected {needle:?} in hub footer at {width}px; got {texts:?}")
+                    })
+            };
+            let version = find(crate::gui::hub::display_version());
+            let beta = find(RELEASE_CHANNEL);
+            let status = find(&status_label);
+            assert!(
+                visible.iter().any(|t| t == &status_label),
+                "status {status_label:?} must not be truncated at {width}px"
+            );
+            let version_cy = version.0.y + version.1.y * 0.5;
+            let beta_cy = beta.0.y + beta.1.y * 0.5;
+            let status_cy = status.0.y + status.1.y * 0.5;
+            assert!(
+                (version_cy - beta_cy).abs() < 1.0,
+                "beta badge is vertically centered with the version at {width}px"
+            );
+            assert!(
+                beta.0.x > version.0.x + version.1.x,
+                "beta badge sits right beside the version at {width}px"
+            );
+            assert!(
+                (beta_cy - status_cy).abs() < 2.0,
+                "footer row shares one baseline at {width}px"
+            );
+            let beta_center = egui::pos2(beta.0.x + beta.1.x * 0.5, beta_cy);
+            let pill = rects
+                .iter()
+                .find(|(r, _, _)| {
+                    (r.height() - 13.0).abs() < 0.75
+                        && r.contains(beta_center)
+                        && r.width() > beta.1.x
+                })
+                .map(|(r, _, _)| *r)
+                .expect("beta pill painted behind its label");
+            assert!(
+                pill.right() + 1.0 <= status.0.x,
+                "beta badge does not crowd status at {width}px: pill right {}, status left {}",
+                pill.right(),
+                status.0.x
+            );
+            assert!(
+                (screen.right() - 12.0 - (status.0.x + status.1.x)).abs() < 0.75,
+                "status stays right-aligned in the footer at {width}px"
+            );
+        }
+    }
+
+    #[test]
+    fn hub_sidebar_anchors_settings_and_uses_neutral_active_white() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = HubState::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 640.0));
+        let mut render = |label_t: f32| {
+            let layout = crate::gui::sidebar::SidebarLayout {
+                width: 240.0,
+                label_t,
+                compact: false,
+            };
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = sidebar(ui, &mut state, 1, layout);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let selected_color = {
+                fn find_color(shape: &egui::Shape, target: &str) -> Option<egui::Color32> {
+                    match shape {
+                        egui::Shape::Text(t) if t.galley.text() == target => {
+                            Some(t.override_text_color.unwrap_or(t.fallback_color))
+                        }
+                        egui::Shape::Vec(v) => v.iter().find_map(|s| find_color(s, target)),
+                        _ => None,
+                    }
+                }
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|c| find_color(&c.shape, "Home & Projects"))
+            };
+            output.drop_without_applying_deltas();
+            (texts, selected_color)
+        };
+        let (texts, color) = render(1.0);
+        assert_eq!(color, Some(TEXT), "active Hub item is clean white");
+        let settings = texts
+            .iter()
+            .find(|(_, _, t)| t == "App Settings")
+            .expect("App Settings row");
+        let version = texts
+            .iter()
+            .find(|(_, _, t)| t == crate::gui::hub::display_version())
+            .expect("version without v prefix");
+        assert!(
+            settings.0.y > 300.0,
+            "App Settings anchored toward the bottom"
+        );
+        assert!(
+            version.0.y - settings.0.y < 220.0,
+            "App Settings sits right above the footer cards"
+        );
+        // Collapsing scales and slides the version toward bottom-left.
+        let (mid_texts, _) = render(0.5);
+        let mid_version = mid_texts
+            .iter()
+            .find(|(_, _, t)| t == crate::gui::hub::display_version())
+            .expect("mid version painted");
+        assert!(
+            mid_version.0.y > version.0.y,
+            "version slides up from bottom"
+        );
+        assert!(mid_version.1.y < version.1.y, "version scales up on expand");
+    }
+
+    #[test]
+    fn server_row_progressively_collapses_power_and_open_controls() {
+        let long = "a-very-long-tunnel-hostname-that-needs-eliding.joinmc.link";
+        let overlaps = |a: egui::Rect, b: egui::Rect| {
+            let i = a.intersect(b);
+            i.width() > 0.5 && i.height() > 0.5
+        };
+        for (width, full_power, open_label) in [
+            (900.0f32, true, "Open Dashboard"),
+            (650.0, false, "Open Dashboard"),
+            (360.0, false, "Open"),
+            (320.0, false, "Open"),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::apply(&ctx);
+            let mut state = state_with(vec![card(
+                "alpha",
+                "Alpha SMP",
+                ServerKind::Managed,
+                ServerState::Online,
+            )]);
+            state.cards[0].tunnel = long.to_string();
+            state.cards[0].port = 25565;
+            state.cards[0].playit = true;
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 700.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(width);
+                                grid(ui, &mut state, &mut actions);
+                            },
+                        );
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rendered = painted_row_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+
+            let plate = rects
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - SERVER_ROW_HEIGHT).abs() < 0.5 && *fill == CARD
+                })
+                .map(|(r, _, _)| *r)
+                .unwrap_or_else(|| panic!("expected single horizontal row at {width}px"));
+            assert!(
+                !rects.iter().any(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5 && *fill == CARD
+                }),
+                "narrow row must not fall back to the tall stacked card at {width}px"
+            );
+
+            assert!(
+                texts.iter().any(|(_, _, t)| t == open_label),
+                "expected {open_label:?} action at {width}px"
+            );
+            if open_label == "Open" {
+                assert!(
+                    !texts.iter().any(|(_, _, t)| t == "Open Dashboard"),
+                    "compact row uses short Open label at {width}px"
+                );
+            }
+
+            let tunnel = texts
+                .iter()
+                .find(|(_, _, t)| t.starts_with("Tunnel:"))
+                .map(|(p, s, _)| egui::Rect::from_min_size(*p, *s))
+                .unwrap_or_else(|| panic!("tunnel line painted at {width}px"));
+            let copy_text = texts
+                .iter()
+                .find(|(_, _, t)| t == "Copy")
+                .map(|(p, s, _)| *p + *s * 0.5)
+                .unwrap_or_else(|| panic!("Copy button painted at {width}px"));
+            let copy_rect = rects
+                .iter()
+                .filter(|(r, _, _)| r.contains(copy_text))
+                .min_by(|a, b| a.0.area().partial_cmp(&b.0.area()).unwrap())
+                .map(|(r, _, _)| *r)
+                .expect("Copy button background painted");
+            let controls: Vec<egui::Rect> = rects
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 8
+                        && (r.height() - 30.0).abs() < 0.5
+                        && plate.contains_rect(*r)
+                        && *fill != egui::Color32::TRANSPARENT
+                })
+                .map(|(r, _, _)| *r)
+                .collect();
+            let expected_controls = if full_power { 3 } else { 1 };
+            assert_eq!(
+                controls.len(),
+                expected_controls,
+                "expected {expected_controls} power control(s) at {width}px: {controls:?}"
+            );
+            for button in std::iter::once(copy_rect).chain(controls.iter().copied()) {
+                assert!(
+                    plate.shrink(4.0).contains_rect(button),
+                    "button {button:?} escaped the row {plate:?} at {width}px"
+                );
+            }
+            assert!(
+                !overlaps(tunnel, copy_rect),
+                "tunnel text sits under Copy at {width}px: {tunnel:?} vs {copy_rect:?}"
+            );
+            for (i, a) in controls.iter().enumerate() {
+                assert!(
+                    !overlaps(*a, copy_rect),
+                    "power control overlaps Copy at {width}px: {a:?} vs {copy_rect:?}"
+                );
+                for b in controls.iter().skip(i + 1) {
+                    assert!(
+                        !overlaps(*a, *b),
+                        "power controls overlap at {width}px: {a:?} vs {b:?}"
+                    );
+                }
+            }
+            if width <= 320.0 {
+                assert!(
+                    rendered
+                        .iter()
+                        .any(|t| t == "…" || t.starts_with("Tunnel:")),
+                    "narrow row keeps an ellipsized tunnel label: {rendered:?}"
+                );
+                assert!(
+                    rendered
+                        .iter()
+                        .filter(|t| *t == "…" || t.starts_with("Tunnel:"))
+                        .all(|t| t == "…" || t.ends_with('…')),
+                    "narrow tunnel label is truncated with an ellipsis: {rendered:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_power_menu_lists_actions_and_dispatches() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 700.0));
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha SMP",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.cards[0].tunnel = "mcgraw-peru.tun.ply.gg".to_string();
+        state.cards[0].port = 25565;
+        state.cards[0].playit = true;
+        let mut actions: Vec<Action> = Vec::new();
+        let run = |ctx: &egui::Context,
+                   state: &mut HubState,
+                   actions: &mut Vec<Action>,
+                   events: Vec<egui::Event>,
+                   time: f64|
+         -> (Vec<egui::Rect>, Vec<(egui::Pos2, egui::Vec2, String)>) {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(650.0, 700.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(650.0);
+                                grid(ui, state, actions);
+                            },
+                        );
+                    });
+                },
+            );
+            let rects = painted_rects(&output)
+                .into_iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 8
+                        && (r.height() - 30.0).abs() < 0.5
+                        && *fill != egui::Color32::TRANSPARENT
+                })
+                .map(|(r, _, _)| r)
+                .collect();
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            (rects, texts)
+        };
+
+        let (controls, _) = run(&ctx, &mut state, &mut actions, Vec::new(), 0.0);
+        assert_eq!(controls.len(), 1, "power controls collapsed to one button");
+        let center = controls[0].center();
+        let _ = run(
+            &ctx,
+            &mut state,
+            &mut actions,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.02,
+        );
+        let _ = run(
+            &ctx,
+            &mut state,
+            &mut actions,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.04,
+        );
+        assert_eq!(state.power_menu.as_deref(), Some("alpha"));
+        let mut texts = Vec::new();
+        for step in 1..=10 {
+            let (_, t) = run(
+                &ctx,
+                &mut state,
+                &mut actions,
+                Vec::new(),
+                0.04 + step as f64 * 0.05,
+            );
+            texts = t;
+        }
+        for label in ["Restart", "Pause", "Stop"] {
+            assert!(
+                texts.iter().any(|(_, _, t)| t == label),
+                "collapsed power menu shows {label:?}"
+            );
+        }
+        let click_label = |ctx: &egui::Context,
+                           state: &mut HubState,
+                           actions: &mut Vec<Action>,
+                           texts: &[(egui::Pos2, egui::Vec2, String)],
+                           label: &str,
+                           time: f64| {
+            let (pos, size, _) = texts
+                .iter()
+                .find(|(_, _, t)| t == label)
+                .unwrap_or_else(|| panic!("missing menu item {label:?}"))
+                .clone();
+            let click = pos + size * 0.5;
+            let _ = run(
+                ctx,
+                state,
+                actions,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                time,
+            );
+            let _ = run(
+                ctx,
+                state,
+                actions,
+                vec![egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                time + 0.02,
+            );
+        };
+        click_label(&ctx, &mut state, &mut actions, &texts, "Restart", 0.7);
+        assert!(
+            actions.contains(&Action::Restart("alpha".into())),
+            "Restart menu item dispatches: {actions:?}"
+        );
+        assert_eq!(state.power_menu, None);
+
+        // Paused servers show Resume instead of Pause and dispatch it.
+        actions.clear();
+        state.cards[0].state = ServerState::Paused;
+        let (controls, _) = run(&ctx, &mut state, &mut actions, Vec::new(), 0.8);
+        let center = controls[0].center();
+        let _ = run(
+            &ctx,
+            &mut state,
+            &mut actions,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.82,
+        );
+        let _ = run(
+            &ctx,
+            &mut state,
+            &mut actions,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.84,
+        );
+        assert_eq!(state.power_menu.as_deref(), Some("alpha"));
+        let mut texts = Vec::new();
+        for step in 1..=10 {
+            let (_, t) = run(
+                &ctx,
+                &mut state,
+                &mut actions,
+                Vec::new(),
+                0.84 + step as f64 * 0.05,
+            );
+            texts = t;
+        }
+        assert!(texts.iter().any(|(_, _, t)| t == "Resume"));
+        assert!(!texts.iter().any(|(_, _, t)| t == "Pause"));
+        click_label(&ctx, &mut state, &mut actions, &texts, "Resume", 1.4);
+        assert!(
+            actions.contains(&Action::Resume("alpha".into())),
+            "Resume menu item dispatches: {actions:?}"
+        );
+        assert_eq!(state.power_menu, None);
+    }
+
+    #[test]
+    fn offline_server_row_stays_horizontal_at_tight_widths() {
+        for (width, labelled_start) in [(900.0f32, true), (360.0, false)] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::apply(&ctx);
+            let mut state = state_with(vec![card(
+                "alpha",
+                "Alpha SMP",
+                ServerKind::Managed,
+                ServerState::Offline,
+            )]);
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 700.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(width);
+                                grid(ui, &mut state, &mut actions);
+                            },
+                        );
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+            let plate = rects
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - SERVER_ROW_HEIGHT).abs() < 0.5 && *fill == CARD
+                })
+                .map(|(r, _, _)| *r)
+                .unwrap_or_else(|| panic!("expected horizontal offline row at {width}px"));
+            assert!(!rects.iter().any(|(r, rad, fill)| {
+                *rad == 14 && (r.height() - CARD_HEIGHT).abs() < 0.5 && *fill == CARD
+            }));
+            if labelled_start {
+                assert!(texts.iter().any(|(_, _, t)| t == "Start"));
+                assert!(texts.iter().any(|(_, _, t)| t == "Open Dashboard"));
+            } else {
+                assert!(!texts.iter().any(|(_, _, t)| t == "Start"));
+                assert!(texts.iter().any(|(_, _, t)| t == "Open"));
+            }
+            let controls: Vec<egui::Rect> = rects
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 8
+                        && (r.height() - 30.0).abs() < 0.5
+                        && plate.contains_rect(*r)
+                        && *fill != egui::Color32::TRANSPARENT
+                })
+                .map(|(r, _, _)| *r)
+                .collect();
+            assert_eq!(controls.len(), 1, "one Start control at {width}px");
+            assert!(plate.shrink(4.0).contains_rect(controls[0]));
+        }
+    }
+
+    #[test]
+    fn published_tunnel_rows_stay_on_one_row_with_compact_status_dot() {
+        let long = "a-very-long-tunnel-hostname-that-needs-eliding.joinmc.link";
+        let overlaps = |a: egui::Rect, b: egui::Rect| {
+            let i = a.intersect(b);
+            i.width() > 0.5 && i.height() > 0.5
+        };
+        for (width, compact_badge) in [
+            (1400.0f32, false),
+            (560.0, true),
+            (460.0, true),
+            (360.0, true),
+            (320.0, true),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::apply(&ctx);
+            let mut state = state_with(vec![card(
+                "alpha",
+                "Alpha SMP",
+                ServerKind::Managed,
+                ServerState::Online,
+            )]);
+            state.cards[0].tunnel = long.to_string();
+            state.cards[0].port = 25565;
+            state.cards[0].playit = true;
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let pane_w = ui.available_width();
+                        published_tunnels(ui, pane_w, &mut state, &mut actions);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rendered = painted_row_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+
+            let plate = rects
+                .iter()
+                .filter(|(r, rad, fill)| *rad == 14 && *fill == CARD && r.width() > 200.0)
+                .max_by(|a, b| a.0.area().partial_cmp(&b.0.area()).unwrap())
+                .map(|(r, _, _)| *r)
+                .unwrap_or_else(|| panic!("published tunnel card painted at {width}px"));
+            let smallest_rect = |at: egui::Pos2| -> egui::Rect {
+                rects
+                    .iter()
+                    .filter(|(r, _, _)| r.contains(at))
+                    .min_by(|a, b| a.0.area().partial_cmp(&b.0.area()).unwrap())
+                    .map(|(r, _, _)| *r)
+                    .expect("control background painted")
+            };
+            let copy_center = texts
+                .iter()
+                .find(|(_, _, t)| t == "Copy")
+                .map(|(p, s, _)| *p + *s * 0.5)
+                .unwrap_or_else(|| panic!("Copy button painted at {width}px"));
+            let playit_center = texts
+                .iter()
+                .find(|(_, _, t)| t == "Playit: on")
+                .map(|(p, s, _)| *p + *s * 0.5)
+                .unwrap_or_else(|| panic!("Playit button painted at {width}px"));
+            let copy_rect = smallest_rect(copy_center);
+            let playit_rect = smallest_rect(playit_center);
+            let badge_rect = if compact_badge {
+                assert!(
+                    !texts.iter().any(|(_, _, t)| t == "Tunnel Active"),
+                    "tight row collapses the status pill to a dot at {width}px"
+                );
+                rects
+                    .iter()
+                    .find(|(r, rad, fill)| {
+                        *rad == 12
+                            && (r.height() - 24.0).abs() < 0.5
+                            && r.width() < 40.0
+                            && *fill == Color32::from_rgb(6, 46, 34)
+                    })
+                    .map(|(r, _, _)| *r)
+                    .unwrap_or_else(|| panic!("compact status dot painted at {width}px"))
+            } else {
+                let center = texts
+                    .iter()
+                    .find(|(_, _, t)| t == "Tunnel Active")
+                    .map(|(p, s, _)| *p + *s * 0.5)
+                    .unwrap_or_else(|| panic!("Tunnel Active pill painted at {width}px"));
+                smallest_rect(center)
+            };
+            let controls = [badge_rect, copy_rect, playit_rect];
+            for a in controls {
+                assert!(
+                    plate.shrink(4.0).contains_rect(a),
+                    "control {a:?} escaped the card {plate:?} at {width}px"
+                );
+            }
+            for (i, a) in controls.iter().enumerate() {
+                for b in controls.iter().skip(i + 1) {
+                    assert!(
+                        !overlaps(*a, *b),
+                        "tunnel controls overlap at {width}px: {a:?} vs {b:?}"
+                    );
+                }
+            }
+            let align_y = controls[0].center().y;
+            assert!(
+                (controls[1].center().y - align_y).abs() <= 2.0
+                    && (controls[2].center().y - align_y).abs() <= 2.0,
+                "tunnel controls share one horizontal line at {width}px: {controls:?}"
+            );
+            let local_text = texts
+                .iter()
+                .find(|(_, _, t)| t.starts_with("127.0.0.1:"))
+                .map(|(p, s, _)| egui::Rect::from_min_size(*p, *s))
+                .unwrap_or_else(|| panic!("local address painted at {width}px"));
+            let url_text = texts
+                .iter()
+                .find(|(_, _, t)| t.starts_with('a') && t.contains('-'))
+                .map(|(p, s, _)| egui::Rect::from_min_size(*p, *s))
+                .unwrap_or_else(|| panic!("public address painted at {width}px"));
+            let controls_top = controls
+                .iter()
+                .map(|r| r.min.y)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                controls_top < local_text.min.y,
+                "controls stay on the right side of the card instead of wrapping \
+                 below the addresses at {width}px ({controls_top} vs {})",
+                local_text.min.y
+            );
+            for control in controls {
+                assert!(
+                    !overlaps(control, local_text) && !overlaps(control, url_text),
+                    "control overlaps address text at {width}px: {control:?} vs {local_text:?}/{url_text:?}"
+                );
+            }
+            if compact_badge {
+                let arrow_idx = rendered
+                    .iter()
+                    .position(|t| t == "→")
+                    .unwrap_or_else(|| panic!("address arrow painted at {width}px: {rendered:?}"));
+                assert!(
+                    rendered[..arrow_idx]
+                        .iter()
+                        .any(|t| t == "…" || t.starts_with("127")),
+                    "tight row keeps the local address: {rendered:?}"
+                );
+                assert!(
+                    rendered[arrow_idx + 1..].iter().any(|t| t.ends_with('…')),
+                    "tight row truncates the long public URL with an ellipsis: {rendered:?}"
+                );
+            } else {
+                assert!(
+                    rendered.iter().any(|t| t == long),
+                    "wide row shows the full public URL without eliding"
+                );
+                let controls_left = controls
+                    .iter()
+                    .map(|r| r.min.x)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    url_text.max.x <= controls_left + 1.0,
+                    "wide row keeps the full address clear of the controls at {width}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tunnel_status_dot_shows_full_tooltip_on_hover() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 700.0));
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha SMP",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.cards[0].tunnel = "alpha.joinmc.link".to_string();
+        state.cards[0].port = 25565;
+        state.cards[0].playit = true;
+        let mut actions = Vec::new();
+        let render = |ctx: &egui::Context,
+                      state: &mut HubState,
+                      actions: &mut Vec<Action>,
+                      events: Vec<egui::Event>,
+                      time: f64|
+         -> (Vec<egui::Rect>, Vec<(egui::Pos2, egui::Vec2, String)>) {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let pane_w = ui.available_width();
+                        published_tunnels(ui, pane_w, state, actions);
+                    });
+                },
+            );
+            let rects = painted_rects(&output)
+                .into_iter()
+                .map(|(r, _, _)| r)
+                .collect();
+            let texts = painted_texts(&output);
+            output.drop_without_applying_deltas();
+            (rects, texts)
+        };
+        let (rects, texts) = render(&ctx, &mut state, &mut actions, Vec::new(), 0.0);
+        assert!(!texts.iter().any(|(_, _, t)| t == "Tunnel Active"));
+        let dot = rects
+            .into_iter()
+            .find(|r| (r.height() - 24.0).abs() < 0.5 && r.width() < 36.0 && r.width() > 12.0)
+            .expect("compact status dot");
+        let center = dot.center();
+        let _ = render(
+            &ctx,
+            &mut state,
+            &mut actions,
+            vec![egui::Event::PointerMoved(center)],
+            0.1,
+        );
+        let mut shown = Vec::new();
+        for step in 1..=8 {
+            let (_, t) = render(
+                &ctx,
+                &mut state,
+                &mut actions,
+                Vec::new(),
+                0.1 + step as f64 * 0.15,
+            );
+            shown = t;
+        }
+        let joined = shown
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            shown.iter().any(|(_, _, t)| t == "Tunnel Active"),
+            "hovering the compact status dot shows the full status tooltip: {joined}"
+        );
+    }
+
+    #[test]
+    fn wide_server_card_keeps_tunnel_and_copy_grouped_left() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let host = "mcgraw-peru.tun.ply.gg";
+        for width in [900.0f32, 1400.0] {
+            let mut state = state_with(vec![card(
+                "alpha",
+                "Alpha SMP",
+                ServerKind::Managed,
+                ServerState::Online,
+            )]);
+            state.cards[0].tunnel = host.to_string();
+            state.cards[0].port = 25565;
+            state.cards[0].playit = true;
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 700.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(width);
+                                grid(ui, &mut state, &mut actions);
+                            },
+                        );
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+
+            let plate = rects
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 14 && (r.height() - SERVER_ROW_HEIGHT).abs() < 0.5 && *fill == CARD
+                })
+                .map(|(r, _, _)| *r)
+                .unwrap_or_else(|| panic!("expected full-width server row at {width}px"));
+            let tunnel = texts
+                .iter()
+                .find(|(_, _, t)| t.starts_with("Tunnel:"))
+                .map(|(p, s, t)| {
+                    (*t == format!("Tunnel: {host}")).then_some(egui::Rect::from_min_size(*p, *s))
+                })
+                .flatten()
+                .unwrap_or_else(|| panic!("full tunnel line painted at {width}px"));
+            let copy_center = texts
+                .iter()
+                .find(|(_, _, t)| t == "Copy")
+                .map(|(p, s, _)| *p + *s * 0.5)
+                .unwrap_or_else(|| panic!("Copy button painted at {width}px"));
+            let copy_rect = rects
+                .iter()
+                .filter(|(r, _, _)| r.contains(copy_center))
+                .min_by(|a, b| a.0.area().partial_cmp(&b.0.area()).unwrap())
+                .map(|(r, _, _)| *r)
+                .expect("Copy button background painted");
+            let gap = copy_rect.min.x - tunnel.max.x;
+            assert!(
+                (0.0..=16.0).contains(&gap),
+                "tunnel address and Copy stay tightly grouped at {width}px (gap {gap:.1})"
+            );
+            assert!(
+                (tunnel.center().y - copy_rect.center().y).abs() <= 4.0,
+                "Copy sits on the tunnel address row at {width}px"
+            );
+            let controls: Vec<egui::Rect> = rects
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 8
+                        && (r.height() - 30.0).abs() < 0.5
+                        && plate.contains_rect(*r)
+                        && *fill != egui::Color32::TRANSPARENT
+                })
+                .map(|(r, _, _)| *r)
+                .collect();
+            assert!(!controls.is_empty(), "power controls painted at {width}px");
+            let controls_left = controls
+                .iter()
+                .map(|r| r.min.x)
+                .fold(f32::INFINITY, f32::min);
+            let empty_space = controls_left - copy_rect.max.x;
+            assert!(
+                empty_space >= 80.0,
+                "extra width sits between the tunnel/Copy group and controls at \
+                 {width}px (only {empty_space:.1}px)"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_published_tunnel_row_keeps_addresses_grouped_left() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let host = "mcgraw-peru.tun.ply.gg";
+        for width in [900.0f32, 1400.0] {
+            let mut state = state_with(vec![card(
+                "creative",
+                "creative",
+                ServerKind::Managed,
+                ServerState::Online,
+            )]);
+            state.cards[0].tunnel = host.to_string();
+            state.cards[0].port = 25565;
+            state.cards[0].playit = true;
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let pane_w = ui.available_width();
+                        published_tunnels(ui, pane_w, &mut state, &mut actions);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+
+            let find_text = |label: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(_, _, t)| t == label)
+                    .map(|(p, s, _)| egui::Rect::from_min_size(*p, *s))
+                    .unwrap_or_else(|| panic!("{label:?} painted at {width}px"))
+            };
+            let smallest_rect = |at: egui::Pos2| -> egui::Rect {
+                rects
+                    .iter()
+                    .filter(|(r, _, _)| r.contains(at))
+                    .min_by(|a, b| a.0.area().partial_cmp(&b.0.area()).unwrap())
+                    .map(|(r, _, _)| *r)
+                    .expect("control background painted")
+            };
+            let local = find_text("127.0.0.1:25565");
+            let arrow = find_text("→");
+            let url = find_text(host);
+            let first_gap = arrow.min.x - local.max.x;
+            let second_gap = url.min.x - arrow.max.x;
+            assert!(
+                (0.0..=12.0).contains(&first_gap) && (0.0..=12.0).contains(&second_gap),
+                "local → public address stay tightly grouped at {width}px \
+                 ({first_gap:.1}, {second_gap:.1})"
+            );
+            let badge_rect = smallest_rect(find_text("Tunnel Active").center());
+            let copy_rect = smallest_rect(find_text("Copy").center());
+            let playit_rect = smallest_rect(find_text("Playit: on").center());
+            let controls_left = [badge_rect, copy_rect, playit_rect]
+                .iter()
+                .map(|r| r.min.x)
+                .fold(f32::INFINITY, f32::min);
+            let empty_space = controls_left - url.max.x;
+            assert!(
+                empty_space >= 80.0,
+                "extra width sits between the address group and right-side controls \
+                 at {width}px (only {empty_space:.1}px)"
+            );
+            let control_y = badge_rect.center().y;
+            assert!(
+                (copy_rect.center().y - control_y).abs() <= 2.0
+                    && (playit_rect.center().y - control_y).abs() <= 2.0,
+                "right-side controls share one row at {width}px"
+            );
+        }
+    }
+
+    #[test]
+    fn server_row_transitions_glide_with_ease_out() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 700.0));
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha SMP",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.cards[0].tunnel = "alpha.joinmc.link".to_string();
+        state.cards[0].port = 25565;
+        state.cards[0].playit = true;
+        let mut actions = Vec::new();
+        let mut render = |width: f32,
+                          time: f64|
+         -> (
+            Vec<(egui::Pos2, egui::Vec2, String)>,
+            Vec<(egui::Rect, u8, egui::Color32)>,
+        ) {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 700.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(width);
+                                grid(ui, &mut state, &mut actions);
+                            },
+                        );
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+            (texts, rects)
+        };
+        let open_rect = |texts: &[(egui::Pos2, egui::Vec2, String)],
+                         rects: &[(egui::Rect, u8, egui::Color32)]|
+         -> egui::Rect {
+            let _ = texts;
+            rects
+                .iter()
+                .filter(|(r, rad, _)| {
+                    *rad == 10
+                        && (r.height() - 34.0).abs() < 0.5
+                        && r.width() > 50.0
+                        && r.width() < 170.0
+                })
+                .map(|(r, _, _)| *r)
+                .max_by(|a, b| a.width().partial_cmp(&b.width()).unwrap())
+                .expect("open button background")
+        };
+        let power_rects =
+            |rects: &[(egui::Rect, u8, egui::Color32)]| -> Vec<(egui::Rect, egui::Color32)> {
+                rects
+                    .iter()
+                    .filter(|(r, rad, fill)| {
+                        *rad == 8
+                            && (r.height() - 30.0).abs() < 0.5
+                            && *fill != egui::Color32::TRANSPARENT
+                    })
+                    .map(|(r, _, fill)| (*r, *fill))
+                    .collect()
+            };
+
+        let (texts0, rects0) = render(900.0, 0.0);
+        let open0 = open_rect(&texts0, &rects0);
+        assert!(
+            (open0.width() - ROW_OPEN_FULL_WIDTH).abs() < 1.5,
+            "wide row shows the full-width Open Dashboard button"
+        );
+        assert_eq!(power_rects(&rects0).len(), 3);
+        assert!(texts0.iter().any(|(_, _, t)| t == "Open Dashboard"));
+
+        // Collapse to the tight row: Open width and power controls animate.
+        let mut open_widths = Vec::new();
+        let mut saw_both_labels = false;
+        let mut saw_fading_control = false;
+        let mut saw_crossfade_controls = false;
+        let mut final_texts = Vec::new();
+        for step in 1..=8 {
+            let time = step as f64 * 0.04;
+            let (texts, rects) = render(360.0, time);
+            let open = open_rect(&texts, &rects);
+            open_widths.push(open.width());
+            let has_full = texts.iter().any(|(_, _, t)| t == "Open Dashboard");
+            let has_compact = texts.iter().any(|(_, _, t)| t == "Open");
+            saw_both_labels |= has_full && has_compact;
+            let controls = power_rects(&rects);
+            if controls.len() > 1 {
+                saw_crossfade_controls = true;
+            }
+            saw_fading_control |= controls
+                .iter()
+                .any(|(_, fill)| fill.a() > 0 && fill.a() < 255);
+            if step == 8 {
+                final_texts = texts;
+                assert!((open.width() - ROW_OPEN_COMPACT_WIDTH).abs() < 0.5);
+                assert!(!has_full && has_compact);
+                assert_eq!(controls.len(), 1, "collapsed power icon settled");
+            }
+        }
+        assert!(
+            open_widths.windows(2).all(|w| w[1] <= w[0] + 0.01),
+            "Open button width glides monotonically: {open_widths:?}"
+        );
+        assert!(
+            open_widths
+                .iter()
+                .any(|w| *w > ROW_OPEN_COMPACT_WIDTH + 2.0 && *w < ROW_OPEN_FULL_WIDTH - 2.0),
+            "Open button passes through intermediate widths: {open_widths:?}"
+        );
+        assert!(
+            saw_both_labels,
+            "Open Dashboard / Open labels cross-fade during the resize"
+        );
+        assert!(
+            saw_fading_control,
+            "power controls fade opacity while collapsing"
+        );
+        assert!(
+            saw_crossfade_controls,
+            "three power buttons cross-fade with the single controls icon"
+        );
+        assert!(!final_texts.iter().any(|(_, _, t)| t == "Open Dashboard"));
+
+        let _ = render(360.0, 0.36);
+        let _ = render(360.0, 0.42);
+        assert!(
+            !ctx.requested_repaint_last_pass(),
+            "settled compact server row requests no repaints"
+        );
+
+        // Expand back: the same animation runs in reverse.
+        let mut expand_widths = Vec::new();
+        let mut expand_texts = Vec::new();
+        for step in 1..=8 {
+            let time = 0.42 + step as f64 * 0.04;
+            let (texts, rects) = render(900.0, time);
+            let open = open_rect(&texts, &rects);
+            expand_widths.push(open.width());
+            if step == 8 {
+                expand_texts = texts;
+                assert!((open.width() - ROW_OPEN_FULL_WIDTH).abs() < 0.5);
+                assert_eq!(power_rects(&rects).len(), 3);
+            }
+        }
+        assert!(
+            expand_widths.windows(2).all(|w| w[1] >= w[0] - 0.01),
+            "Open button width glides back out monotonically: {expand_widths:?}"
+        );
+        assert!(
+            expand_widths
+                .iter()
+                .any(|w| *w > ROW_OPEN_COMPACT_WIDTH + 2.0 && *w < ROW_OPEN_FULL_WIDTH - 2.0),
+            "expanding Open button passes through intermediate widths: {expand_widths:?}"
+        );
+        assert!(
+            expand_texts.iter().any(|(_, _, t)| t == "Open Dashboard")
+                && !expand_texts.iter().any(|(_, _, t)| t == "Open")
+        );
+    }
+
+    #[test]
+    fn published_tunnel_badge_collapses_to_dot_with_animation_and_idle_quiet() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        let mut state = state_with(vec![card(
+            "alpha",
+            "Alpha SMP",
+            ServerKind::Managed,
+            ServerState::Online,
+        )]);
+        state.cards[0].tunnel = "alpha.joinmc.link".to_string();
+        state.cards[0].port = 25565;
+        state.cards[0].playit = true;
+        let mut actions = Vec::new();
+        let mut render = |width: f32,
+                          time: f64|
+         -> (
+            Vec<(egui::Pos2, egui::Vec2, String)>,
+            Vec<(egui::Rect, u8, egui::Color32)>,
+        ) {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let pane_w = ui.available_width();
+                        published_tunnels(ui, pane_w, &mut state, &mut actions);
+                    });
+                },
+            );
+            let texts = painted_texts(&output);
+            let rects = painted_rects(&output);
+            output.drop_without_applying_deltas();
+            (texts, rects)
+        };
+        let badge_rect = |rects: &[(egui::Rect, u8, egui::Color32)]| -> egui::Rect {
+            rects
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 12
+                        && (r.height() - 24.0).abs() < 0.5
+                        && *fill == Color32::from_rgb(6, 46, 34)
+                        && r.width() > 10.0
+                        && r.width() < 200.0
+                })
+                .map(|(r, _, _)| *r)
+                .expect("status pill painted")
+        };
+
+        let (wide_texts, wide_rects) = render(1400.0, 0.0);
+        let wide_badge = badge_rect(&wide_rects);
+        assert!(
+            wide_badge.width() > 60.0,
+            "wide row shows the labelled status pill"
+        );
+        assert!(wide_texts.iter().any(|(_, _, t)| t == "Tunnel Active"));
+
+        let mut widths = Vec::new();
+        let mut saw_label_fading = false;
+        let mut final_texts = Vec::new();
+        for step in 1..=8 {
+            let time = step as f64 * 0.04;
+            let (texts, rects) = render(360.0, time);
+            let badge = badge_rect(&rects);
+            widths.push(badge.width());
+            if texts.iter().any(|(_, _, t)| t == "Tunnel Active") {
+                saw_label_fading = true;
+            }
+            if step == 8 {
+                assert!((badge.width() - 22.0).abs() < 0.5);
+                assert!(
+                    !texts.iter().any(|(_, _, t)| t == "Tunnel Active"),
+                    "compact row hides the status label"
+                );
+                final_texts = texts;
+            }
+        }
+        assert!(
+            widths.windows(2).all(|w| w[1] <= w[0] + 0.01),
+            "status pill width collapses monotonically: {widths:?}"
+        );
+        assert!(
+            widths
+                .iter()
+                .any(|w| *w > 22.0 + 2.0 && *w < wide_badge.width() - 2.0),
+            "status pill passes through intermediate widths: {widths:?}"
+        );
+        assert!(
+            saw_label_fading,
+            "the Tunnel Active label remains visible while fading out"
+        );
+        assert!(!final_texts.iter().any(|(_, _, t)| t == "Tunnel Active"));
+
+        let _ = render(360.0, 0.36);
+        let _ = render(360.0, 0.42);
+        assert!(
+            !ctx.requested_repaint_last_pass(),
+            "settled compact tunnel row requests no repaints"
+        );
+
+        let mut expand_widths = Vec::new();
+        let mut expand_texts = Vec::new();
+        for step in 1..=8 {
+            let time = 0.42 + step as f64 * 0.04;
+            let (texts, rects) = render(1400.0, time);
+            let badge = badge_rect(&rects);
+            expand_widths.push(badge.width());
+            if step == 8 {
+                expand_texts = texts;
+                assert!((badge.width() - wide_badge.width()).abs() < 0.5);
+            }
+        }
+        assert!(
+            expand_widths.windows(2).all(|w| w[1] >= w[0] - 0.01),
+            "status pill width expands monotonically: {expand_widths:?}"
+        );
+        assert!(
+            expand_widths
+                .iter()
+                .any(|w| *w > 22.0 + 2.0 && *w < wide_badge.width() - 2.0),
+            "expanding status pill passes through intermediate widths: {expand_widths:?}"
+        );
+        assert!(expand_texts.iter().any(|(_, _, t)| t == "Tunnel Active"));
     }
 }

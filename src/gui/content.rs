@@ -144,40 +144,52 @@ pub fn content_tab(
                     ui.add_space(6.0);
                 }
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if theme::action_button(ui, "content-add-jar", "Add Plugin JAR…", true)
-                        .clicked()
-                    {
-                        action = Some(ContentAction::PickJar);
-                    }
-                    if theme::action_button(
+                let helper_text = "Stop the server to enable, disable or delete plugins.";
+                let button_font = egui::FontId::proportional(12.0);
+                let helper_font = egui::FontId::proportional(11.0);
+                let add_w =
+                    super::sidebar::text_width(ui, "Add Plugin JAR…", button_font.clone()) + 26.0;
+                let open_w =
+                    super::sidebar::text_width(ui, "Open plugins folder", button_font.clone())
+                        + 26.0;
+                let refresh_w = super::sidebar::text_width(ui, "⟳ Refresh", button_font) + 26.0;
+                let helper_w = super::sidebar::text_width(ui, helper_text, helper_font);
+                let inline_helper = online
+                    && ui.available_width() >= add_w + open_w + refresh_w + helper_w + 8.0 * 4.0;
+
+                let row_fits = ui.available_width() >= add_w + open_w + refresh_w + 8.0 * 2.0 + 8.0;
+                if row_fits {
+                    content_toolbar_row(
                         ui,
-                        "content-open-folder",
-                        "Open plugins folder",
-                        true,
-                    )
-                    .clicked()
-                    {
-                        action = Some(ContentAction::Reveal(server_dir.join("plugins")));
-                    }
-                    if online {
-                        ui.label(
-                            RichText::new("Stop the server to enable, disable or delete plugins.")
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if theme::refresh_button(
+                        state,
+                        commands,
+                        server_dir,
+                        online,
+                        inline_helper,
+                        helper_text,
+                        &mut action,
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        if theme::action_button(ui, "content-add-jar", "Add Plugin JAR…", true)
+                            .clicked()
+                        {
+                            action = Some(ContentAction::PickJar);
+                        }
+                        if theme::action_button(
                             ui,
-                            "content-refresh",
-                            "Refresh",
-                            !state.loading,
+                            "content-open-folder",
+                            "Open plugins folder",
+                            true,
                         )
-                        .on_hover_text("Re-scan the plugins folder")
                         .clicked()
+                        {
+                            action = Some(ContentAction::Reveal(server_dir.join("plugins")));
+                        }
+                        if theme::refresh_button(ui, "content-refresh", "Refresh", !state.loading)
+                            .on_hover_text("Re-scan the plugins folder")
+                            .clicked()
                         {
                             state.error = None;
                             state.loading = true;
@@ -185,7 +197,14 @@ pub fn content_tab(
                         }
                         theme::refresh_indicator(ui, state.loading, "Refreshing…");
                     });
-                });
+                }
+                if online && !inline_helper {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(helper_text).size(11.0).color(theme::MUTED))
+                            .wrap(),
+                    );
+                }
                 ui.add_space(12.0);
 
                 if !state.loaded {
@@ -197,13 +216,7 @@ pub fn content_tab(
                         120.0,
                     );
                 } else if state.rows.is_empty() {
-                    theme::empty_state(
-                        ui,
-                        icons::NavIcon::Package,
-                        "No plugins yet",
-                        "Drop .jar files into /plugins or use Add Plugin JAR…",
-                        132.0,
-                    );
+                    plugin_drop_zone(ui);
                 }
 
                 for row in state.rows.clone() {
@@ -255,8 +268,92 @@ pub fn content_tab(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
+fn content_toolbar_row(
+    ui: &mut egui::Ui,
+    state: &mut ContentState,
+    commands: &mut Vec<EngineCmd>,
+    server_dir: &Path,
+    online: bool,
+    inline_helper: bool,
+    helper_text: &str,
+    action: &mut Option<ContentAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if theme::action_button(ui, "content-add-jar", "Add Plugin JAR…", true).clicked() {
+            *action = Some(ContentAction::PickJar);
+        }
+        if theme::action_button(ui, "content-open-folder", "Open plugins folder", true).clicked() {
+            *action = Some(ContentAction::Reveal(server_dir.join("plugins")));
+        }
+        if online && inline_helper {
+            ui.label(RichText::new(helper_text).size(11.0).color(theme::MUTED));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if theme::refresh_button(ui, "content-refresh", "Refresh", !state.loading)
+                .on_hover_text("Re-scan the plugins folder")
+                .clicked()
+            {
+                state.error = None;
+                state.loading = true;
+                commands.push(EngineCmd::Content(ContentCmd::List));
+            }
+            theme::refresh_indicator(ui, state.loading, "Refreshing…");
+        });
+    });
+}
+
 /// One plugin card: jar name, provenance line, and the action cell
 /// (Enable/Disable + two-step Delete).
+/// Dashed-border drop zone shown when no plugins are installed, matching the
+/// Migration Assistant drop zone styling.
+fn plugin_drop_zone(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let response = egui::Frame::new()
+        .fill(theme::SURFACE.gamma_multiply(0.35))
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width((width - 38.0).max(120.0));
+            ui.set_min_height(132.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                icons::nav(ui.painter(), rect, icons::NavIcon::Package, theme::ACCENT);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("No plugins yet")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Drop .jar files into /plugins or use Add Plugin JAR…")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    )
+                    .wrap()
+                    .halign(egui::Align::Center),
+                );
+            });
+        })
+        .response;
+    theme::dashed_border(
+        ui.painter(),
+        response.rect.shrink(1.0),
+        14.0,
+        theme::ACCENT.gamma_multiply(0.45),
+        8.0,
+        5.0,
+    );
+}
+
 fn plugin_row(
     ui: &mut egui::Ui,
     state: &mut ContentState,
@@ -304,14 +401,24 @@ fn plugin_row(
                                 commands.push(EngineCmd::Content(cmd));
                             }
                         }
-                        if theme::action_button(ui, ("content-cancel", &row.file_name), "Cancel", true)
-                            .clicked()
+                        if theme::action_button(
+                            ui,
+                            ("content-cancel", &row.file_name),
+                            "Cancel",
+                            true,
+                        )
+                        .clicked()
                         {
                             state.cancel_delete();
                         }
                     } else {
-                        if theme::action_button(ui, ("content-delete", &row.file_name), "Delete", true)
-                            .clicked()
+                        if theme::action_button(
+                            ui,
+                            ("content-delete", &row.file_name),
+                            "Delete",
+                            true,
+                        )
+                        .clicked()
                         {
                             state.request_delete(&row.file_name);
                         }
@@ -525,5 +632,127 @@ mod tests {
             Some(pos),
         );
         assert!(commands.is_empty(), "online → the toggle must not fire");
+    }
+
+    #[test]
+    fn toolbar_helper_text_moves_below_buttons_when_space_is_tight() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for (width, inline) in [
+            (1200.0f32, true),
+            (560.0, false),
+            (420.0, false),
+            (320.0, false),
+        ] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0));
+            let mut state = ContentState {
+                rows: vec![plugin("essentials.jar", true)],
+                loaded: true,
+                ..Default::default()
+            };
+            let mut commands = Vec::new();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = content_tab(
+                            ui,
+                            &mut state,
+                            ServerState::Online,
+                            Path::new("C:/server"),
+                            &mut commands,
+                        );
+                    });
+                },
+            );
+            let mut texts: Vec<(egui::Rect, String)> = Vec::new();
+            fn walk_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                        t.galley.text().to_string(),
+                    )),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk_text(s, out)),
+                    _ => {}
+                }
+            }
+            for clipped in &output.shapes {
+                walk_text(&clipped.shape, &mut texts);
+            }
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            fn walk_rect(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(r) => out.push(r.rect),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk_rect(s, out)),
+                    _ => {}
+                }
+            }
+            for clipped in &output.shapes {
+                walk_rect(&clipped.shape, &mut rects);
+            }
+            output.drop_without_applying_deltas();
+
+            let text_rect = |needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(_, t)| t.contains(needle))
+                    .map(|(r, _)| *r)
+                    .unwrap_or_else(|| panic!("{needle:?} missing at {width}px"))
+            };
+            let button_rect = |label: &str| -> egui::Rect {
+                let t = text_rect(label);
+                rects
+                    .iter()
+                    .filter(|r| r.contains(t.center()))
+                    .min_by(|a, b| a.area().partial_cmp(&b.area()).unwrap())
+                    .copied()
+                    .unwrap_or_else(|| panic!("{label} button background missing at {width}px"))
+            };
+            let helper = text_rect("Stop the server to enable");
+            let add = button_rect("Add Plugin JAR");
+            let open = button_rect("Open plugins folder");
+            let refresh = button_rect("Refresh");
+            let buttons = [add, open, refresh];
+            for (i, a) in buttons.iter().enumerate() {
+                for b in buttons.iter().skip(i + 1) {
+                    let overlap = a.intersect(*b);
+                    assert!(
+                        overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                        "toolbar buttons overlap at {width}px: {a:?} vs {b:?}"
+                    );
+                }
+                let overlap = a.intersect(helper);
+                assert!(
+                    overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                    "helper text overlaps a toolbar button at {width}px: {a:?} vs {helper:?}"
+                );
+            }
+            if inline {
+                assert!(
+                    (helper.center().y - refresh.center().y).abs() <= 8.0,
+                    "wide toolbars keep the helper inline at {width}px"
+                );
+                assert!(
+                    helper.max.x <= refresh.min.x + 0.5,
+                    "inline helper ends before Refresh at {width}px"
+                );
+            } else {
+                let button_bottom = buttons
+                    .iter()
+                    .map(|r| r.max.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    helper.min.y >= button_bottom - 0.5,
+                    "narrow toolbars move the helper onto its own line below the \
+                     buttons at {width}px ({:.1} vs {:.1})",
+                    helper.min.y,
+                    button_bottom
+                );
+            }
+        }
     }
 }

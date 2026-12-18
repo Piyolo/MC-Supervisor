@@ -158,6 +158,10 @@ pub fn files_tab(
         .id_salt("files-tab")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let inset = ui.spacing().scroll.bar_width + 10.0;
+            let content_w = (ui.available_width() - inset).max(120.0);
+            ui.set_min_width(content_w);
+            ui.set_max_width(content_w);
             theme::card_full(ui, |ui| {
                 ui.label(RichText::new("Files").size(18.0).strong());
                 ui.add_space(4.0);
@@ -176,65 +180,178 @@ pub fn files_tab(
                     ui.add_space(6.0);
                 }
 
-                // ---- server.properties form ------------------------------
+                // ---- server.properties form --------------------------
                 ui.label(RichText::new("server.properties").size(13.0).strong());
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("motd").size(12.0).color(theme::MUTED));
+                prop_field(ui, "motd", ui.available_width(), None, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.motd)
-                            .desired_width(360.0)
+                            .desired_width(f32::INFINITY)
                             .hint_text("A Minecraft Server"),
                     );
                 });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("server-port").size(12.0).color(theme::MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut state.port).desired_width(90.0));
-                    ui.label(RichText::new("gamemode").size(12.0).color(theme::MUTED));
-                    egui::ComboBox::from_id_salt("files-gamemode")
-                        .selected_text(state.gamemode.as_str())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for mode in ["survival", "creative", "adventure", "spectator"] {
-                                ui.selectable_value(&mut state.gamemode, mode.to_string(), mode);
-                            }
-                        });
-                    ui.label(RichText::new("difficulty").size(12.0).color(theme::MUTED));
-                    egui::ComboBox::from_id_salt("files-difficulty")
-                        .selected_text(state.difficulty.as_str())
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            for level in ["peaceful", "easy", "normal", "hard"] {
-                                ui.selectable_value(
-                                    &mut state.difficulty,
-                                    level.to_string(),
-                                    level,
+                ui.add_space(8.0);
+
+                let gap = 12.0;
+                let total_w = ui.available_width();
+                // Left column: 2-col row (gamemode/difficulty) over a 3-col
+                // row (max-players/view-distance/server-port). Right column:
+                // world options spanning both rows.
+                let right_w = (total_w * 0.30).clamp(210.0, 320.0).min(total_w * 0.45);
+                let left_w = (total_w - gap - right_w).max(180.0);
+                let col2 = ((left_w - gap) / 2.0).max(60.0);
+                let col3 = ((left_w - gap * 2.0) / 3.0).max(50.0);
+                let row2_h = 58.0;
+                let left_h = 48.0 + 8.0 + row2_h;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, left_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                prop_field(ui, "gamemode", col2, None, |ui| {
+                                    let modes = ["survival", "creative", "adventure", "spectator"]
+                                        .map(|mode| (mode.to_string(), mode.to_string()));
+                                    if let Some(picked) = theme::dropdown(
+                                        ui,
+                                        "files-gamemode",
+                                        col2,
+                                        &state.gamemode,
+                                        &state.gamemode.clone(),
+                                        modes,
+                                    ) {
+                                        state.gamemode = picked;
+                                    }
+                                });
+                                prop_field(ui, "difficulty", col2, None, |ui| {
+                                    let levels = ["peaceful", "easy", "normal", "hard"]
+                                        .map(|level| (level.to_string(), level.to_string()));
+                                    if let Some(picked) = theme::dropdown(
+                                        ui,
+                                        "files-difficulty",
+                                        col2,
+                                        &state.difficulty,
+                                        &state.difficulty.clone(),
+                                        levels,
+                                    ) {
+                                        state.difficulty = picked;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                prop_field(
+                                    ui,
+                                    "max-players",
+                                    col3,
+                                    Some("1–20 (free edition)"),
+                                    |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut state.max_players)
+                                                .desired_width(col3),
+                                        );
+                                    },
                                 );
-                            }
+                                prop_field(ui, "view-distance", col3, None, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.view_distance)
+                                            .desired_width(col3),
+                                    );
+                                });
+                                prop_field(ui, "server-port", col3, None, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.port)
+                                            .desired_width(col3),
+                                    );
+                                });
+                            });
+                        },
+                    );
+                    egui::Frame::new()
+                        .fill(theme::SURFACE.gamma_multiply(0.35))
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            let inner_w = (right_w - 24.0).max(60.0);
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, left_h - 24.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_min_width(inner_w);
+                                    ui.label(
+                                        RichText::new("world options")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.add_space(10.0);
+                                    let label_font = egui::FontId::proportional(11.5);
+                                    let label_col_w = ["online-mode", "pvp"]
+                                        .iter()
+                                        .map(|label| {
+                                            super::sidebar::text_width(
+                                                ui,
+                                                label,
+                                                label_font.clone(),
+                                            )
+                                        })
+                                        .fold(0.0f32, f32::max)
+                                        + 1.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(label_col_w, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left(), rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            "online-mode",
+                                            label_font.clone(),
+                                            theme::MUTED,
+                                        );
+                                        if theme::toggle_switch(
+                                            ui,
+                                            "files-online-mode",
+                                            state.online_mode,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.online_mode = !state.online_mode;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(label_col_w, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left(), rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            "pvp",
+                                            label_font.clone(),
+                                            theme::MUTED,
+                                        );
+                                        if theme::toggle_switch(ui, "files-pvp", state.pvp)
+                                            .clicked()
+                                        {
+                                            state.pvp = !state.pvp;
+                                        }
+                                    });
+                                },
+                            );
                         });
                 });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("max-players").size(12.0).color(theme::MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut state.max_players).desired_width(60.0));
-                    ui.label(
-                        RichText::new("1–20 (free edition)")
-                            .size(11.0)
-                            .color(theme::MUTED),
-                    );
-                    ui.checkbox(&mut state.online_mode, "online-mode");
-                    ui.checkbox(&mut state.pvp, "pvp");
-                    ui.label(
-                        RichText::new("view-distance")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.view_distance).desired_width(60.0),
-                    );
-                });
+                ui.add_space(8.0);
 
                 if let Some(err) = &state.props_error {
                     ui.add_space(4.0);
@@ -279,21 +396,41 @@ pub fn files_tab(
                 });
                 ui.add_space(14.0);
 
-                // ---- raw config editors ---------------------------------
+                // ---- raw config editors -----------------------------
                 ui.label(RichText::new("Config files").size(13.0).strong());
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for name in TEXT_FILES {
-                        if ui
-                            .selectable_label(
-                                state.text_name == name,
-                                RichText::new(name).size(12.0),
+                        let selected = state.text_name == name;
+                        let tab = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(name).size(12.0).color(if selected {
+                                        theme::TEXT
+                                    } else {
+                                        theme::MUTED
+                                    }),
+                                )
+                                .fill(if selected {
+                                    theme::ACCENT.gamma_multiply(0.16)
+                                } else {
+                                    theme::SURFACE.gamma_multiply(0.45)
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if selected {
+                                        theme::ACCENT.gamma_multiply(0.65)
+                                    } else {
+                                        theme::BORDER
+                                    },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(0.0, 28.0)),
                             )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                            && state.text_name != name
-                        {
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        theme::hover_polish(ui, ("files-config-tab", name), &tab, 8);
+                        if tab.clicked() && !selected {
                             state.text_name = name.to_string();
                             state.text_dirty = false;
                             state.text_loading = true;
@@ -308,17 +445,26 @@ pub fn files_tab(
                         );
                     }
                 });
-                ui.add_space(6.0);
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut state.text_draft)
-                        .desired_rows(16)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-                if response.changed() {
+                ui.add_space(8.0);
+                let editor_frame = egui::Frame::new()
+                    .fill(theme::INPUT)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut state.text_draft)
+                                .desired_rows(16)
+                                .desired_width(f32::INFINITY)
+                                .code_editor()
+                                .frame(egui::Frame::NONE),
+                        )
+                    });
+                if editor_frame.inner.changed() {
                     state.text_dirty = true;
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if theme::action_button(ui, "files-text-save", "Save", true).clicked() {
@@ -387,6 +533,31 @@ pub fn files_tab(
         );
         painter.galley(rect.min + pad, galley, theme::TEXT);
     }
+}
+
+/// One labelled form field in the balanced `server.properties` grid.
+fn prop_field<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    hint: Option<&str>,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, if hint.is_some() { 58.0 } else { 48.0 }),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.label(RichText::new(label).size(11.0).strong().color(theme::MUTED));
+            ui.add_space(3.0);
+            let result = add(ui);
+            if let Some(hint) = hint {
+                ui.add_space(2.0);
+                ui.label(RichText::new(hint).size(10.0).color(theme::MUTED));
+            }
+            result
+        },
+    )
+    .inner
 }
 
 #[cfg(test)]
@@ -520,6 +691,180 @@ mod tests {
             state.parse_draft().unwrap_err().contains("view-distance"),
             "the view-distance error names the field"
         );
+    }
+
+    #[test]
+    fn server_properties_grid_keeps_rows_aligned_and_world_options_beside() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for width in [640.0f32, 900.0, 1400.0] {
+            let mut state = draft();
+            state.motd = "Motd".into();
+            state.text_draft = "settings: {}".into();
+            let mut commands = Vec::new();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+            let mut pane_right = 0.0f32;
+            let mut page_gutter = 0.0f32;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        pane_right = ui.max_rect().right();
+                        page_gutter = ui.spacing().scroll.bar_width + 10.0;
+                        files_tab(ui, &mut state, ServerState::Offline, &mut commands);
+                    });
+                },
+            );
+            fn texts(output: &egui::FullOutput) -> Vec<(egui::Pos2, egui::Vec2, String)> {
+                fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, egui::Vec2, String)>) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            out.push((t.pos, t.galley.size(), t.galley.text().to_string()))
+                        }
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                        _ => {}
+                    }
+                }
+                let mut out = Vec::new();
+                for clipped in &output.shapes {
+                    walk(&clipped.shape, &mut out);
+                }
+                out
+            }
+            let painted = texts(&output);
+            let mut shapes: Vec<(egui::Rect, u8, egui::Color32)> = Vec::new();
+            fn walk_rects(shape: &egui::Shape, out: &mut Vec<(egui::Rect, u8, egui::Color32)>) {
+                match shape {
+                    egui::Shape::Rect(r) => {
+                        out.push((r.rect, r.corner_radius.nw, r.fill));
+                    }
+                    egui::Shape::Vec(v) => {
+                        v.iter().for_each(|s| walk_rects(s, out));
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &output.shapes {
+                walk_rects(&clipped.shape, &mut shapes);
+            }
+            output.drop_without_applying_deltas();
+            let find = |label: &str| -> (egui::Pos2, egui::Vec2) {
+                painted
+                    .iter()
+                    .find(|(_, _, t)| t == label)
+                    .map(|(p, s, _)| (*p, *s))
+                    .unwrap_or_else(|| panic!("{label:?} painted at {width}px: {painted:?}"))
+            };
+            let motd = find("motd");
+            let gamemode = find("gamemode");
+            let difficulty = find("difficulty");
+            let max_players = find("max-players");
+            let view_distance = find("view-distance");
+            let server_port = find("server-port");
+            let world = find("world options");
+            let online = find("online-mode");
+            let pvp = find("pvp");
+
+            // Row 1 full-width motd, then gamemode + difficulty side by side.
+            assert!(motd.0.y < gamemode.0.y);
+            assert!((gamemode.0.y - difficulty.0.y).abs() < 1.0);
+            assert!(difficulty.0.x > gamemode.0.x + 40.0);
+            // Bottom row: three fields share one baseline; the helper under
+            // max-players does not push the other fields down.
+            assert!((max_players.0.y - view_distance.0.y).abs() < 1.0);
+            assert!((max_players.0.y - server_port.0.y).abs() < 1.0);
+            assert!(max_players.0.y > gamemode.0.y + 30.0);
+            let helper = find("1–20 (free edition)");
+            assert!(helper.0.y > max_players.0.y + 24.0);
+            // World options sits in the right column beside both left rows.
+            assert!(world.0.x > server_port.0.x + 40.0);
+            assert!((world.0.y - gamemode.0.y).abs() < 20.0);
+            assert!(online.0.x > world.0.x - 2.0);
+            assert!(pvp.0.y > online.0.y + 20.0);
+            assert!(
+                pvp.0.y < helper.0.y + 30.0,
+                "right panel spans both left rows"
+            );
+
+            // World options card stretches flush with the motd input above
+            // and the Reload action below.
+            let world_frame = shapes
+                .iter()
+                .find(|(r, rad, fill)| {
+                    *rad == 10 && *fill == theme::SURFACE.gamma_multiply(0.35) && r.height() > 80.0
+                })
+                .map(|(r, _, _)| *r)
+                .expect("world options frame painted");
+            let widest_input = shapes
+                .iter()
+                .filter(|(r, _, fill)| {
+                    *fill == theme::INPUT && r.height() >= 18.0 && r.height() <= 30.0
+                })
+                .map(|(r, _, _)| *r)
+                .max_by(|a, b| a.width().partial_cmp(&b.width()).unwrap())
+                .expect("motd input painted");
+            let reload = shapes
+                .iter()
+                .filter(|(r, rad, fill)| {
+                    *rad == 8
+                        && *fill == theme::SURFACE
+                        && r.height() >= 20.0
+                        && r.height() <= 34.0
+                        && r.width() > 40.0
+                })
+                .map(|(r, _, _)| *r)
+                .max_by(|a, b| a.max.x.partial_cmp(&b.max.x).unwrap())
+                .expect("Reload button painted");
+            assert!(
+                world_frame.max.x >= widest_input.max.x - 0.5
+                    && world_frame.max.x <= widest_input.max.x + 2.5,
+                "world options right edge aligns flush with motd input at {width}px \
+                 ({:.1} vs {:.1})",
+                world_frame.max.x,
+                widest_input.max.x
+            );
+            assert!(
+                (world_frame.max.x - reload.max.x).abs() <= 0.75,
+                "world options and Reload share one right edge at {width}px \
+                 ({:.1} vs {:.1})",
+                world_frame.max.x,
+                reload.max.x
+            );
+            assert!(
+                reload.max.x <= pane_right - page_gutter + 1.0,
+                "the card content keeps a right inset clear of the vertical \
+                 scrollbar at {width}px (right {:.1}, pane {:.1}, gutter {:.1})",
+                reload.max.x,
+                pane_right,
+                page_gutter
+            );
+
+            // online-mode and pvp switches stack in one aligned column.
+            let mut tracks: Vec<egui::Rect> = shapes
+                .iter()
+                .filter(|(r, rad, _)| {
+                    *rad == 9 && (r.width() - 36.0).abs() < 0.5 && (r.height() - 18.0).abs() < 0.5
+                })
+                .map(|(r, _, _)| *r)
+                .collect();
+            tracks.sort_by(|a, b| a.min.y.partial_cmp(&b.min.y).unwrap());
+            tracks.dedup_by(|a, b| {
+                (a.min.x - b.min.x).abs() < 0.5 && (a.min.y - b.min.y).abs() < 0.5
+            });
+            assert_eq!(tracks.len(), 2, "two toggle tracks at {width}px");
+            assert!(
+                (tracks[0].min.x - tracks[1].min.x).abs() < 0.5,
+                "online-mode and pvp toggles share one column at {width}px \
+                 ({:.1} vs {:.1})",
+                tracks[0].min.x,
+                tracks[1].min.x
+            );
+            assert!(tracks[0].min.x > online.0.x + 20.0);
+        }
     }
 
     #[test]

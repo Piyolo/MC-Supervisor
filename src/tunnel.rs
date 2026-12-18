@@ -889,7 +889,10 @@ mod tests {
         assert!(is_raw_ip_address("144.185.221.217:25565"));
         assert!(!is_raw_ip_address("mcgraw-peru.tun.ply.gg"));
         assert_eq!(
-            preferred_join_address(Some("144.185.221.217:25565"), Some("mcgraw-peru.tun.ply.gg")),
+            preferred_join_address(
+                Some("144.185.221.217:25565"),
+                Some("mcgraw-peru.tun.ply.gg")
+            ),
             Some("mcgraw-peru.tun.ply.gg".to_string())
         );
         assert_eq!(

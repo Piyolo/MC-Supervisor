@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod backups;
+pub mod chrome;
 pub mod content;
 pub mod dashboard;
 pub mod files;
@@ -16,6 +17,7 @@ pub mod icons;
 pub mod logo;
 pub mod onboarding;
 pub mod rail;
+pub mod sidebar;
 pub mod theme;
 pub mod ui_state;
 pub mod versions;
@@ -28,7 +30,9 @@ use crate::Config;
 pub fn run(cfg: Config) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
-        .with_min_inner_size([920.0, 600.0]);
+        .with_min_inner_size([920.0, 600.0])
+        .with_decorations(false)
+        .with_resizable(true);
     // The app logo (window title bar, taskbar, alt-tab), rasterized from the
     // embedded SVG at 256×256. A broken asset must never stop the app from
     // starting — fall back to the default icon.
