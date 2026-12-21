@@ -18,21 +18,23 @@ pub mod logo;
 pub mod onboarding;
 pub mod rail;
 pub mod sidebar;
+pub mod skeleton;
+pub mod software;
+pub mod software_icon;
+pub mod splash;
 pub mod theme;
 pub mod ui_state;
 pub mod versions;
 pub mod worker;
 pub mod worlds;
 
-use crate::Config;
-
 /// Run the GUI event loop. Blocks until the window closes.
-pub fn run(cfg: Config) -> eframe::Result {
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1100.0, 720.0])
-        .with_min_inner_size([920.0, 600.0])
-        .with_decorations(false)
-        .with_resizable(true);
+///
+/// The single native viewport opens as the borderless splash
+/// ([`splash::SplashApp`]) while startup runs on a background thread, then
+/// morphs in place into the main window ([`app::App`]).
+pub fn run() -> eframe::Result {
+    let mut viewport = splash::viewport_builder();
     // The app logo (window title bar, taskbar, alt-tab), rasterized from the
     // embedded SVG at 256×256. A broken asset must never stop the app from
     // starting — fall back to the default icon.
@@ -45,6 +47,7 @@ pub fn run(cfg: Config) -> eframe::Result {
         // (window never becomes visible, main thread stops pumping messages);
         // the glow/OpenGL backend starts and responds normally.
         renderer: eframe::Renderer::Glow,
+        centered: true,
         viewport,
         ..eframe::NativeOptions::default()
     };
@@ -54,7 +57,7 @@ pub fn run(cfg: Config) -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(app::App::build(cfg, cc.egui_ctx.clone())))
+            Ok(Box::new(splash::SplashApp::new(cc.egui_ctx.clone())))
         }),
     )
 }

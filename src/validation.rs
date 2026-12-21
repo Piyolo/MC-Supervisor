@@ -196,21 +196,34 @@ fn validate_with_java<F: FnOnce() -> JavaProbe>(
         .push(check(CheckId::FolderExists, Verdict::Pass, ""));
 
     // Server jar — `server.jar` wins, otherwise the first candidate sorted.
+    // Modern Forge/NeoForge installs ship no top-level jar: their generated
+    // launcher (run.bat/run.sh/args file) counts as the launch artifact.
     let (jar, jar_candidates) = pick_jar(server_dir);
-    report.checks.push(match &jar {
+    let generated = if jar.is_none() {
+        crate::installer::launch_marker(server_dir)
+    } else {
+        None
+    };
+    let effective = jar.clone().or_else(|| generated.clone());
+    report.checks.push(match &effective {
         Some(name) if jar_candidates.len() > 1 => check(
             CheckId::JarFound,
             Verdict::Pass,
             format!("Using {name} of {} jars", jar_candidates.len()),
         ),
+        Some(name) if jar.is_none() => check(
+            CheckId::JarFound,
+            Verdict::Pass,
+            format!("Using generated launcher {name}"),
+        ),
         Some(_) => check(CheckId::JarFound, Verdict::Pass, ""),
         None => check(
             CheckId::JarFound,
             Verdict::Fail,
-            "No .jar file in the server folder",
+            "No .jar file or generated loader launcher in the server folder",
         ),
     });
-    report.jar = jar;
+    report.jar = effective;
     report.jar_candidates = jar_candidates;
 
     // EULA — `eula.txt` must exist and say `eula=true`.
@@ -700,5 +713,29 @@ mod tests {
         assert_eq!(row(&report, CheckId::PortFree).verdict, Verdict::Warn);
         assert_eq!(report.port, 25566);
         drop(listener);
+    }
+
+    #[test]
+    fn script_only_loader_folder_passes_with_generated_launcher_marker() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("eula.txt"), "eula=true
+").unwrap();
+        fs::write(dir.join("run.bat"), "@echo off
+").unwrap();
+        fs::write(dir.join("user_jvm_args.txt"), "# -Xmx2G
+").unwrap();
+        let report = validate_with(dir, &[], java_21);
+        let jar_check = report
+            .checks
+            .iter()
+            .find(|c| c.id == CheckId::JarFound)
+            .expect("jar check present");
+        assert_eq!(jar_check.verdict, Verdict::Pass, "{jar_check:?}");
+        assert_eq!(report.jar.as_deref(), Some("run.bat"));
+        assert!(
+            !report.has_blocking_failures(),
+            "generated launcher must not block onboarding: {report:?}"
+        );
     }
 }

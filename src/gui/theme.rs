@@ -315,6 +315,10 @@ pub fn card() -> Frame {
         .inner_margin(Margin::same(14))
 }
 
+/// Vertical space a [`card`] frame adds around its content: 14px inner
+/// margin plus the 1px hairline stroke on both edges.
+pub const CARD_CHROME_Y: f32 = 30.0;
+
 /// Full-width card: [`card`] pinned to the pane width. egui frames
 /// shrink-wrap their content by default, which leaves cards stopping
 /// midway across a wide window — the product rule is that every card
@@ -728,12 +732,42 @@ fn fitted_text(ui: &egui::Ui, text: &str, font: &egui::FontId, max_w: f32) -> St
     "…".to_string()
 }
 
+/// Optional behaviour for [`dropdown_with`]. `default()` keeps the compact
+/// plain menu used elsewhere in the app.
+#[derive(Clone, Debug)]
+pub struct DropdownConfig {
+    /// Max height of the scrollable option list. `0` uses 40% of the window
+    /// height clamped to 200–320px.
+    pub max_height: f32,
+    /// When set, shows a compact search field at the top of the popup.
+    pub search_hint: Option<&'static str>,
+    /// When set, shows a subtle toggle (on by default) that hides options the
+    /// caller marks as prerelease.
+    pub stable_toggle: Option<&'static str>,
+    /// Muted secondary text painted after the trigger label (e.g. build id).
+    pub suffix: Option<String>,
+    /// Full label shown as a tooltip on hover over the trigger.
+    pub tooltip: Option<String>,
+}
+
+impl Default for DropdownConfig {
+    fn default() -> Self {
+        Self {
+            max_height: 0.0,
+            search_hint: None,
+            stable_toggle: None,
+            suffix: None,
+            tooltip: None,
+        }
+    }
+}
+
 /// Reusable animated dropdown. The trigger matches `width` (or tightly fits
 /// the selected text when `width <= 0`), and the popup matches the trigger's
 /// width with a rounded dark surface, subtle border, hover highlight and a
 /// teal active tint + checkmark on the selected option. Returns the newly
 /// picked value when an option is clicked.
-pub fn dropdown<T: PartialEq>(
+pub fn dropdown<T: PartialEq + Clone>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     width: f32,
@@ -741,9 +775,49 @@ pub fn dropdown<T: PartialEq>(
     selected: &T,
     options: impl IntoIterator<Item = (T, String)>,
 ) -> Option<T> {
+    dropdown_with(
+        ui,
+        id_salt,
+        width,
+        selected_text,
+        selected,
+        options,
+        DropdownConfig::default(),
+        |_, _| false,
+    )
+}
+
+/// Dropdown with a capped, scrollable popup anchored inside the window bounds
+/// (below the trigger, or above it near the bottom edge), plus optional
+/// filter/stable-only controls for long option lists.
+pub fn dropdown_with<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    selected_text: &str,
+    selected: &T,
+    options: impl IntoIterator<Item = (T, String)>,
+    config: DropdownConfig,
+    is_prerelease: impl Fn(&T, &str) -> bool,
+) -> Option<T> {
     let id = egui::Id::unique("mc-dropdown").with(&id_salt);
     let enabled = ui.is_enabled();
     let font = egui::FontId::proportional(12.5);
+    let suffix_font = egui::FontId::proportional(11.0);
+    let suffix_w = config
+        .suffix
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            ui.ctx()
+                .fonts_mut(|f| {
+                    f.layout_no_wrap(s.to_string(), suffix_font.clone(), TEXT)
+                        .size()
+                        .x
+                })
+                + 6.0
+        })
+        .unwrap_or(0.0);
     let selected_w = ui.ctx().fonts_mut(|f| {
         f.layout_no_wrap(selected_text.to_string(), font.clone(), TEXT)
             .size()
@@ -752,7 +826,7 @@ pub fn dropdown<T: PartialEq>(
     let width = if width > 0.0 {
         width
     } else {
-        (selected_w + 42.0).clamp(140.0, 420.0)
+        (selected_w + suffix_w + 42.0).clamp(140.0, 420.0)
     };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(width, 28.0),
@@ -762,16 +836,35 @@ pub fn dropdown<T: PartialEq>(
             egui::Sense::hover()
         },
     );
+    let response = if let Some(tip) = config.tooltip.as_deref() {
+        response.on_hover_text(tip)
+    } else {
+        response
+    };
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
+    let query_id = id.with("query");
+    let stable_id = id.with("stable-only");
     let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let mut query = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(query_id).unwrap_or_default());
+    let mut stable_only = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(stable_id).unwrap_or(true));
     if !enabled {
         open = false;
     }
     if enabled && response.clicked() {
         open = !open;
+        if open {
+            query.clear();
+            if config.stable_toggle.is_some() {
+                stable_only = true;
+            }
+        }
     }
     if open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         open = false;
@@ -807,7 +900,8 @@ pub fn dropdown<T: PartialEq>(
         egui::StrokeKind::Inside,
     );
     let text_color = if enabled { TEXT } else { MUTED };
-    let label = fitted_text(ui, selected_text, &font, width - 32.0);
+    let label_room = (width - 32.0 - suffix_w).max(20.0);
+    let label = fitted_text(ui, selected_text, &font, label_room);
     painter.text(
         egui::pos2(rect.left() + 9.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -815,6 +909,19 @@ pub fn dropdown<T: PartialEq>(
         font,
         text_color,
     );
+    if let Some(suffix) = config.suffix.as_deref().filter(|s| !s.is_empty()) {
+        painter.text(
+            egui::pos2(rect.right() - 24.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            suffix,
+            suffix_font,
+            if enabled {
+                MUTED
+            } else {
+                MUTED.gamma_multiply(0.7)
+            },
+        );
+    }
     paint_chevron_down(
         &painter,
         egui::pos2(rect.right() - 12.0, rect.center().y),
@@ -827,6 +934,32 @@ pub fn dropdown<T: PartialEq>(
         t,
     );
 
+    let max_height = if config.max_height > 0.0 {
+        config.max_height
+    } else {
+        (ui.ctx().content_rect().height() * 0.4).clamp(200.0, 320.0)
+    };
+    let has_search = config.search_hint.is_some();
+    let has_stable = config.stable_toggle.is_some();
+    let header_h = if has_search { 30.0 } else { 0.0 }
+        + if has_stable { 24.0 } else { 0.0 };
+    let all_options: Vec<(T, String)> = options.into_iter().collect();
+    let initial_visible = all_options
+        .iter()
+        .filter(|(value, label)| {
+            !(has_stable && stable_only && is_prerelease(value, label))
+                && (query.trim().is_empty()
+                    || label
+                        .to_ascii_lowercase()
+                        .contains(&query.trim().to_ascii_lowercase()))
+        })
+        .count();
+    let rows_h = if initial_visible == 0 {
+        24.0
+    } else {
+        initial_visible as f32 * 28.0 - 2.0
+    };
+
     let mut picked: Option<T> = None;
     let popup_rect = if t <= 0.0 {
         None
@@ -834,16 +967,42 @@ pub fn dropdown<T: PartialEq>(
         let ctx = ui.ctx().clone();
         let popup_w = width;
         let inner_w = (popup_w - 8.0 - 2.0).max(80.0);
-        let anchor = egui::pos2(rect.left(), rect.bottom() + 4.0);
+        let screen = ctx.content_rect();
+        let margin = 8.0;
+        let desired_h = 8.0 + header_h + rows_h.min(max_height);
+        let below_y = rect.bottom() + 4.0;
+        let above_y = rect.top() - 4.0;
+        let below_space = (screen.bottom() - margin - below_y).max(0.0);
+        let above_space = (above_y - (screen.top() + margin)).max(0.0);
+        let place_above = desired_h > below_space && above_space > below_space;
+        let side_space = if place_above { above_space } else { below_space };
+        let scroll_h = max_height.min((side_space - 8.0 - header_h).max(34.0));
+        let anchor_x = rect
+            .left()
+            .min(screen.right() - margin - popup_w)
+            .max(screen.left() + margin);
+        let (anchor, pivot, slide) = if place_above {
+            (
+                egui::pos2(anchor_x, above_y),
+                egui::Align2::LEFT_BOTTOM,
+                egui::vec2(0.0, 4.0),
+            )
+        } else {
+            (
+                egui::pos2(anchor_x, below_y),
+                egui::Align2::LEFT_TOP,
+                egui::vec2(0.0, -4.0),
+            )
+        };
         Some(animated_popup(
             &ctx,
             ("dropdown-popup", &id),
             t,
             anchor,
-            egui::Align2::LEFT_TOP,
+            pivot,
             open,
             0.96,
-            egui::vec2(0.0, -4.0),
+            slide,
             |ui| {
                 Frame::new()
                     .fill(CARD)
@@ -852,14 +1011,56 @@ pub fn dropdown<T: PartialEq>(
                     .inner_margin(Margin::same(4))
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for (value, label) in options {
-                            let is_selected = value == *selected;
-                            if dropdown_option(ui, &label, is_selected).clicked() {
-                                picked = Some(value);
-                                open = false;
-                            }
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        if let Some(hint) = config.search_hint {
+                            ui.add_sized(
+                                [inner_w, 26.0],
+                                egui::TextEdit::singleline(&mut query)
+                                    .hint_text(hint)
+                                    .font(egui::FontId::proportional(12.0))
+                                    .desired_width(inner_w),
+                            );
+                            ui.add_space(4.0);
                         }
+                        if let Some(label) = config.stable_toggle {
+                            stable_only_row(ui, &id, &mut stable_only, label);
+                            ui.add_space(4.0);
+                        }
+                        let needle = query.trim().to_ascii_lowercase();
+                        let shown: Vec<&(T, String)> = all_options
+                            .iter()
+                            .filter(|(value, label)| {
+                                !(has_stable && stable_only && is_prerelease(value, label))
+                                    && (needle.is_empty()
+                                        || label.to_ascii_lowercase().contains(&needle))
+                            })
+                            .collect();
+                        egui::ScrollArea::vertical()
+                            .id_salt(id.with("scroll"))
+                            .max_height(scroll_h)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if shown.is_empty() {
+                                    ui.add_sized(
+                                        [ui.available_width(), 22.0],
+                                        egui::Label::new(
+                                            RichText::new("No matches").size(11.5).color(MUTED),
+                                        ),
+                                    );
+                                } else {
+                                    for (value, label) in shown {
+                                        let is_selected = *value == *selected;
+                                        if dropdown_option(ui, label, is_selected).clicked() {
+                                            picked = Some(value.clone());
+                                            open = false;
+                                        }
+                                    }
+                                }
+                            });
                     });
             },
         ))
@@ -874,8 +1075,55 @@ pub fn dropdown<T: PartialEq>(
             open = false;
         }
     }
-    ui.ctx().data_mut(|d| d.insert_temp(id, open));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(id, open);
+        d.insert_temp(query_id, query);
+        d.insert_temp(stable_id, stable_only);
+    });
     picked
+}
+
+/// Subtle inline switch row inside a filterable dropdown popup.
+fn stable_only_row(
+    ui: &mut egui::Ui,
+    id: &egui::Id,
+    value: &mut bool,
+    label: &str,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        *value = !*value;
+    }
+    let t = anim_f32(ui, ("dropdown-stable", id), if *value { 1.0 } else { 0.0 }, ANIM_SLIDE);
+    let painter = ui.painter_at(rect);
+    painter.text(
+        egui::pos2(rect.left() + 2.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        if *value { TEXT } else { MUTED },
+    );
+    let track = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 28.0, rect.center().y - 7.0),
+        egui::vec2(26.0, 14.0),
+    );
+    painter.rect_filled(
+        track,
+        CornerRadius::same(7),
+        SURFACE.lerp_to_gamma(ACCENT.gamma_multiply(0.72), t),
+    );
+    painter.rect_stroke(
+        track,
+        CornerRadius::same(7),
+        Stroke::new(1.0, BORDER.lerp_to_gamma(ACCENT.gamma_multiply(0.65), t)),
+        egui::StrokeKind::Inside,
+    );
+    let knob_x = track.left() + 7.0 + 12.0 * t;
+    painter.circle_filled(egui::pos2(knob_x, track.center().y), 4.6, Color32::WHITE);
 }
 
 fn dropdown_option(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
@@ -1718,6 +1966,155 @@ mod tests {
         }
         assert!(closing_seen, "closing dropdown animates before unmounting");
         assert!(closed, "closed dropdown unmounts after the ramp finishes");
+        settled.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn filterable_dropdown_flips_above_near_bottom_and_caps_its_popup() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 600.0));
+        let selected = "Paper 1.21.11 Experimental Edition".to_string();
+        let mut picked: Vec<String> = Vec::new();
+        let mut time = 0.0f64;
+
+        let mut run = |dt: f64,
+                       events: Vec<egui::Event>,
+                       picked: &mut Vec<String>|
+         -> egui::FullOutput {
+            time += dt;
+            let mut options: Vec<(String, String)> = vec![
+                ("1.21.11-rc1".to_string(), "Paper 1.21.11-rc1".to_string()),
+                ("1.20.6-pre2".to_string(), "Paper 1.20.6-pre2".to_string()),
+            ];
+            for i in 0..40 {
+                let v = format!("1.20.{i}");
+                options.push((v.clone(), format!("Paper {v}")));
+            }
+            let mut chosen = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.add_space(500.0);
+                        chosen = dropdown_with(
+                            ui,
+                            "theme-filterable-dropdown-above",
+                            180.0,
+                            &selected,
+                            &selected,
+                            options.clone(),
+                            DropdownConfig {
+                                max_height: 0.0,
+                                search_hint: Some("Filter versions..."),
+                                stable_toggle: Some("Stable only"),
+                                suffix: Some("build 132".to_string()),
+                                tooltip: Some("Paper 1.21.11\nBuild 132".to_string()),
+                            },
+                            |value, _| value.contains("-rc") || value.contains("-pre"),
+                        );
+                    });
+                },
+            );
+            if let Some(v) = chosen {
+                picked.push(v);
+            }
+            output
+        };
+
+        let initial = run(0.0, Vec::new(), &mut picked);
+        assert!(
+            text_shapes(&initial)
+                .iter()
+                .any(|t| t.galley.text() == "build 132"),
+            "the trigger carries the muted build suffix"
+        );
+        let trigger = rect_shapes(&initial)
+            .iter()
+            .find(|(r, rad, _)| *rad == 7 && (r.height() - 28.0).abs() < 0.5)
+            .map(|(r, _, _)| *r)
+            .expect("trigger surface");
+        assert!(
+            trigger.top() > screen.center().y,
+            "test trigger sits near the bottom ({trigger:?})"
+        );
+        initial.drop_without_applying_deltas();
+
+        let center = trigger.center();
+        for events in [
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let out = run(0.02, events, &mut picked);
+            out.drop_without_applying_deltas();
+        }
+        let mut settled = None;
+        for _ in 0..25 {
+            let out = run(0.03, Vec::new(), &mut picked);
+            if clipped_text_transform(&out, "Stable only") == Some(egui::emath::TSTransform::IDENTITY) {
+                settled = Some(out);
+                break;
+            }
+            out.drop_without_applying_deltas();
+        }
+        let settled = settled.expect("popup settles open");
+        let rects = rect_shapes(&settled);
+        let popup = rects
+            .iter()
+            .find(|(_, rad, fill)| *rad == 8 && *fill == CARD)
+            .map(|(r, _, _)| *r)
+            .expect("popup surface");
+        let cap = (screen.height() * 0.4).clamp(200.0, 320.0);
+        assert!(
+            popup.max.y <= trigger.top() - 2.0,
+            "near the bottom the popup flips above the trigger (popup {popup:?}, trigger {trigger:?})"
+        );
+        assert!(
+            popup.min.y >= screen.top() + 8.0 - 0.5
+                && popup.max.y <= screen.bottom() - 8.0 + 0.5
+                && popup.min.x >= screen.left() + 8.0 - 0.5
+                && popup.max.x <= screen.right() - 8.0 + 0.5,
+            "popup stays inside the window bounds: {popup:?}"
+        );
+        assert!(
+            popup.height() <= cap + 70.0,
+            "popup height is capped ({:.1} vs cap {cap})",
+            popup.height()
+        );
+        assert!((popup.width() - trigger.width()).abs() <= 0.75);
+        let texts: Vec<String> = text_shapes(&settled)
+            .into_iter()
+            .map(|t| t.galley.text().to_string())
+            .collect();
+        assert!(texts.iter().any(|t| t == "Filter versions..."));
+        assert!(texts.iter().any(|t| t == "Stable only"));
+        assert!(texts.iter().any(|t| t == "Paper 1.20.0"));
+        assert!(
+            !texts.iter().any(|t| t == "Paper 1.21.11-rc1"),
+            "prerelease builds stay hidden by default"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Paper 1.20.6-pre2"),
+            "pre builds stay hidden by default"
+        );
         settled.drop_without_applying_deltas();
     }
 

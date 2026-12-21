@@ -17,13 +17,15 @@
 
 use crate::backups;
 use crate::config::Config;
+use crate::engines::EngineSource;
 use crate::java;
-use crate::plugins;
+use crate::players::{self, PlayerEntry};
+use crate::plugins::{self, ContentKind};
 use crate::process::{LogLine, ServerState, Supervisor, Telemetry};
 use crate::server_files;
 use crate::tunnel::PlayitInfo;
 use crate::validation::{self, Report};
-use crate::versions::{self, Build, BuildSource, PaperSource, Target, VersionGroup, WorldChange};
+use crate::versions::{self, Build, BuildSource, Target, VersionGroup, WorldChange};
 use crate::workspace::{
     self, ServerEntry, ServerKind, Workspace, WorkspaceBook, WorkspaceIndex, WorkspaceUsage,
 };
@@ -38,6 +40,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{broadcast, watch};
+
+use super::rail::ModAction;
 
 // ---------------------------------------------------------------------------
 // Channel payloads
@@ -65,8 +69,26 @@ pub enum EngineCmd {
         java_bin: String,
         java_args: Vec<String>,
     },
-    /// Re-read whitelist/bans from disk.
+    /// Re-read whitelist/bans/known players from disk.
     FetchLists,
+    /// Apply a moderation action: updates the player files offline, and also
+    /// sends the matching server command when the server is running.
+    Moderate {
+        action: ModAction,
+        name: String,
+        uuid: Option<String>,
+    },
+    /// Toggle the whitelist in `server.properties` (plus live command when
+    /// running).
+    SetWhitelistEnabled {
+        on: bool,
+    },
+    /// Fetch/cache one player's head avatar on the worker thread; answered
+    /// with [`WorkerMsg::Skin`].
+    FetchSkin {
+        key: String,
+        lookup: String,
+    },
     /// Re-read the current state; answered with `Info(state)`.
     RefreshState,
     /// GUI-only Java selection: which major to prefer on the next start
@@ -130,12 +152,15 @@ pub enum EngineCmd {
     CreateWorkspace {
         name: String,
     },
-    /// Fetch the Paper version list for the create panel (no focused server
+    /// Fetch the engine's version list for the create panel (no focused server
     /// needed); answered with [`WorkerMsg::HubVersions`].
-    HubVersions,
+    HubVersions {
+        engine: String,
+    },
     /// Fetch the build list for one Minecraft version (create panel);
     /// answered with [`WorkerMsg::HubBuilds`].
     HubBuilds {
+        engine: String,
         mc: String,
     },
     /// Recompute the Runtimes pane's catalog rows — a recursive directory
@@ -191,6 +216,15 @@ pub enum EngineCmd {
     /// plan window and persisted in `workspace.json`.
     SetRam {
         mb: u64,
+    },
+    /// Switch the focused server's software engine (offline only). Persisted
+    /// in `workspace.json`; the dashboard re-attaches with the new engine.
+    SetEngine {
+        engine: String,
+    },
+    /// Set or clear the focused server's Java runtime override.
+    SetJavaOverride {
+        major: Option<u32>,
     },
     /// Re-point the active workspace at another folder on disk. Refused
     /// while servers are running.
@@ -281,6 +315,11 @@ pub enum WorkerMsg {
         whitelist_on: Option<bool>,
         whitelist: Vec<String>,
         banned: Vec<String>,
+        known: Vec<PlayerEntry>,
+    },
+    Skin {
+        key: String,
+        rgba: Option<Vec<u8>>,
     },
     Info(String),
     Error(String),
@@ -302,6 +341,16 @@ pub enum WorkerMsg {
         /// any endpoint it has published) — the dashboard's JOIN ADDRESS
         /// badge and PLAYIT chip read it instead of the base config's.
         playit: PlayitInfo,
+        /// Active software engine key for the attached server.
+        engine: String,
+        /// Installed Java override major, if any.
+        java_override: Option<u32>,
+        /// Server folder for the attached server (content, backups and world
+        /// views resolve against this instead of a stale base config).
+        server_dir: PathBuf,
+        /// Installed Minecraft version for the attached server; empty when
+        /// the workspace entry does not know it yet.
+        mc: String,
         state: watch::Receiver<ServerState>,
         telemetry: watch::Receiver<Telemetry>,
         logs: broadcast::Receiver<LogLine>,
@@ -318,6 +367,7 @@ pub enum WorkerMsg {
         groups: Vec<VersionGroup>,
     },
     HubBuilds {
+        project: String,
         mc: String,
         builds: Vec<Build>,
     },
@@ -413,6 +463,12 @@ pub enum VersionsEvent {
         downloaded: u64,
         total: Option<u64>,
     },
+    /// Headless installer progress for Quilt/NeoForge/Forge/Modrinth.
+    Phase {
+        phase: crate::installer::InstallPhase,
+        downloaded: u64,
+        total: Option<u64>,
+    },
     Staged {
         target: Target,
     },
@@ -479,6 +535,12 @@ pub enum VersionsEvent {
 pub enum CreateEvent {
     /// The jar download is in flight.
     Progress { downloaded: u64, total: Option<u64> },
+    /// Headless installer progress for Quilt/NeoForge/Forge/Modrinth.
+    Phase {
+        phase: crate::installer::InstallPhase,
+        downloaded: u64,
+        total: Option<u64>,
+    },
     /// Provisioning and the install both finished; `slug` is the new entry.
     Created { slug: String },
     /// A create-panel fetch or job failed. A provisioned entry stays
@@ -551,25 +613,35 @@ pub enum BackupsEvent {
 /// locked on Windows, and plugins hot-swap badly anyway).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentCmd {
-    /// Re-scan `plugins/`; answered with [`ContentEvent::Rows`].
-    List,
+    /// Re-scan one content folder; answered with [`ContentEvent::Rows`].
+    List { kind: ContentKind },
     /// Rename `<file_name>` ↔ `<file_name>.disabled` (offline only).
-    Toggle { file_name: String, enable: bool },
-    /// Copy a picked `.jar` file into `plugins/` (allowed any time).
-    Add(PathBuf),
-    /// Remove a plugin jar (enabled or disabled variant; offline only).
-    Delete(String),
+    Toggle {
+        kind: ContentKind,
+        file_name: String,
+        enable: bool,
+    },
+    /// Copy a picked file into the kind's folder (allowed any time).
+    Add { kind: ContentKind, path: PathBuf },
+    /// Remove a content file (enabled or disabled variant; offline only).
+    Delete {
+        kind: ContentKind,
+        file_name: String,
+    },
 }
 
 /// Content-tab outcomes. Every mutation re-emits a fresh `Rows` first so the
 /// list and the toast agree on the next frame.
 #[derive(Debug)]
 pub enum ContentEvent {
-    /// The current plugin index, sorted by name.
-    Rows(Vec<plugins::Plugin>),
+    /// The current index for one kind, sorted by name.
+    Rows {
+        kind: ContentKind,
+        rows: Vec<plugins::Plugin>,
+    },
     /// A toggle/add/delete finished; the toast names it.
     Done(String),
-    /// An operation failed; the plugin index is unchanged.
+    /// An operation failed; the index is unchanged.
     Failed(String),
 }
 
@@ -870,12 +942,12 @@ fn handle(
         },
 
         // -- Create Server panel (hub level, no focused server) -------------
-        EngineCmd::HubVersions => {
-            let project = reg.base_cfg.paper_project.clone();
+        EngineCmd::HubVersions { engine } => {
+            let project = crate::engines::normalize(&engine);
             let tx = msg_tx.clone();
             let ctx = ctx.clone();
             runtime.spawn(async move {
-                let result = match PaperSource::new(project.clone()) {
+                let result = match EngineSource::new(&project) {
                     Ok(source) => BuildSource::versions(&source).await,
                     Err(e) => Err(e),
                 };
@@ -890,17 +962,21 @@ fn handle(
             });
             None
         }
-        EngineCmd::HubBuilds { mc } => {
-            let project = reg.base_cfg.paper_project.clone();
+        EngineCmd::HubBuilds { engine, mc } => {
+            let project = crate::engines::normalize(&engine);
             let tx = msg_tx.clone();
             let ctx = ctx.clone();
             runtime.spawn(async move {
-                let result = match PaperSource::new(project) {
+                let result = match EngineSource::new(&project) {
                     Ok(source) => BuildSource::builds(&source, &mc).await,
                     Err(e) => Err(e),
                 };
                 let msg = match result {
-                    Ok(builds) => WorkerMsg::HubBuilds { mc, builds },
+                    Ok(builds) => WorkerMsg::HubBuilds {
+                        project,
+                        mc,
+                        builds,
+                    },
                     Err(e) => WorkerMsg::Create(CreateEvent::Failed(format!(
                         "could not fetch the build list for {mc}: {e}"
                     ))),
@@ -1020,6 +1096,25 @@ fn handle(
             Ok(note) => Some(WorkerMsg::Info(note)),
             Err(e) => Some(WorkerMsg::Error(e.to_string())),
         },
+        EngineCmd::SetEngine { engine } => match reg.set_engine(&engine) {
+            Ok((slug, _engine, note)) => {
+                let focused = reg.focused.clone();
+                if focused.as_deref() == Some(slug.as_str()) {
+                    reg.runtimes.remove(&slug);
+                    if let Err(e) = reg.focus(&slug, runtime, ctx, msg_tx) {
+                        let _ = msg_tx.send(WorkerMsg::Error(e.to_string()));
+                    }
+                }
+                let _ = msg_tx.send(WorkerMsg::Info(note));
+                ctx.request_repaint();
+                Some(WorkerMsg::Hub(reg.snapshot()))
+            }
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
+        EngineCmd::SetJavaOverride { major } => match reg.set_java_override(major) {
+            Ok(note) => Some(WorkerMsg::Info(note)),
+            Err(e) => Some(WorkerMsg::Error(e.to_string())),
+        },
         // The JDK scan probes the shared runtimes dir — hub level, so the
         // create panel can badge Java without a focused server.
         EngineCmd::Versions(VersionsCmd::ScanJava) => {
@@ -1112,11 +1207,86 @@ fn handle_focused(
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) -> Option<WorkerMsg> {
     match cmd {
-        EngineCmd::FetchLists => Some(WorkerMsg::Lists {
-            whitelist_on: server_files::whitelist_enabled(&sup.config().server_dir),
-            whitelist: server_files::whitelist_entries(&sup.config().server_dir),
-            banned: server_files::banned_players(&sup.config().server_dir),
-        }),
+        EngineCmd::FetchLists => {
+            let dir = &sup.config().server_dir;
+            let live = sup.telemetry().players;
+            Some(WorkerMsg::Lists {
+                whitelist_on: server_files::whitelist_enabled(dir),
+                whitelist: server_files::whitelist_entries(dir),
+                banned: server_files::banned_players(dir),
+                known: players::known_players(dir, &live),
+            })
+        }
+        EngineCmd::Moderate { action, name, uuid } => {
+            let name = name.trim().to_string();
+            if !players::is_valid_username(&name) {
+                return Some(WorkerMsg::Error(format!(
+                    "'{name}' is not a valid Minecraft username"
+                )));
+            }
+            let dir = &sup.config().server_dir;
+            let file_result = match action {
+                ModAction::WhitelistAdd => {
+                    server_files::whitelist_add(dir, &name, uuid.as_deref())
+                }
+                ModAction::WhitelistRemove => server_files::whitelist_remove(dir, &name),
+                ModAction::Ban => server_files::ban_add(dir, &name, uuid.as_deref()),
+                ModAction::Pardon => server_files::ban_remove(dir, &name),
+                ModAction::Kick | ModAction::Op | ModAction::Deop => Ok(()),
+            };
+            if let Err(e) = file_result {
+                return Some(WorkerMsg::Error(e.to_string()));
+            }
+            let needs_online = matches!(
+                action,
+                ModAction::Kick | ModAction::Op | ModAction::Deop
+            );
+            if sup.state() == ServerState::Offline {
+                if needs_online {
+                    return Some(WorkerMsg::Error(
+                        "server is not running — start it first".to_string(),
+                    ));
+                }
+                return None;
+            }
+            runtime
+                .block_on(sup.send_command(&action.command(&name)))
+                .err()
+                .map(|e| WorkerMsg::Error(e.to_string()))
+        }
+        EngineCmd::SetWhitelistEnabled { on } => {
+            let dir = &sup.config().server_dir;
+            if let Err(e) = server_files::set_whitelist_enabled(dir, on) {
+                return Some(WorkerMsg::Error(e.to_string()));
+            }
+            if sup.state() == ServerState::Offline {
+                return None;
+            }
+            let command = if on { "whitelist on" } else { "whitelist off" };
+            runtime
+                .block_on(sup.send_command(command))
+                .err()
+                .map(|e| WorkerMsg::Error(e.to_string()))
+        }
+        EngineCmd::FetchSkin { key, lookup } => {
+            let cache_dir = players::skin_cache_dir(sup.config());
+            if let Some(rgba) = players::cached_head_rgba(&cache_dir, &key) {
+                let _ = msg_tx.send(WorkerMsg::Skin {
+                    key,
+                    rgba: Some(rgba),
+                });
+                ctx.request_repaint();
+                return None;
+            }
+            let tx = msg_tx.clone();
+            let ctx = ctx.clone();
+            runtime.spawn(async move {
+                let rgba = players::fetch_head_rgba(&lookup, &cache_dir, &key).await;
+                let _ = tx.send(WorkerMsg::Skin { key, rgba });
+                ctx.request_repaint();
+            });
+            None
+        }
         EngineCmd::RefreshState => Some(WorkerMsg::Info(sup.state().to_string())),
 
         // Versions: fast local work (cancel, targets) runs inline; fetches
@@ -1153,7 +1323,8 @@ fn handle_focused(
                     let _ = msg_tx.send(WorkerMsg::Versions(VersionsEvent::Runtimes { entries }));
                 }
                 VersionsCmd::DeleteCached { mc, build } => {
-                    let outcome = crate::cache::delete(sup.config(), &mc, build);
+                    let project = sup.config().paper_project.clone();
+                    let outcome = crate::cache::delete(sup.config(), &project, &mc, build);
                     match outcome {
                         Ok(_) => {
                             let _ = msg_tx
@@ -1166,7 +1337,7 @@ fn handle_focused(
                         }
                     }
                 }
-                other => start_versions_job(runtime, sup, other, &reg.jobs, ctx, msg_tx),
+                other => start_versions_job(runtime, reg, sup, other, ctx, msg_tx),
             }
             ctx.request_repaint();
             None
@@ -1211,22 +1382,32 @@ fn handle_focused(
                 let _ = msg_tx.send(WorkerMsg::Content(ev));
             };
             let cfg = sup.config();
+            let offline = sup.state() == ServerState::Offline;
             let outcome = match cmd {
-                ContentCmd::List => {
-                    send(ContentEvent::Rows(plugins::list(cfg)));
+                ContentCmd::List { kind } => {
+                    send(ContentEvent::Rows {
+                        kind,
+                        rows: plugins::list_kind(cfg, kind),
+                    });
                     None
                 }
-                ContentCmd::Add(path) => Some(
-                    plugins::add(cfg, &path).map(|p| format!("Added {} to plugins/", p.file_name)),
+                ContentCmd::Add { kind, path } => Some(
+                    plugins::add_kind(cfg, kind, &path)
+                        .map(|p| format!("Added {} to {}/", p.file_name, kind.key())),
                 ),
-                ContentCmd::Toggle { file_name, enable } => {
-                    if sup.state() != ServerState::Offline {
-                        send(ContentEvent::Failed(
-                            "stop the server before changing plugins".into(),
-                        ));
+                ContentCmd::Toggle {
+                    kind,
+                    file_name,
+                    enable,
+                } => {
+                    if !offline {
+                        send(ContentEvent::Failed(format!(
+                            "stop the server before changing {}",
+                            kind.key()
+                        )));
                         None
                     } else {
-                        Some(plugins::set_enabled(cfg, &file_name, enable).map(|()| {
+                        Some(plugins::set_enabled_kind(cfg, kind, &file_name, enable).map(|()| {
                             if enable {
                                 format!("Enabled {file_name}")
                             } else {
@@ -1235,15 +1416,16 @@ fn handle_focused(
                         }))
                     }
                 }
-                ContentCmd::Delete(file_name) => {
-                    if sup.state() != ServerState::Offline {
-                        send(ContentEvent::Failed(
-                            "stop the server before changing plugins".into(),
-                        ));
+                ContentCmd::Delete { kind, file_name } => {
+                    if !offline {
+                        send(ContentEvent::Failed(format!(
+                            "stop the server before changing {}",
+                            kind.key()
+                        )));
                         None
                     } else {
                         Some(
-                            plugins::delete(cfg, &file_name)
+                            plugins::delete_kind(cfg, kind, &file_name)
                                 .map(|()| format!("Deleted {file_name}")),
                         )
                     }
@@ -1252,7 +1434,12 @@ fn handle_focused(
             if let Some(outcome) = outcome {
                 match outcome {
                     Ok(note) => {
-                        send(ContentEvent::Rows(plugins::list(cfg)));
+                        for kind in ContentKind::ALL {
+                            send(ContentEvent::Rows {
+                                kind,
+                                rows: plugins::list_kind(cfg, kind),
+                            });
+                        }
                         send(ContentEvent::Done(note));
                     }
                     Err(e) => send(ContentEvent::Failed(e.to_string())),
@@ -1321,6 +1508,12 @@ fn handle_focused(
                 l,
                 Lifecycle::Start | Lifecycle::Restart | Lifecycle::DrainRestart
             ) {
+                if sup.state() == ServerState::Offline {
+                    let slug = reg.focused.clone().unwrap_or_default();
+                    if let Some(msg) = start_conflict(reg, &slug) {
+                        return Some(WorkerMsg::Error(msg));
+                    }
+                }
                 if let Err(e) = resolve_java(reg, sup) {
                     return Some(WorkerMsg::Error(e.to_string()));
                 }
@@ -1359,6 +1552,73 @@ fn resolve_java(reg: &Registry, sup: &Arc<Supervisor>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pick the Java binary for a headless installer: the manual override first,
+/// then the exact major the engine + Minecraft version require. Returns the
+/// user-facing missing-Java message when no exact runtime is installed.
+fn pick_installer_java(
+    override_major: Option<u32>,
+    runtimes: &[java::Runtime],
+    engine: &str,
+    mc: &str,
+) -> anyhow::Result<PathBuf> {
+    let required = crate::engines::required_java(engine, mc);
+    let picked = override_major
+        .and_then(|m| {
+            runtimes
+                .iter()
+                .find(|r| r.major == m)
+                .map(|r| r.java_exe.clone())
+        })
+        .or_else(|| java::pick(required, runtimes));
+    picked.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Java {required} is not installed — download Eclipse Temurin {required} \
+             in Java Runtimes first"
+        )
+    })
+}
+
+fn resolve_installer_java(
+    reg: &Registry,
+    sup: &Arc<Supervisor>,
+    engine: &str,
+    mc: &str,
+) -> anyhow::Result<PathBuf> {
+    let override_major = reg
+        .focused_runtime()
+        .and_then(|r| r.java_override)
+        .or_else(|| reg.java.override_major());
+    let runtimes = reg.java.scan(sup.config());
+    pick_installer_java(override_major, &runtimes, engine, mc)
+}
+
+/// Free-edition concurrency rule: at most one server may be online at a
+/// time. Returns the user-facing refusal when another server is already up.
+fn start_conflict(reg: &Registry, slug: &str) -> Option<String> {
+    let limits = workspace::PlanLimits::free();
+    let running: Vec<(&str, &str)> = reg
+        .runtimes
+        .iter()
+        .filter(|(s, r)| s.as_str() != slug && r.sup.state() != ServerState::Offline)
+        .map(|(s, _r)| {
+            let name = reg
+                .index
+                .entry(s)
+                .map(|e| e.name.as_str())
+                .unwrap_or(s.as_str());
+            (s.as_str(), name)
+        })
+        .collect();
+    if !limits.running_at_cap(running.len()) {
+        return None;
+    }
+    running.first().map(|(_, name)| {
+        format!(
+            "Free Edition allows 1 running server at a time — stop '{name}' before starting another."
+        )
+    })
+}
+
 /// Start one server from a hub card; the focus does not move.
 fn hub_start(
     runtime: &tokio::runtime::Runtime,
@@ -1367,6 +1627,15 @@ fn hub_start(
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) -> anyhow::Result<()> {
+    let already_running = reg
+        .runtimes
+        .get(slug)
+        .is_some_and(|r| r.sup.state() != ServerState::Offline);
+    if !already_running {
+        if let Some(msg) = start_conflict(reg, slug) {
+            anyhow::bail!(msg);
+        }
+    }
     reg.ensure_runtime(slug, runtime, ctx, msg_tx)?;
     let (sup, override_major) = {
         let r = reg
@@ -1433,6 +1702,11 @@ fn hub_lifecycle(
         action,
         Lifecycle::Start | Lifecycle::Restart | Lifecycle::DrainRestart
     ) {
+        if sup.state() == ServerState::Offline {
+            if let Some(msg) = start_conflict(reg, slug) {
+                anyhow::bail!(msg);
+            }
+        }
         resolve_hub_launch(reg, slug, &sup)?;
     }
     runtime.block_on(lifecycle(&sup, action))
@@ -1722,7 +1996,21 @@ impl Registry {
         let previous = self.focused.replace(slug.to_string());
         let _ = self.focus_tx.send(Some(slug.to_string()));
         self.touch_last_active(slug);
-        let (sup, name, icon, ram_mb, playit_domain, playit, state, telemetry, logs) = {
+        let (
+            sup,
+            name,
+            icon,
+            ram_mb,
+            playit_domain,
+            playit,
+            state,
+            telemetry,
+            logs,
+            engine,
+            java_override,
+            server_dir,
+            mc,
+        ) = {
             let r = self.runtimes.get(slug).expect("runtime just ensured");
             // The agent's availability follows the entry's PLAYIT flag and
             // the shared `tools/playit.exe`, both of which can change after
@@ -1744,6 +2032,12 @@ impl Registry {
                 r.sup.state_watch(),
                 r.sup.telemetry_watch(),
                 r.sup.subscribe_logs(),
+                entry
+                    .map(|e| crate::engines::normalize(&e.engine))
+                    .unwrap_or_else(|| "paper".to_string()),
+                entry.and_then(|e| e.java_override),
+                r.sup.config().server_dir.clone(),
+                entry.map(|e| e.mc.clone()).unwrap_or_default(),
             )
         };
         let _ = tx.send(WorkerMsg::Attached {
@@ -1756,6 +2050,10 @@ impl Registry {
             state,
             telemetry,
             logs,
+            engine,
+            java_override,
+            server_dir,
+            mc,
         });
         // A *switch* means the Versions tab was already open for another
         // server; it needs the new server's targets. The startup focus (no
@@ -1854,6 +2152,7 @@ impl Registry {
         cfg.workspace_slug = Some(entry.slug.clone());
         cfg.playit_enabled = entry.playit;
         cfg.updates_dir = self.ws.state_dir(&entry.slug);
+        cfg.paper_project = crate::engines::normalize(&entry.engine);
         if !entry.mc.is_empty() {
             cfg.minecraft_version = entry.mc.clone();
         }
@@ -2099,6 +2398,61 @@ impl Registry {
             "Server memory for {name} set to {:.1} GB — applies on the next start",
             mb as f64 / 1024.0
         ))
+    }
+
+    /// Switch the focused server's software engine. Offline only, because
+    /// the live runtime was built from the old engine config.
+    fn set_engine(&mut self, engine: &str) -> anyhow::Result<(String, String, String)> {
+        if !crate::engines::is_known(engine) {
+            anyhow::bail!("unknown server software '{engine}'");
+        }
+        let normalized = crate::engines::normalize(engine);
+        let Some(slug) = self.focused.clone() else {
+            anyhow::bail!("no server is focused — open a project from Home & Projects");
+        };
+        if let Some(rt) = self.runtimes.get(&slug) {
+            if rt.sup.state() != ServerState::Offline {
+                let name = self
+                    .index
+                    .entry(&slug)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| slug.clone());
+                anyhow::bail!("stop '{name}' before changing its server software");
+            }
+        }
+        let Some(entry) = self.index.entry_mut(&slug) else {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        };
+        entry.engine = normalized.clone();
+        let _ = self.index.save(&self.ws.path);
+        Ok((
+            slug,
+            normalized.clone(),
+            format!(
+                "Server software set to {} — pick a matching build in Versions",
+                crate::engines::label(&normalized)
+            ),
+        ))
+    }
+
+    /// Persist and apply the focused server's Java runtime override.
+    fn set_java_override(&mut self, major: Option<u32>) -> anyhow::Result<String> {
+        let Some(slug) = self.focused.clone() else {
+            anyhow::bail!("no server is focused — open a project from Home & Projects");
+        };
+        let Some(entry) = self.index.entry_mut(&slug) else {
+            anyhow::bail!("unknown server '{slug}' in workspace '{}'", self.ws.name);
+        };
+        entry.java_override = major;
+        let name = entry.name.clone();
+        let _ = self.index.save(&self.ws.path);
+        if let Some(rt) = self.runtimes.get_mut(&slug) {
+            rt.java_override = major;
+        }
+        Ok(match major {
+            Some(major) => format!("Java {major} override set for {name} — applies on the next start"),
+            None => format!("Java runtime for {name} set to Automatic"),
+        })
     }
 
     /// Set (or clear, with `None`) the focused server's custom Join Address
@@ -2763,20 +3117,38 @@ fn start_create_job(
     reg.refresh_usage();
     push_hub(msg_tx, ctx, reg);
 
+    let cfg = reg.runtime_config(&entry);
+    let target = request.target.clone();
+    let installer = crate::installer::is_installer_engine(&target.project);
+    let installer_java = if installer {
+        let runtimes = reg.java.scan(&cfg);
+        match pick_installer_java(
+            reg.java.override_major(),
+            &runtimes,
+            &target.project,
+            &target.mc,
+        ) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                send(CreateEvent::Failed(e.to_string()));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let Some(ticket) = reg.jobs.try_acquire() else {
         send(CreateEvent::Failed(
             "another install/stage job is already running — wait for it to finish".into(),
         ));
         return;
     };
-    let cfg = reg.runtime_config(&entry);
-    let target = request.target.clone();
     let slug = entry.slug.clone();
     let tx = msg_tx.clone();
     let jctx = ctx.clone();
     runtime.spawn(async move {
         let _ticket = ticket;
-        let source = match PaperSource::new(target.project.clone()) {
+        let source = match EngineSource::new(&target.project) {
             Ok(s) => s,
             Err(e) => {
                 let _ = tx.send(WorkerMsg::Create(CreateEvent::Failed(e.to_string())));
@@ -2784,22 +3156,56 @@ fn start_create_job(
                 return;
             }
         };
-        let mut last: Option<Instant> = None;
-        let tx_p = tx.clone();
-        let ctx_p = jctx.clone();
-        let mut progress = move |downloaded: u64, total: Option<u64>| {
-            if should_emit(last, Instant::now(), downloaded, total) {
-                last = Some(Instant::now());
-                let _ = tx_p.send(WorkerMsg::Create(CreateEvent::Progress {
-                    downloaded,
-                    total,
-                }));
-                ctx_p.request_repaint();
-            }
-        };
         // A fresh folder has no world to lose, so the swap never needs the
         // world-change confirmation gate.
-        match versions::install_now(&cfg, &source, &target, true, &mut progress).await {
+        let outcome = if installer {
+            let java = match installer_java {
+                Some(path) => path,
+                None => {
+                    let _ = tx.send(WorkerMsg::Create(CreateEvent::Failed(
+                        "Java runtime was not resolved for this installer".into(),
+                    )));
+                    jctx.request_repaint();
+                    return;
+                }
+            };
+            let mut last: Option<Instant> = None;
+            let mut last_phase: Option<crate::installer::InstallPhase> = None;
+            let tx_p = tx.clone();
+            let ctx_p = jctx.clone();
+            let mut phase_cb = move |phase: crate::installer::InstallPhase,
+                                     downloaded: u64,
+                                     total: Option<u64>| {
+                let changed = last_phase != Some(phase);
+                if changed || should_emit(last, Instant::now(), downloaded, total) {
+                    last_phase = Some(phase);
+                    last = Some(Instant::now());
+                    let _ = tx_p.send(WorkerMsg::Create(CreateEvent::Phase {
+                        phase,
+                        downloaded,
+                        total,
+                    }));
+                    ctx_p.request_repaint();
+                }
+            };
+            versions::install_engine(&cfg, &source, &target, true, &java, &mut phase_cb).await
+        } else {
+            let mut last: Option<Instant> = None;
+            let tx_p = tx.clone();
+            let ctx_p = jctx.clone();
+            let mut progress = move |downloaded: u64, total: Option<u64>| {
+                if should_emit(last, Instant::now(), downloaded, total) {
+                    last = Some(Instant::now());
+                    let _ = tx_p.send(WorkerMsg::Create(CreateEvent::Progress {
+                        downloaded,
+                        total,
+                    }));
+                    ctx_p.request_repaint();
+                }
+            };
+            versions::install_now(&cfg, &source, &target, true, &mut progress).await
+        };
+        match outcome {
             Ok(_) => {
                 let _ = tx.send(WorkerMsg::Create(CreateEvent::Created { slug }));
             }
@@ -3084,9 +3490,9 @@ fn run_worlds_job(
 /// `Failed`; every outcome travels back through `msg_tx`.
 fn start_versions_job(
     runtime: &tokio::runtime::Runtime,
+    reg: &Registry,
     sup: &Arc<Supervisor>,
     cmd: VersionsCmd,
-    jobs: &Arc<JobGuard>,
     ctx: &egui::Context,
     msg_tx: &mpsc::Sender<WorkerMsg>,
 ) {
@@ -3098,9 +3504,17 @@ fn start_versions_job(
     // Downloads are mutually exclusive and install-only-while-offline; plain
     // fetches are read-only and run freely alongside.
     let mut ticket: Option<JobTicket> = None;
+    let mut installer_java: Option<PathBuf> = None;
     match &cmd {
         VersionsCmd::Stage { target, .. } => {
-            let Some(t) = jobs.try_acquire() else {
+            if crate::installer::is_installer_engine(&target.project) {
+                send(VersionsEvent::Failed(format!(
+                    "{} installs run headless inside the server folder while OFFLINE — stop the server and choose Install",
+                    crate::engines::label(&target.project)
+                )));
+                return;
+            }
+            let Some(t) = reg.jobs.try_acquire() else {
                 send(VersionsEvent::Failed(
                     "another install/stage job is already running — wait for it to finish".into(),
                 ));
@@ -3119,7 +3533,16 @@ fn start_versions_job(
                 send(VersionsEvent::Failed(reason.into()));
                 return;
             }
-            let Some(t) = jobs.try_acquire() else {
+            if crate::installer::is_installer_engine(&target.project) {
+                match resolve_installer_java(reg, sup, &target.project, &target.mc) {
+                    Ok(path) => installer_java = Some(path),
+                    Err(e) => {
+                        send(VersionsEvent::Failed(e.to_string()));
+                        return;
+                    }
+                }
+            }
+            let Some(t) = reg.jobs.try_acquire() else {
                 send(VersionsEvent::Failed(
                     "another install/stage job is already running — wait for it to finish".into(),
                 ));
@@ -3139,7 +3562,7 @@ fn start_versions_job(
     runtime.spawn(async move {
         // Held for the whole task; dropping it frees the guard.
         let _ticket = ticket;
-        run_versions_job(&sup, cmd, &msg_tx, &ctx).await;
+        run_versions_job(&sup, cmd, installer_java, &msg_tx, &ctx).await;
     });
 }
 
@@ -3147,6 +3570,7 @@ fn start_versions_job(
 async fn run_versions_job(
     sup: &Arc<Supervisor>,
     cmd: VersionsCmd,
+    installer_java: Option<PathBuf>,
     tx: &mpsc::Sender<WorkerMsg>,
     ctx: &egui::Context,
 ) {
@@ -3158,7 +3582,7 @@ async fn run_versions_job(
 
     match cmd {
         VersionsCmd::FetchVersions => {
-            let source = match PaperSource::new(cfg.paper_project.clone()) {
+            let source = match EngineSource::new(&cfg.paper_project) {
                 Ok(s) => s,
                 Err(e) => {
                     send(VersionsEvent::Failed(e.to_string()));
@@ -3172,7 +3596,7 @@ async fn run_versions_job(
         }
 
         VersionsCmd::FetchBuilds { mc } => {
-            let source = match PaperSource::new(cfg.paper_project.clone()) {
+            let source = match EngineSource::new(&cfg.paper_project) {
                 Ok(s) => s,
                 Err(e) => {
                     send(VersionsEvent::Failed(e.to_string()));
@@ -3189,7 +3613,7 @@ async fn run_versions_job(
             target,
             acknowledge_world_change,
         } => {
-            let source = match PaperSource::new(target.project.clone()) {
+            let source = match EngineSource::new(&target.project) {
                 Ok(s) => s,
                 Err(e) => {
                     send(VersionsEvent::Failed(e.to_string()));
@@ -3237,44 +3661,86 @@ async fn run_versions_job(
                 send(VersionsEvent::Failed(reason.into()));
                 return;
             }
-            let source = match PaperSource::new(target.project.clone()) {
+            let source = match EngineSource::new(&target.project) {
                 Ok(s) => s,
                 Err(e) => {
                     send(VersionsEvent::Failed(e.to_string()));
                     return;
                 }
             };
-            let mut last: Option<Instant> = None;
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let mut progress = move |downloaded: u64, total: Option<u64>| {
-                if should_emit(last, Instant::now(), downloaded, total) {
-                    last = Some(Instant::now());
-                    let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::Progress {
-                        downloaded,
-                        total,
-                    }));
-                    ctx_p.request_repaint();
-                }
+            let outcome = if crate::installer::is_installer_engine(&target.project) {
+                let java = match installer_java {
+                    Some(path) => path,
+                    None => {
+                        send(VersionsEvent::Failed(
+                            "Java runtime was not resolved for this installer".into(),
+                        ));
+                        return;
+                    }
+                };
+                let mut last_phase: Option<crate::installer::InstallPhase> = None;
+                let mut last: Option<Instant> = None;
+                let tx_p = tx.clone();
+                let ctx_p = ctx.clone();
+                let mut phase_cb = move |phase: crate::installer::InstallPhase,
+                                         downloaded: u64,
+                                         total: Option<u64>| {
+                    let changed = last_phase != Some(phase);
+                    if changed || should_emit(last, Instant::now(), downloaded, total) {
+                        last_phase = Some(phase);
+                        last = Some(Instant::now());
+                        let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::Phase {
+                            phase,
+                            downloaded,
+                            total,
+                        }));
+                        ctx_p.request_repaint();
+                    }
+                };
+                versions::install_engine(
+                    &cfg,
+                    &source,
+                    &target,
+                    acknowledge_world_change,
+                    &java,
+                    &mut phase_cb,
+                )
+                .await
+            } else {
+                let mut last: Option<Instant> = None;
+                let tx_p = tx.clone();
+                let ctx_p = ctx.clone();
+                let mut progress = move |downloaded: u64, total: Option<u64>| {
+                    if should_emit(last, Instant::now(), downloaded, total) {
+                        last = Some(Instant::now());
+                        let _ = tx_p.send(WorkerMsg::Versions(VersionsEvent::Progress {
+                            downloaded,
+                            total,
+                        }));
+                        ctx_p.request_repaint();
+                    }
+                };
+                versions::install_now(
+                    &cfg,
+                    &source,
+                    &target,
+                    acknowledge_world_change,
+                    &mut progress,
+                )
+                .await
             };
-            match versions::install_now(
-                &cfg,
-                &source,
-                &target,
-                acknowledge_world_change,
-                &mut progress,
-            )
-            .await
-            {
+            match outcome {
                 Ok(installed) => {
                     send(VersionsEvent::Installed {
-                        target,
+                        target: installed.target,
                         world_change: installed.world_change,
                         backup: installed.backup,
                     });
                     // The freshly installed build must show as CURRENT/CACHED
                     // immediately — no restart, no manual refresh.
-                    push_cache(tx, ctx, &cfg);
+                    if !crate::installer::is_installer_engine(&target.project) {
+                        push_cache(tx, ctx, &cfg);
+                    }
                 }
                 Err(e) => send(VersionsEvent::Failed(e.to_string())),
             }
@@ -4334,5 +4800,31 @@ mod tests {
             reg.usage.server_count, 1,
             "a structural change recomputes the cache"
         );
+    }
+
+    #[test]
+    fn installer_java_picks_exact_major_then_override_and_reports_missing() {
+        let runtimes = vec![
+            java::Runtime {
+                java_exe: PathBuf::from("j17"),
+                major: 17,
+            },
+            java::Runtime {
+                java_exe: PathBuf::from("j21"),
+                major: 21,
+            },
+        ];
+        assert_eq!(
+            pick_installer_java(None, &runtimes, "neoforge", "1.21.11").unwrap(),
+            PathBuf::from("j21")
+        );
+        assert_eq!(
+            pick_installer_java(Some(17), &runtimes, "neoforge", "1.21.11").unwrap(),
+            PathBuf::from("j17")
+        );
+        let err = pick_installer_java(None, &runtimes, "neoforge", "26.1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Java 25"), "{err}");
     }
 }

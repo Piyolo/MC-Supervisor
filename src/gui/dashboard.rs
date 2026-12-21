@@ -20,6 +20,8 @@ use super::content::ContentState;
 pub use super::files::files_tab;
 use super::files::FilesState;
 use super::icons;
+use super::skeleton;
+pub use super::software::{software_tab, SoftwareState};
 use super::theme;
 use super::ui_state::{
     controls_for, is_playit, log_level, playit_body, CommandHistory, LogBuffer, LogFilter,
@@ -31,9 +33,10 @@ use super::worker::{EngineCmd, Lifecycle};
 pub use super::worlds::worlds_tab;
 use super::worlds::WorldsState;
 use crate::gui::sidebar::SidebarLayout;
+use crate::players::PlayerEntry;
 use crate::process::{LogLine, ServerState, Telemetry};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -112,6 +115,7 @@ pub enum Tab {
     Overview,
     Console,
     Players,
+    Software,
     Versions,
     Content,
     Worlds,
@@ -121,10 +125,11 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Overview,
         Tab::Console,
         Tab::Players,
+        Tab::Software,
         Tab::Versions,
         Tab::Content,
         Tab::Worlds,
@@ -138,7 +143,13 @@ impl Tab {
         ("OPERATE", &[Tab::Overview, Tab::Console, Tab::Players]),
         (
             "CONFIGURE",
-            &[Tab::Versions, Tab::Content, Tab::Worlds, Tab::Files],
+            &[
+                Tab::Software,
+                Tab::Versions,
+                Tab::Content,
+                Tab::Worlds,
+                Tab::Files,
+            ],
         ),
         ("SYSTEM", &[Tab::Backups, Tab::Settings]),
     ];
@@ -147,7 +158,8 @@ impl Tab {
         match self {
             Tab::Overview => "Overview",
             Tab::Console => "Console",
-            Tab::Players => "Players & Access",
+            Tab::Players => "Players",
+            Tab::Software => "Software",
             Tab::Versions => "Versions",
             Tab::Content => "Content",
             Tab::Worlds => "Worlds",
@@ -163,6 +175,7 @@ impl Tab {
             Tab::Overview => icons::NavIcon::Grid,
             Tab::Console => icons::NavIcon::Terminal,
             Tab::Players => icons::NavIcon::Shield,
+            Tab::Software => icons::NavIcon::Chip,
             Tab::Versions => icons::NavIcon::Layers,
             Tab::Content => icons::NavIcon::Package,
             Tab::Worlds => icons::NavIcon::Globe,
@@ -183,6 +196,18 @@ pub struct DashboardState {
     pub selected_player: Option<String>,
     /// Player lists for the access cards.
     pub lists: ListsState,
+    /// Known/joined players from the server files and log history.
+    pub known_players: Vec<PlayerEntry>,
+    /// A `WorkerMsg::Lists` reply has landed for the focused server.
+    pub lists_synced: bool,
+    /// Last live online list seen on the Players tab (change trigger).
+    pub last_live_players: Vec<String>,
+    /// Decoded 64×64 RGBA head rasters keyed by [`crate::players::skin_key`].
+    pub skins: HashMap<String, Vec<u8>>,
+    /// Skin keys with a fetch in flight.
+    pub skins_requested: HashSet<String>,
+    /// Skin keys whose remote fetch failed (fallback head is shown).
+    pub skins_failed: HashSet<String>,
     /// Whitelist add-by-name field.
     pub whitelist_input: String,
     /// Ban add-by-name field.
@@ -224,6 +249,8 @@ pub struct DashboardState {
     pub consoles: HashMap<String, LogBuffer>,
     /// Slug that owns [`Self::console`]; `None` before the first attach.
     pub console_slug: Option<String>,
+    /// Software tab state (engine catalog + Java override).
+    pub software: SoftwareState,
     /// Versions tab state (selection, targets, gating).
     pub versions: VersionsState,
     /// Backups tab state (snapshot index, two-step delete, toasts).
@@ -234,8 +261,10 @@ pub struct DashboardState {
     pub worlds: WorldsState,
     /// Files tab state (properties form draft, raw editor drafts).
     pub files: FilesState,
-    /// A `FetchLists` round-trip is in flight (Players & Access Refresh).
+    /// A `FetchLists` round-trip is in flight (Players tab Refresh).
     pub lists_loading: bool,
+    /// First attach metadata has not landed yet (Overview shows skeletons).
+    pub initial_loading: bool,
     /// Live server state mirrored for the sidebar footer indicator.
     pub engine_state: ServerState,
 }
@@ -271,6 +300,12 @@ impl Default for DashboardState {
             auto_scroll: true,
             selected_player: None,
             lists: ListsState::default(),
+            known_players: Vec::new(),
+            lists_synced: false,
+            last_live_players: Vec::new(),
+            skins: HashMap::new(),
+            skins_requested: HashSet::new(),
+            skins_failed: HashSet::new(),
             whitelist_input: String::new(),
             ban_input: String::new(),
             pending_confirm: None,
@@ -293,12 +328,14 @@ impl Default for DashboardState {
             online_mode: true,
             consoles: HashMap::new(),
             console_slug: None,
+            software: SoftwareState::default(),
             versions: VersionsState::default(),
             backups: BackupsState::default(),
             content: ContentState::default(),
             worlds: WorldsState::default(),
             files: FilesState::default(),
             lists_loading: false,
+            initial_loading: false,
             engine_state: ServerState::Offline,
         }
     }
@@ -339,6 +376,17 @@ pub fn overview_tab(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if state.initial_loading {
+                let w = ui.available_width().max(160.0);
+                skeleton::caption(ui, "Loading server overview…");
+                ui.add_space(8.0);
+                team_card_skeleton(ui, w * 0.42, w * 0.7);
+                ui.add_space(10.0);
+                skeleton::lines(ui, 2, w, 12.0);
+                ui.add_space(12.0);
+                skeleton::card(ui, (w - 14.0) * 0.5);
+                return;
+            }
             header_card(ui, state, engine_state, tel, action);
             ui.add_space(8.0);
             control_bar(ui, state, engine_state, action);
@@ -1113,7 +1161,7 @@ fn overview_info_cards(ui: &mut egui::Ui, state: &DashboardState) {
     theme::card_full(ui, |ui| {
         ui.label(RichText::new("Software & Runtime").size(13.0).strong());
         ui.add_space(8.0);
-        info_row(ui, "Server software", &software_line(state));
+        software_info_row(ui, state);
         info_row(ui, "Java runtime", &state.java_label);
         info_row(ui, "Allocated RAM", &format!("{} MB", state.ram_mb));
         info_row(
@@ -1180,9 +1228,48 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
 
 /// The active server software line: the installed target when the Versions
 /// tab knows one, else the configured Minecraft version.
+fn software_engine(state: &DashboardState) -> String {
+    let key = state
+        .versions
+        .installed
+        .as_ref()
+        .map(|t| t.project.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(if state.versions.project.trim().is_empty() {
+            "paper"
+        } else {
+            state.versions.project.as_str()
+        });
+    crate::engines::normalize(key)
+}
+
+fn software_info_row(ui: &mut egui::Ui, state: &DashboardState) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Server software")
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            super::software_icon::tile(ui, &software_engine(state), 16.0);
+            ui.label(
+                RichText::new(software_line(state))
+                    .size(12.0)
+                    .color(theme::TEXT),
+            );
+        });
+    });
+}
+
 fn software_line(state: &DashboardState) -> String {
     if let Some(target) = &state.versions.installed {
-        format!("{} {} (build {})", target.project, target.mc, target.build)
+        format!(
+            "{} {} (build {})",
+            crate::engines::label(&target.project),
+            target.mc,
+            target.build
+        )
     } else if !state.minecraft_version.trim().is_empty() {
         format!("Minecraft {}", state.minecraft_version)
     } else {
@@ -1649,11 +1736,19 @@ pub fn players_tab(
     players: &[String],
     commands: &mut Vec<EngineCmd>,
 ) {
-    let enabled = controls_for(engine_state).moderation;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Players").size(18.0).strong());
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Manage online players, whitelist access, and bans")
+                            .size(12.5)
+                            .color(theme::MUTED),
+                    );
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if theme::refresh_button(ui, "players-refresh", "Refresh", !state.lists_loading)
@@ -1661,17 +1756,49 @@ pub fn players_tab(
                         .clicked()
                     {
                         state.lists_loading = true;
+                        state.skins_failed.clear();
                         commands.push(EngineCmd::FetchLists);
                     }
                     theme::refresh_indicator(ui, state.lists_loading, "Refreshing…");
                 });
             });
+            ui.add_space(12.0);
+            let lists_initial = state.lists_loading && !state.lists_synced;
+            if lists_initial {
+                skeleton::caption(ui, "Loading players, whitelist and bans…");
+                ui.add_space(10.0);
+                for _ in 0..3 {
+                    let w = ui.available_width().max(160.0);
+                    skeleton::card(ui, w);
+                    ui.add_space(10.0);
+                }
+            } else {
+                super::rail::view(ui, state, engine_state, players, commands);
+            }
+        });
+}
+
+/// Rounded skeleton blocks matching the overview hero card proportions.
+fn team_card_skeleton(ui: &mut egui::Ui, title_w: f32, sub_w: f32) {
+    let width = ui.available_width().max(160.0);
+    egui::Frame::new()
+        .fill(theme::SURFACE.gamma_multiply(0.45))
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width((width - 34.0).max(120.0));
+            skeleton::block(ui, (title_w * 0.25).clamp(70.0, 120.0), 11.0);
             ui.add_space(8.0);
-            super::rail::players_card(ui, state, engine_state, players, commands);
-            ui.add_space(10.0);
-            super::rail::whitelist_card(ui, state, enabled, commands);
-            ui.add_space(10.0);
-            super::rail::bans_card(ui, state, enabled, commands);
+            skeleton::block(ui, title_w.max(60.0), 22.0);
+            ui.add_space(8.0);
+            skeleton::block(ui, sub_w.max(60.0), 12.0);
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                skeleton::block(ui, 96.0, 26.0);
+                skeleton::block(ui, 96.0, 26.0);
+                skeleton::block(ui, 96.0, 26.0);
+            });
         });
 }
 
@@ -2726,7 +2853,7 @@ mod tests {
             Tab::Overview,
             "hero card is the landing tab"
         );
-        assert_eq!(Tab::ALL.len(), 9);
+        assert_eq!(Tab::ALL.len(), 10);
         assert!(Tab::ALL.contains(&Tab::Console), "a dedicated console tab");
         for (i, a) in Tab::ALL.iter().enumerate() {
             for b in Tab::ALL.iter().skip(i + 1) {

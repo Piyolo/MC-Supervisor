@@ -169,10 +169,15 @@ impl Config {
                 self.server_dir.display()
             );
         }
-        let jar = self.server_dir.join(&self.jar_name);
-        if !jar.is_file() {
+        if crate::installer::launch_target_for(
+            &self.server_dir,
+            &self.jar_name,
+            &self.paper_project,
+        )
+        .is_none()
+        {
             bail!(
-                "jar_name '{}' not found inside server_dir: {}",
+                "jar_name '{}' (or a generated loader launcher) not found inside server_dir: {}",
                 self.jar_name,
                 self.server_dir.display()
             );

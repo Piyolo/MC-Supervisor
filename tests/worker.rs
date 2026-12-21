@@ -177,12 +177,138 @@ fn fetch_lists_reads_player_files() {
             whitelist_on,
             whitelist,
             banned,
+            known,
         } => {
             assert_eq!(whitelist_on, Some(true));
             assert_eq!(whitelist, vec!["Steve"]);
             assert_eq!(banned, vec!["badkid123"]);
+            assert!(known.iter().any(|p| p.name == "Steve"));
+            assert!(known.iter().any(|p| p.name == "badkid123"));
         }
         other => panic!("expected Lists, got {other:?}"),
+    }
+
+    drop(h);
+}
+
+/// Offline moderation writes the player files without needing a running
+/// server; the next `FetchLists` reports the updated lists and known players.
+#[test]
+fn moderate_updates_player_files_while_offline() {
+    use mc_supervisor::gui::rail::ModAction;
+
+    let tmp = fixture();
+    let h = spawn(config_for(tmp.path()), egui::Context::default());
+
+    h.cmds
+        .send(EngineCmd::Moderate {
+            action: ModAction::WhitelistAdd,
+            name: "Steve".to_string(),
+            uuid: Some("aaaaaaaa-0000-0000-0000-000000000000".to_string()),
+        })
+        .expect("worker alive");
+    h.cmds
+        .send(EngineCmd::Moderate {
+            action: ModAction::Ban,
+            name: "badkid123".to_string(),
+            uuid: None,
+        })
+        .expect("worker alive");
+    h.cmds
+        .send(EngineCmd::SetWhitelistEnabled { on: true })
+        .expect("worker alive");
+    h.cmds.send(EngineCmd::FetchLists).expect("worker alive");
+
+    match recv(&h) {
+        WorkerMsg::Lists {
+            whitelist_on,
+            whitelist,
+            banned,
+            known,
+        } => {
+            assert_eq!(whitelist_on, Some(true));
+            assert_eq!(whitelist, vec!["Steve"]);
+            assert_eq!(banned, vec!["badkid123"]);
+            assert!(known.iter().any(|p| p.name == "Steve"));
+            assert!(known.iter().any(|p| p.name == "badkid123"));
+        }
+        other => panic!("expected Lists, got {other:?}"),
+    }
+
+    // Remove/pardon while offline also round-trips.
+    h.cmds
+        .send(EngineCmd::Moderate {
+            action: ModAction::WhitelistRemove,
+            name: "Steve".to_string(),
+            uuid: None,
+        })
+        .expect("worker alive");
+    h.cmds
+        .send(EngineCmd::Moderate {
+            action: ModAction::Pardon,
+            name: "badkid123".to_string(),
+            uuid: None,
+        })
+        .expect("worker alive");
+    h.cmds.send(EngineCmd::FetchLists).expect("worker alive");
+    match recv(&h) {
+        WorkerMsg::Lists {
+            whitelist, banned, ..
+        } => {
+            assert!(whitelist.is_empty());
+            assert!(banned.is_empty());
+        }
+        other => panic!("expected Lists, got {other:?}"),
+    }
+
+    // Kick requires a running server.
+    h.cmds
+        .send(EngineCmd::Moderate {
+            action: ModAction::Kick,
+            name: "Steve".to_string(),
+            uuid: None,
+        })
+        .expect("worker alive");
+    match recv(&h) {
+        WorkerMsg::Error(e) => assert!(e.contains("not running"), "{e}"),
+        other => panic!("expected offline Error, got {other:?}"),
+    }
+
+    drop(h);
+}
+
+/// A cached head PNG is answered synchronously by `FetchSkin` without any
+/// network access.
+#[test]
+fn fetch_skin_returns_cached_head_without_blocking() {
+    use mc_supervisor::players;
+
+    let tmp = fixture();
+    let mut cfg = config_for(tmp.path());
+    cfg.config_dir = tmp.path().to_path_buf();
+    let cache_dir = players::skin_cache_dir(&cfg);
+    fs::create_dir_all(&cache_dir).unwrap();
+    let rgba = players::default_head_rgba("Steve");
+    let key = players::skin_key("Steve", None);
+    fs::write(
+        cache_dir.join(format!("{key}.png")),
+        mc_supervisor::png::encode_rgba_8(64, 64, &rgba),
+    )
+    .unwrap();
+    let h = spawn(cfg, egui::Context::default());
+
+    h.cmds
+        .send(EngineCmd::FetchSkin {
+            key: key.clone(),
+            lookup: "Steve".to_string(),
+        })
+        .expect("worker alive");
+    match recv(&h) {
+        WorkerMsg::Skin { key: got_key, rgba } => {
+            assert_eq!(got_key, key);
+            assert_eq!(rgba.expect("cached head").len(), 64 * 64 * 4);
+        }
+        other => panic!("expected Skin, got {other:?}"),
     }
 
     drop(h);
@@ -432,6 +558,7 @@ fn create_request(name: &str, target: Target) -> CreateRequest {
         online_mode: true,
         playit: false,
         eula: true,
+        seed: String::new(),
     }
 }
 
@@ -468,8 +595,8 @@ fn create_refuses_an_invalid_request_without_registering_anything() {
     assert!(err.contains("Server name"), "{err}");
     assert!(err.contains("EULA"), "{err}");
     assert!(
-        err.contains("Free Edition"),
-        "the auto-linked fixture server fills the free slot: {err}"
+        !err.contains("Free Edition"),
+        "server count is unlimited, so the auto-linked server doesn't gate creation: {err}"
     );
 
     h.cmds.send(EngineCmd::RefreshHub).expect("worker alive");

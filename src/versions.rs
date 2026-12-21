@@ -58,6 +58,11 @@ pub struct Build {
     pub sha256: String,
     pub size: u64,
     pub url: String,
+    /// Raw upstream version string (loader version, Forge/NeoForge build,
+    /// Modrinth version id, or Minecraft id). Installer engines need it to
+    /// build their headless install command; direct-jar engines may leave it
+    /// empty.
+    pub version: String,
 }
 
 /// A selected jar. `build == 0` means "unknown" (detected from a jar rather
@@ -159,6 +164,7 @@ pub fn parse_builds(json: &serde_json::Value) -> Result<Vec<Build>> {
             sha256: sha256.to_string(),
             size: download.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
             url: url.to_string(),
+            version: String::new(),
         });
     }
     Ok(builds)
@@ -469,10 +475,23 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 /// Returns the change alongside the target's `version.json`.
 fn world_gate(
     cfg: &Config,
+    target: &Target,
     src: &Path,
     acknowledge_world_change: bool,
 ) -> Result<(WorldChange, JarVersion)> {
-    let target_version = read_jar_version(src).context("downloaded jar has no version.json")?;
+    let engine = crate::engines::normalize(&target.project);
+    let target_version = match read_jar_version(src) {
+        Some(v) => v,
+        None if engine == "paper" => {
+            bail!("downloaded jar has no version.json")
+        }
+        // Vanilla, plugin forks and mod loaders do not ship Paper's
+        // version.json; the selected target is the source of truth.
+        None => JarVersion {
+            mc: target.mc.clone(),
+            world_version: None,
+        },
+    };
     let installed = installed_version(cfg);
     let change = world_change(installed.as_ref(), &target_version);
     if matches!(change, WorldChange::Upgrade | WorldChange::Downgrade) && !acknowledge_world_change
@@ -483,6 +502,10 @@ fn world_gate(
 }
 
 fn verify_hash(target: &Target, src: &Path) -> Result<()> {
+    if target.sha256.trim().is_empty() {
+        // Engines without a published checksum (Mojang, Spigot, Fabric).
+        return Ok(());
+    }
     let actual = sha256_file(src)?;
     if !actual.eq_ignore_ascii_case(&target.sha256) {
         bail!(
@@ -501,7 +524,7 @@ pub fn stage_from_file(
     acknowledge_world_change: bool,
 ) -> Result<Staged> {
     verify_hash(target, src)?;
-    let (_, target_version) = world_gate(cfg, src, acknowledge_world_change)?;
+    let (_, target_version) = world_gate(cfg, target, src, acknowledge_world_change)?;
 
     std::fs::create_dir_all(&cfg.updates_dir)
         .with_context(|| format!("cannot create {}", cfg.updates_dir.display()))?;
@@ -535,7 +558,7 @@ pub fn install_from_file(
     acknowledge_world_change: bool,
 ) -> Result<Installed> {
     verify_hash(target, src)?;
-    let (change, target_version) = world_gate(cfg, src, acknowledge_world_change)?;
+    let (change, target_version) = world_gate(cfg, target, src, acknowledge_world_change)?;
 
     // Full world backup first: a switch to another Minecraft version must
     // never touch the worlds without a copy on disk (same-version build
@@ -613,7 +636,7 @@ async fn resolve_build<C: BuildSource>(src: &C, target: &Target) -> Result<Build
                 target.build, target.project, target.mc
             )
         })?;
-    if !build.sha256.eq_ignore_ascii_case(&target.sha256) {
+    if !target.sha256.trim().is_empty() && !build.sha256.eq_ignore_ascii_case(&target.sha256) {
         bail!(
             "build {} checksum changed since it was listed (expected {}, got {})",
             target.build,
@@ -632,7 +655,12 @@ async fn download_verified(
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(&cfg.updates_dir)
         .with_context(|| format!("cannot create {}", cfg.updates_dir.display()))?;
-    let temp = cfg.updates_dir.join(format!(".tmp-{expected_sha}.jar"));
+    let tag = if expected_sha.trim().is_empty() {
+        "unverified"
+    } else {
+        expected_sha
+    };
+    let temp = cfg.updates_dir.join(format!(".tmp-{tag}.jar"));
     let result = download_to(&temp, url, expected_sha, progress).await;
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -676,10 +704,27 @@ async fn download_to(
     file.flush().context("failed to flush download")?;
 
     let actual = hex(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(expected_sha) {
+    if !expected_sha.trim().is_empty() && !actual.eq_ignore_ascii_case(expected_sha) {
         bail!("SHA-256 mismatch — expected {expected_sha}, got {actual}. Download discarded.");
     }
     Ok(path.to_path_buf())
+}
+
+/// Give a downloaded jar its actual hash when the engine publishes none,
+/// so cache names and sidecars still carry a real checksum.
+async fn download_for_target<C: BuildSource>(
+    cfg: &Config,
+    src: &C,
+    target: &Target,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<(Target, PathBuf)> {
+    let build = resolve_build(src, target).await?;
+    let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
+    let mut effective = target.clone();
+    if effective.sha256.trim().is_empty() {
+        effective.sha256 = sha256_file(&temp)?;
+    }
+    Ok((effective, temp))
 }
 
 /// Download the target build and stage it (applies on the next start).
@@ -690,17 +735,22 @@ pub async fn stage<C: BuildSource>(
     acknowledge_world_change: bool,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<Staged> {
+    if crate::installer::is_installer_engine(&target.project) {
+        bail!(
+            "{} installs run headless inside the server folder while OFFLINE — stop the server and choose Install",
+            crate::engines::label(&target.project)
+        );
+    }
     // Cache hit: serve it locally — no network, no progress events. The
     // cached file is still hash-verified against `target` by stage_from_file.
-    if let Some(cached) = crate::cache::lookup(cfg, &target.mc, target.build) {
+    if let Some(cached) = crate::cache::lookup(cfg, &target.project, &target.mc, target.build) {
         return stage_from_file(cfg, target, &cached.path, acknowledge_world_change);
     }
-    let build = resolve_build(src, target).await?;
-    let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
-    // download_verified checked the SHA-256, so the bytes are worth keeping
-    // even if the world gate below rejects the swap.
-    let _ = crate::cache::store(cfg, target, &temp);
-    let outcome = stage_from_file(cfg, target, &temp, acknowledge_world_change);
+    let (effective, temp) = download_for_target(cfg, src, target, progress).await?;
+    // download_verified checked the SHA-256 (when published), so the bytes are
+    // worth keeping even if the world gate below rejects the swap.
+    let _ = crate::cache::store(cfg, &effective, &temp);
+    let outcome = stage_from_file(cfg, &effective, &temp, acknowledge_world_change);
     let _ = std::fs::remove_file(&temp);
     outcome
 }
@@ -713,16 +763,83 @@ pub async fn install_now<C: BuildSource>(
     acknowledge_world_change: bool,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<Installed> {
+    if crate::installer::is_installer_engine(&target.project) {
+        bail!(
+            "{} installs run headless inside the server folder while OFFLINE — stop the server and choose Install",
+            crate::engines::label(&target.project)
+        );
+    }
     // Cache hit: instant switch, no download (see `stage`).
-    if let Some(cached) = crate::cache::lookup(cfg, &target.mc, target.build) {
+    if let Some(cached) = crate::cache::lookup(cfg, &target.project, &target.mc, target.build) {
         return install_from_file(cfg, target, &cached.path, acknowledge_world_change);
     }
-    let build = resolve_build(src, target).await?;
-    let temp = download_verified(cfg, &build.url, &target.sha256, progress).await?;
-    let _ = crate::cache::store(cfg, target, &temp);
-    let outcome = install_from_file(cfg, target, &temp, acknowledge_world_change);
+    let (effective, temp) = download_for_target(cfg, src, target, progress).await?;
+    let _ = crate::cache::store(cfg, &effective, &temp);
+    let outcome = install_from_file(cfg, &effective, &temp, acknowledge_world_change);
     let _ = std::fs::remove_file(&temp);
     outcome
+}
+
+/// Headless install for Quilt, NeoForge, Forge and Modrinth. The installer
+/// or `.mrpack` is fetched on demand, run inside `cfg.server_dir` with the
+/// resolved Java runtime, and only applied while the server is offline.
+pub async fn install_engine<C: BuildSource>(
+    cfg: &Config,
+    src: &C,
+    target: &Target,
+    acknowledge_world_change: bool,
+    java: &Path,
+    cb: &mut (dyn FnMut(crate::installer::InstallPhase, u64, Option<u64>) + Send),
+) -> Result<Installed> {
+    let target_version = JarVersion {
+        mc: target.mc.clone(),
+        world_version: None,
+    };
+    let installed = installed_version(cfg);
+    let change = world_change(installed.as_ref(), &target_version);
+    if matches!(change, WorldChange::Upgrade | WorldChange::Downgrade)
+        && !acknowledge_world_change
+    {
+        bail!("the selected version targets a different world format; confirm and retry");
+    }
+    let build = resolve_build(src, target).await?;
+    // Back up before the installer writes into the server folder — a version
+    // switch must never touch worlds without a copy on disk.
+    if crate::worlds::backup_needed(cfg, &target.mc) {
+        crate::worlds::backup_all(cfg).context("world backup failed before the version switch")?;
+    }
+    std::fs::create_dir_all(&cfg.server_dir)
+        .with_context(|| format!("cannot create {}", cfg.server_dir.display()))?;
+    let outcome = crate::installer::install_build(cfg, target, &build, java, cb).await?;
+    let sha256 = if !outcome.sha256.trim().is_empty() {
+        outcome.sha256
+    } else if !target.sha256.trim().is_empty() {
+        target.sha256.clone()
+    } else {
+        build.sha256.clone()
+    };
+    let effective = Target {
+        sha256,
+        ..target.clone()
+    };
+    let sidecar = Sidecar {
+        project: effective.project.clone(),
+        mc: effective.mc.clone(),
+        build: effective.build,
+        channel: effective.channel,
+        sha256: effective.sha256.clone(),
+        world_version: None,
+        stamped_at_unix: now_unix(),
+    };
+    write_sidecar(&installed_sidecar_path(cfg), &sidecar)?;
+    // A pending staged direct-jar update must not override the fresh install.
+    let _ = cancel_staged(cfg);
+    cb(crate::installer::InstallPhase::Ready, 0, None);
+    Ok(Installed {
+        target: effective,
+        world_change: change,
+        backup: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +1022,7 @@ pub(crate) mod tests {
             sha256: sha.into(),
             size: 1,
             url: format!("https://example/{id}.jar"),
+            version: id.to_string(),
         }
     }
 

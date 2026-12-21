@@ -783,12 +783,38 @@ impl Supervisor {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_else(|| self.cfg.java_bin.clone().into());
+        let launch = crate::installer::launch_target_for(
+            &self.cfg.server_dir,
+            &self.cfg.jar_name,
+            &self.cfg.paper_project,
+        )
+        .with_context(|| {
+            format!(
+                "no launchable jar or generated loader launcher in {} (expected '{}')",
+                self.cfg.server_dir.display(),
+                self.cfg.jar_name
+            )
+        })?;
         let mut cmd = Command::new(&java_bin);
-        cmd.args(effective_java_args(&self.cfg.java_args, self.ram_mb()))
-            .arg("-jar")
-            .arg(&self.cfg.jar_name)
-            .arg("--nogui")
-            .current_dir(&self.cfg.server_dir)
+        let java_args = effective_java_args(&self.cfg.java_args, self.ram_mb());
+        match &launch {
+            crate::installer::LaunchTarget::Jar(jar) => {
+                cmd.args(&java_args).arg("-jar").arg(jar).arg("--nogui");
+            }
+            crate::installer::LaunchTarget::Args(args) => {
+                if let Some(mb) = self.ram_mb() {
+                    crate::installer::sync_user_jvm_args(&self.cfg.server_dir, mb)
+                        .context("failed to update user_jvm_args.txt")?;
+                }
+                let rel = args
+                    .strip_prefix(&self.cfg.server_dir)
+                    .unwrap_or(args);
+                cmd.args(&java_args)
+                    .arg(format!("@{}", rel.to_string_lossy()))
+                    .arg("--nogui");
+            }
+        }
+        cmd.current_dir(&self.cfg.server_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -825,8 +851,11 @@ impl Supervisor {
         self.spawn_playit().await;
 
         let name = &self.cfg.server_name;
-        let jar = &self.cfg.jar_name;
-        println!("> starting '{name}' ({jar}) — waiting for ready…");
+        let target = match &launch {
+            crate::installer::LaunchTarget::Jar(p) => p.display().to_string(),
+            crate::installer::LaunchTarget::Args(p) => format!("@{}", p.display()),
+        };
+        println!("> starting '{name}' ({target}) — waiting for ready…");
         Ok(())
     }
 

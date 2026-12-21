@@ -541,10 +541,11 @@ pub fn runtime_name(rt: &Runtime, managed_root: &Path) -> String {
 /// The required JDK for a server config: installed jar version first, then
 /// the configured Minecraft version.
 pub fn required_for_server(cfg: &Config) -> u32 {
-    match crate::versions::installed_version(cfg) {
-        Some(v) => required_java(&v.mc),
-        None => required_java(&cfg.minecraft_version),
-    }
+    let mc = match crate::versions::installed_version(cfg) {
+        Some(v) => v.mc,
+        None => cfg.minecraft_version.clone(),
+    };
+    crate::engines::required_java(&cfg.paper_project, &mc)
 }
 
 /// The best runtime for `required`: only an exact major match (highest path

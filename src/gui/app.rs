@@ -393,6 +393,10 @@ impl App {
             state,
             telemetry,
             logs,
+            engine,
+            java_override,
+            server_dir,
+            mc,
         } = msg
         else {
             return;
@@ -403,6 +407,22 @@ impl App {
         // The hero card shows the workspace's name and icon for the server.
         self.dashboard.server_name = name;
         self.dashboard.server_icon = icon;
+        // Folders and versions follow the focused server: the base config
+        // only holds the last workspace it loaded, so leaving it stale made
+        // Content/Worlds/Backups resolve against another server's folder.
+        self.cfg.server_dir = server_dir;
+        self.dashboard.server_dir = self.cfg.server_dir.to_string_lossy().into_owned();
+        self.dashboard.max_players = server_files::max_players(&self.cfg.server_dir).unwrap_or(20);
+        if !mc.is_empty() {
+            self.cfg.minecraft_version = mc.clone();
+            self.dashboard.minecraft_version = mc;
+        }
+        // The active engine drives the Software tab and the Versions catalog.
+        let engine = crate::engines::normalize(&engine);
+        self.cfg.paper_project = engine.clone();
+        self.dashboard.versions.set_project(&engine);
+        self.dashboard.software.sync(&engine, java_override);
+        self.dashboard.initial_loading = false;
         // The Settings slider shows this server's heap pick.
         self.ram_mb = ram_mb;
         self.ram_applied = ram_mb;
@@ -427,7 +447,13 @@ impl App {
         self.dashboard.content = Default::default();
         self.dashboard.worlds = Default::default();
         self.dashboard.files = Default::default();
+        self.dashboard.lists = Default::default();
+        self.dashboard.known_players.clear();
+        self.dashboard.lists_synced = false;
+        self.dashboard.last_live_players.clear();
         self.dashboard.lists_loading = false;
+        self.dashboard.skins_requested.clear();
+        self.dashboard.skins_failed.clear();
         self.last_info = None;
         self.last_state = None;
     }
@@ -440,7 +466,7 @@ impl App {
         self.dashboard.max_players = server_files::max_players(&self.cfg.server_dir).unwrap_or(20);
         self.dashboard.playit.configured = self.cfg.resolved_playit_command().is_some();
         self.dashboard.minecraft_version = self.cfg.minecraft_version.clone();
-        self.dashboard.versions.project = self.cfg.paper_project.clone();
+        self.dashboard.versions.set_project(&self.cfg.paper_project);
         // The folder may have changed: re-read `server.properties` next paint.
         self.online_mode = None;
         self.settings_note = None;
@@ -546,12 +572,27 @@ impl App {
                     whitelist_on,
                     whitelist,
                     banned,
+                    known,
                 } => {
                     // Consumed by Task 9's rail; stored as it arrives.
                     self.dashboard.lists.on = whitelist_on;
                     self.dashboard.lists.whitelist = whitelist;
                     self.dashboard.lists.banned = banned;
+                    self.dashboard.known_players = known;
+                    self.dashboard.lists_synced = true;
                     self.dashboard.lists_loading = false;
+                }
+                WorkerMsg::Skin { key, rgba } => {
+                    self.dashboard.skins_requested.remove(&key);
+                    match rgba {
+                        Some(rgba) => {
+                            self.dashboard.skins_failed.remove(&key);
+                            self.dashboard.skins.insert(key, rgba);
+                        }
+                        None => {
+                            self.dashboard.skins_failed.insert(key);
+                        }
+                    }
                 }
                 // Transient status line under the control bar (ruling 6).
                 WorkerMsg::Info(msg) => self.last_info = Some(msg),
@@ -572,13 +613,22 @@ impl App {
                 WorkerMsg::WorkspaceChanged { .. } => self.on_workspace_changed(),
                 // Create Server panel: version browsing + the install job.
                 WorkerMsg::HubVersions { project, groups } => {
-                    if let Some(mc) = self.hub.create.on_versions(project, groups) {
-                        if self.handles.cmds.send(EngineCmd::HubBuilds { mc }).is_err() {
+                    if let Some((engine, mc)) = self.hub.create.on_versions(project, groups) {
+                        if self
+                            .handles
+                            .cmds
+                            .send(EngineCmd::HubBuilds { engine, mc })
+                            .is_err()
+                        {
                             self.alert = Some("Engine worker is not running".to_string());
                         }
                     }
                 }
-                WorkerMsg::HubBuilds { mc, builds } => self.hub.create.on_builds(&mc, builds),
+                WorkerMsg::HubBuilds {
+                    project,
+                    mc,
+                    builds,
+                } => self.hub.create.on_builds(&project, &mc, builds),
                 // Disk-derived pane catalogs, walked on the worker: the
                 // GUI only swaps the rows in and drops the spinner.
                 WorkerMsg::JdkRows { rows } => {
@@ -650,6 +700,13 @@ impl App {
         self.dashboard.content = Default::default();
         self.dashboard.worlds = Default::default();
         self.dashboard.files = Default::default();
+        self.dashboard.lists = Default::default();
+        self.dashboard.known_players.clear();
+        self.dashboard.lists_synced = false;
+        self.dashboard.last_live_players.clear();
+        self.dashboard.lists_loading = false;
+        self.dashboard.skins_requested.clear();
+        self.dashboard.skins_failed.clear();
         self.dashboard.consoles.clear();
         self.dashboard.console_slug = None;
         self.dashboard.tab = dashboard::Tab::default();
@@ -689,14 +746,24 @@ impl App {
             CreateEvent::Progress { downloaded, total } => {
                 self.hub.create.progress = Some((downloaded, total));
             }
+            CreateEvent::Phase {
+                phase,
+                downloaded,
+                total,
+            } => {
+                self.hub.create.phase = Some(phase);
+                self.hub.create.progress = Some((downloaded, total));
+            }
             CreateEvent::Created { slug } => {
                 self.hub.create.busy = false;
+                self.hub.create.phase = None;
                 self.hub.create.progress = None;
                 self.hub.create.open = false;
                 self.on_created(slug);
             }
             CreateEvent::Failed(error) => {
                 self.hub.create.busy = false;
+                self.hub.create.phase = None;
                 self.hub.create.progress = None;
                 // A failed version/build fetch is reported here too — stop
                 // any spinner it left running.
@@ -1155,6 +1222,20 @@ impl App {
             }
             dashboard::Tab::Players => {
                 let players = telemetry.players.clone();
+                // First open (or after attach/workspace switch) syncs the
+                // player files; any live join/leave re-reads them so the
+                // known list picks up new names and persists as OFFLINE.
+                let live_changed = self.dashboard.last_live_players != players;
+                if live_changed {
+                    self.dashboard.last_live_players = players.clone();
+                }
+                if (!self.dashboard.lists_synced && !self.dashboard.lists_loading) || live_changed {
+                    self.dashboard.lists_loading = true;
+                    if self.handles.cmds.send(EngineCmd::FetchLists).is_err() {
+                        self.dashboard.lists_loading = false;
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
                 let mut commands = Vec::new();
                 dashboard::players_tab(
                     ui,
@@ -1164,6 +1245,24 @@ impl App {
                     &mut commands,
                 );
                 for cmd in commands {
+                    if self.handles.cmds.send(cmd).is_err() {
+                        self.alert = Some("Engine worker is not running".to_string());
+                    }
+                }
+            }
+            dashboard::Tab::Software => {
+                let mut commands = Vec::new();
+                dashboard::software_tab(
+                    ui,
+                    &mut self.dashboard.software,
+                    engine_state,
+                    &self.dashboard.versions.runtimes,
+                    &mut commands,
+                );
+                for cmd in commands {
+                    if let EngineCmd::SetEngine { engine } = &cmd {
+                        self.dashboard.versions.set_project(engine);
+                    }
                     if self.handles.cmds.send(cmd).is_err() {
                         self.alert = Some("Engine worker is not running".to_string());
                     }
@@ -1206,11 +1305,18 @@ impl App {
                     }
                 }
                 let mut commands = Vec::new();
+                let engine = self.cfg.paper_project.clone();
+                self.dashboard.content.mc_version = if self.dashboard.minecraft_version.is_empty() {
+                    self.cfg.minecraft_version.clone()
+                } else {
+                    self.dashboard.minecraft_version.clone()
+                };
                 let action = dashboard::content_tab(
                     ui,
                     &mut self.dashboard.content,
                     engine_state,
                     std::path::Path::new(&self.dashboard.server_dir),
+                    &engine,
                     &mut commands,
                 );
                 for cmd in commands {
@@ -1219,15 +1325,29 @@ impl App {
                     }
                 }
                 match action {
-                    Some(super::content::ContentAction::PickJar) => {
+                    Some(super::content::ContentAction::PickFiles) => {
                         let picks = rfd::FileDialog::new()
-                            .add_filter("Plugin jar", &["jar"])
+                            .add_filter("Content files", &["jar", "zip"])
                             .pick_files()
                             .unwrap_or_default();
                         for path in picks {
-                            let cmd = EngineCmd::Content(super::worker::ContentCmd::Add(path));
-                            if self.handles.cmds.send(cmd).is_err() {
-                                self.alert = Some("Engine worker is not running".to_string());
+                            match super::content::route_unified_drop(&engine, &path) {
+                                Ok(kind) => {
+                                    self.dashboard.content.error = None;
+                                    self.dashboard.content.loaded
+                                        [super::content::kind_index(kind)] = true;
+                                    self.dashboard.content.active_tab = kind;
+                                    self.dashboard.content.search.clear();
+                                    let cmd = EngineCmd::Content(super::worker::ContentCmd::Add {
+                                        kind,
+                                        path,
+                                    });
+                                    if self.handles.cmds.send(cmd).is_err() {
+                                        self.alert =
+                                            Some("Engine worker is not running".to_string());
+                                    }
+                                }
+                                Err(err) => self.dashboard.content.error = Some(err),
                             }
                         }
                     }
@@ -1541,6 +1661,7 @@ impl App {
         }
         self.nav_slug = Some(slug);
         self.screen = Screen::Dashboard;
+        self.dashboard.initial_loading = true;
     }
 
     // -- Back / Forward navigation history ---------------------------------
@@ -1624,6 +1745,9 @@ impl App {
                         self.alert = Some("Engine worker is not running".to_string());
                         return false;
                     }
+                    if self.dashboard.console_slug.as_deref() != Some(slug.as_str()) {
+                        self.dashboard.initial_loading = true;
+                    }
                     self.nav_slug = Some(slug.clone());
                 }
                 self.dashboard.tab = tab;
@@ -1700,7 +1824,13 @@ impl App {
                 create.versions_loading = true;
                 create.runtimes_scanned = false;
                 // Populate the version picker and the `Java N ✓` badge.
-                if self.handles.cmds.send(EngineCmd::HubVersions).is_err() {
+                let engine = create.engine.clone();
+                if self
+                    .handles
+                    .cmds
+                    .send(EngineCmd::HubVersions { engine })
+                    .is_err()
+                {
                     self.alert = Some("Engine worker is not running".to_string());
                 }
                 if self
@@ -2020,7 +2150,13 @@ fn hub_command(action: &hub::Action) -> Option<EngineCmd> {
         }
         hub::Action::Refresh => Some(EngineCmd::RefreshHub),
         // The create panel's form: version browsing + provision/install.
-        hub::Action::FetchBuilds(mc) => Some(EngineCmd::HubBuilds { mc: mc.clone() }),
+        hub::Action::FetchVersions(engine) => {
+            Some(EngineCmd::HubVersions { engine: engine.clone() })
+        }
+        hub::Action::FetchBuilds { engine, mc } => Some(EngineCmd::HubBuilds {
+            engine: engine.clone(),
+            mc: mc.clone(),
+        }),
         hub::Action::Create(request) => Some(EngineCmd::CreateServer {
             request: request.clone(),
         }),
@@ -2985,6 +3121,10 @@ mod tests {
             state: state_rx,
             telemetry: tel_rx,
             logs: log_rx,
+            engine: "paper".to_string(),
+            java_override: None,
+            server_dir: std::path::PathBuf::from("C:/servers").join(slug),
+            mc: "1.21.11".to_string(),
         };
         (msg, state_tx, log_tx)
     }
@@ -3003,6 +3143,18 @@ mod tests {
             "the hero card shows ServerEntry.name, not the config fallback"
         );
         assert_eq!(app.dashboard.server_icon, "grass");
+        assert_eq!(
+            app.cfg.server_dir.to_string_lossy().replace('\\', "/"),
+            "C:/servers/alpha",
+            "the base config folder follows the focused server"
+        );
+        assert_eq!(
+            app.dashboard.server_dir.replace('\\', "/"),
+            "C:/servers/alpha",
+            "content/backup views resolve against the focused server's folder"
+        );
+        assert_eq!(app.cfg.minecraft_version, "1.21.11");
+        assert_eq!(app.dashboard.minecraft_version, "1.21.11");
         app.dashboard.console.push(crate::process::LogLine {
             from_stderr: false,
             text: "alpha line".to_string(),
@@ -3012,6 +3164,11 @@ mod tests {
         let (msg, _state_tx, _log_tx) = attached_msg("beta", "Skyblock");
         app.on_attached(msg);
         assert_eq!(app.dashboard.server_name, "Skyblock");
+        assert_eq!(
+            app.dashboard.server_dir.replace('\\', "/"),
+            "C:/servers/beta",
+            "switching servers retargets the folder-backed views"
+        );
         assert_eq!(app.dashboard.console.len(), 0, "beta starts clean");
 
         // …and alpha's history is still there when it is re-opened.
@@ -3548,9 +3705,19 @@ mod tests {
         assert_eq!(hub_command(&hub::Action::OpenCreate), None);
         // The create panel's form maps straight onto the create job…
         assert_eq!(
-            hub_command(&hub::Action::FetchBuilds("1.21.11".to_string())),
+            hub_command(&hub::Action::FetchBuilds {
+                engine: "paper".to_string(),
+                mc: "1.21.11".to_string(),
+            }),
             Some(EngineCmd::HubBuilds {
+                engine: "paper".to_string(),
                 mc: "1.21.11".to_string()
+            })
+        );
+        assert_eq!(
+            hub_command(&hub::Action::FetchVersions("fabric".to_string())),
+            Some(EngineCmd::HubVersions {
+                engine: "fabric".to_string()
             })
         );
         let request = sample_create_request();
@@ -3648,6 +3815,7 @@ mod tests {
             online_mode: true,
             playit: false,
             eula: true,
+            seed: String::new(),
         }
     }
 

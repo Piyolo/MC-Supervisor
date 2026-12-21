@@ -31,6 +31,9 @@ fn default_version() -> u32 {
 fn default_jar_name() -> String {
     "server.jar".to_string()
 }
+fn default_engine() -> String {
+    "paper".to_string()
+}
 fn default_port() -> u16 {
     25565
 }
@@ -227,6 +230,9 @@ pub struct ServerEntry {
     pub build: u64,
     #[serde(default = "default_jar_name")]
     pub jar_name: String,
+    /// Software engine key from the catalog (`paper`, `fabric`, `vanilla`, …).
+    #[serde(default = "default_engine")]
+    pub engine: String,
     #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default)]
@@ -263,6 +269,7 @@ impl ServerEntry {
             mc: String::new(),
             build: 0,
             jar_name: default_jar_name(),
+            engine: default_engine(),
             port: default_port(),
             playit: false,
             playit_domain: None,
@@ -478,8 +485,10 @@ pub fn belongs_to_other_workspace(
 /// the RAM slider and player field enforce the numeric window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanLimits {
-    /// Registered servers allowed in one workspace.
+    /// Registered servers allowed in one workspace (`usize::MAX` = unlimited).
     pub max_servers: usize,
+    /// Servers that may be online at the same time.
+    pub max_running_servers: usize,
     pub min_ram_mb: u64,
     pub max_ram_mb: u64,
     pub max_players_cap: u64,
@@ -487,10 +496,12 @@ pub struct PlanLimits {
 }
 
 impl PlanLimits {
-    /// The published free edition.
+    /// The published free edition: unlimited servers may be created, but
+    /// only one may run at a time.
     pub fn free() -> PlanLimits {
         PlanLimits {
-            max_servers: 1,
+            max_servers: usize::MAX,
+            max_running_servers: 1,
             min_ram_mb: 1024,
             max_ram_mb: 4096,
             max_players_cap: 20,
@@ -501,6 +512,11 @@ impl PlanLimits {
     /// Can one more server be registered with `current` already present?
     pub fn can_add_server(&self, current: usize) -> bool {
         current < self.max_servers
+    }
+
+    /// Whether `running` servers already fill the concurrency allowance.
+    pub fn running_at_cap(&self, running: usize) -> bool {
+        running >= self.max_running_servers
     }
 
     /// Clamp a requested heap (MB) into the legal window.
@@ -522,8 +538,10 @@ pub struct CreateRequest {
     /// Custom 64×64 RGBA PNG bytes when `icon == "custom"`; `None` derives the
     /// file from the preset key.
     pub icon_png: Option<Vec<u8>>,
-    /// The Paper build the worker installs after provisioning.
+    /// The build the worker installs after provisioning.
     pub target: versions::Target,
+    /// Optional `level-seed` written to `server.properties`.
+    pub seed: String,
     pub port: u16,
     /// `survival`, `creative` or `adventure` — written verbatim.
     pub gamemode: String,
@@ -540,7 +558,7 @@ impl CreateRequest {
     /// Human sentences for everything wrong with the request; empty means
     /// ready to create. The single source of truth behind the create
     /// panel's submit button.
-    pub fn validate(&self, server_count: usize, limits: &PlanLimits) -> Vec<String> {
+    pub fn validate(&self, _server_count: usize, limits: &PlanLimits) -> Vec<String> {
         let mut errors = Vec::new();
         if self.name.trim().is_empty() {
             errors.push("Server name is required.".to_string());
@@ -556,14 +574,6 @@ impl CreateRequest {
         }
         if !self.eula {
             errors.push("Agree to the Minecraft EULA to create the server.".to_string());
-        }
-        if !limits.can_add_server(server_count) {
-            errors.push(format!(
-                "Free Edition allows {} active server{} in the workspace \
-                 (unlink or remove the current server to add another).",
-                limits.max_servers,
-                if limits.max_servers == 1 { "" } else { "s" }
-            ));
         }
         errors
     }
@@ -589,7 +599,7 @@ pub fn provision_server(
     let dir = ws.server_dir(&slug);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 
-    let props = format!(
+    let mut props = format!(
         "motd={}\nserver-port={}\ngamemode={}\ndifficulty={}\nmax-players={}\n\
          online-mode={}\npvp=true\n",
         req.name.trim(),
@@ -599,6 +609,10 @@ pub fn provision_server(
         req.max_players,
         req.online_mode,
     );
+    let seed = req.seed.trim();
+    if !seed.is_empty() {
+        props.push_str(&format!("level-seed={seed}\n"));
+    }
     write_atomic(&dir.join("server.properties"), props.as_bytes()).map_err(|e| e.to_string())?;
     write_atomic(&dir.join("eula.txt"), b"eula=true\n").map_err(|e| e.to_string())?;
     let (icon_key, icon_bytes) = match (
@@ -621,6 +635,7 @@ pub fn provision_server(
     entry.icon = icon_key;
     entry.mc = req.target.mc.clone();
     entry.build = req.target.build;
+    entry.engine = crate::engines::normalize(&req.target.project);
     entry.port = req.port;
     entry.playit = req.playit;
     entry.max_players = req.max_players;
@@ -720,16 +735,8 @@ pub fn import_server(
     ws: &Workspace,
     index: &mut WorkspaceIndex,
     req: &ImportRequest,
-    limits: &PlanLimits,
+    _limits: &PlanLimits,
 ) -> Result<ServerEntry, String> {
-    if !limits.can_add_server(index.servers.len()) {
-        return Err(format!(
-            "Free Edition allows {} active server{} in the workspace \
-             (unlink or remove the current server to add another).",
-            limits.max_servers,
-            if limits.max_servers == 1 { "" } else { "s" }
-        ));
-    }
     let name = req.name.trim();
     if name.is_empty() {
         return Err("Server name is required.".to_string());
@@ -1210,6 +1217,7 @@ impl Workspace {
         cfg.workspace_root = Some(self.path.clone());
         cfg.workspace_slug = Some(entry.slug.clone());
         cfg.playit_enabled = entry.playit;
+        cfg.paper_project = crate::engines::normalize(&entry.engine);
         if !entry.mc.is_empty() {
             cfg.minecraft_version = entry.mc.clone();
         }
@@ -2088,7 +2096,15 @@ mod tests {
     #[test]
     fn the_free_limits_are_the_published_values() {
         let limits = PlanLimits::free();
-        assert_eq!(limits.max_servers, 1);
+        assert_eq!(
+            limits.max_servers,
+            usize::MAX,
+            "the free edition allows unlimited server folders"
+        );
+        assert_eq!(
+            limits.max_running_servers, 1,
+            "but only one may run at a time"
+        );
         assert_eq!(limits.min_ram_mb, 1024);
         assert_eq!(limits.max_ram_mb, 4096);
         assert_eq!(limits.max_players_cap, 20);
@@ -2099,8 +2115,11 @@ mod tests {
     fn the_server_cap_opens_exactly_once() {
         let limits = PlanLimits::free();
         assert!(limits.can_add_server(0), "an empty workspace may add");
-        assert!(!limits.can_add_server(1), "one server fills the edition");
-        assert!(!limits.can_add_server(2));
+        assert!(limits.can_add_server(1), "server creation is unlimited");
+        assert!(limits.can_add_server(2));
+        assert!(!limits.running_at_cap(0), "nothing is running yet");
+        assert!(limits.running_at_cap(1), "one running server fills the slot");
+        assert!(limits.running_at_cap(2));
     }
 
     #[test]
@@ -2143,6 +2162,7 @@ mod tests {
 
     fn create_request(name: &str) -> CreateRequest {
         CreateRequest {
+            seed: String::new(),
             name: name.to_string(),
             icon: "diamond".to_string(),
             icon_png: None,
@@ -2287,16 +2307,16 @@ mod tests {
         let mut index = WorkspaceIndex::default();
         index.upsert(ServerEntry::managed("taken", "Taken"));
 
-        let err = provision_server(
+        let entry = provision_server(
             &ws,
             &mut index,
             &create_request("Second"),
             &PlanLimits::free(),
         )
-        .expect_err("the free edition holds one server");
-        assert!(err.contains("Free Edition"), "unhelpful error: {err}");
-        assert_eq!(index.servers.len(), 1);
-        assert!(!ws.server_dir("second").exists());
+        .expect("the free edition allows creating more than one server folder");
+        assert_eq!(entry.slug, "second");
+        assert_eq!(index.servers.len(), 2);
+        assert!(ws.server_dir("second").join("eula.txt").exists());
     }
 
     #[test]
@@ -2311,15 +2331,15 @@ mod tests {
         let errors = req.validate(1, &limits);
         assert_eq!(
             errors.len(),
-            6,
-            "name, version, port, players, EULA and the cap: {errors:?}"
+            5,
+            "name, version, port, players and EULA: {errors:?}"
         );
         assert!(errors.iter().any(|e| e.contains("name")));
         assert!(errors.iter().any(|e| e.contains("version")));
         assert!(errors.iter().any(|e| e.contains("port")));
         assert!(errors.iter().any(|e| e.contains("players")));
         assert!(errors.iter().any(|e| e.contains("EULA")));
-        assert!(errors.iter().any(|e| e.contains("Free Edition")));
+        assert!(!errors.iter().any(|e| e.contains("Free Edition")));
 
         let ready = create_request("Ready");
         assert!(
@@ -2595,8 +2615,10 @@ mod tests {
 
         let mut full = WorkspaceIndex::default();
         full.upsert(ServerEntry::managed("taken", "Taken"));
-        let err = import_server(&ws, &mut full, &req, &PlanLimits::free()).unwrap_err();
-        assert!(err.contains("Free Edition"), "{err}");
+        let entry = import_server(&ws, &mut full, &req, &PlanLimits::free())
+            .expect("the free edition allows importing alongside existing servers");
+        assert_eq!(entry.name, "Old Factions");
+        assert_eq!(full.servers.len(), 2);
 
         let mut index = WorkspaceIndex::default();
         let err = import_server(

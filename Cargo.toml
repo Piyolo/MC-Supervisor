@@ -1,6 +1,6 @@
 [package]
 name = "mc-supervisor"
-version = "1.1.0-beta"
+version = "1.1.1-beta"
 edition = "2021"
 description = "Server-agnostic Minecraft server supervisor: lifecycle control, live console, moderation pass-through, and safe staged updates."
 license = "MIT"
@@ -44,7 +44,10 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 # instead of opening a second one). Pure FFI bindings — no C toolchain.
 # 0.61 matches the copy eframe/winit already pull in.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
+# Window-handle access for the DWM cloak that hides the splash window until its
+# first frame is swapped (same 0.6 copy winit/eframe already use).
+raw-window-handle = "0.6"
 
 [[bin]]
 name = "mc-supervisor-gui"

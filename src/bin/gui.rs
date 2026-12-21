@@ -1,10 +1,10 @@
-//! MC-Supervisor GUI entry point — takes the single-instance guard, loads
-//! `supervisor.toml`, then opens the eframe window.
+//! MC-Supervisor GUI entry point — takes the single-instance guard, then
+//! opens the splash window (which loads `supervisor.toml` and builds the main
+//! app in the background while it animates).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use mc_supervisor::single_instance;
-use mc_supervisor::Config;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One window only: a second launch raises the running window and exits.
@@ -28,11 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
     };
 
-    let cfg = match Config::load(None) {
-        Ok(cfg) => cfg,
-        Err(err) => fatal_error(format!("Could not load supervisor.toml:\n\n{err:#}")),
-    };
-    mc_supervisor::gui::run(cfg)?;
+    mc_supervisor::gui::run()?;
     Ok(())
 }
 

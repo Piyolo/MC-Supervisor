@@ -17,7 +17,11 @@ const CARD: (u8, u8, u8) = (25, 29, 36);
 fn collect_cards(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
     match shape {
         egui::Shape::Rect(rs) => {
-            if (rs.fill.r(), rs.fill.g(), rs.fill.b()) == CARD {
+            // Sub-section pills/controls share the card fill but are not cards.
+            if (rs.fill.r(), rs.fill.g(), rs.fill.b()) == CARD
+                && rs.rect.width() > 100.0
+                && rs.rect.height() > 50.0
+            {
                 out.push(rs.rect);
             }
         }
@@ -30,8 +34,8 @@ fn collect_cards(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
     }
 }
 
-/// Paint one tab at `pane_w` wide and return every card rect it drew.
-fn cards(pane_w: f32, add: impl FnOnce(&mut egui::Ui)) -> Vec<egui::Rect> {
+/// Paint one tab at `pane_w` × `pane_h` and return every card rect it drew.
+fn cards_at(pane_w: f32, pane_h: f32, add: impl FnOnce(&mut egui::Ui)) -> Vec<egui::Rect> {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut add = Some(add);
@@ -39,7 +43,7 @@ fn cards(pane_w: f32, add: impl FnOnce(&mut egui::Ui)) -> Vec<egui::Rect> {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(pane_w, 900.0),
+                egui::vec2(pane_w, pane_h),
             )),
             ..Default::default()
         },
@@ -57,6 +61,10 @@ fn cards(pane_w: f32, add: impl FnOnce(&mut egui::Ui)) -> Vec<egui::Rect> {
     }
     output.drop_without_applying_deltas();
     out
+}
+
+fn cards(pane_w: f32, add: impl FnOnce(&mut egui::Ui)) -> Vec<egui::Rect> {
+    cards_at(pane_w, 900.0, add)
 }
 
 /// "Stretches to the window's size and not stop midway": every card spans
@@ -111,15 +119,52 @@ fn every_dashboard_card_stretches_to_the_window() {
         let rects = cards(pane_w, |ui| {
             dashboard::players_tab(ui, &mut state, ServerState::Offline, &players, &mut cmds);
         });
-        // Online Players + stacked Whitelist + Bans.
-        assert_stretches("Players", pane_w, &rects, Some(3));
+        // Two-column Players layout: wide Players card on the left, Whitelist
+        // and Bans stacked in the narrower right column.
+        assert_eq!(rects.len(), 3, "Players @ {pane_w:.0}px: {rects:?}");
+        let left = *rects
+            .iter()
+            .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .unwrap();
+        let mut right: Vec<egui::Rect> = rects
+            .into_iter()
+            .filter(|r| r.min.x > left.min.x + 20.0)
+            .collect();
+        right.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert_eq!(right.len(), 2, "right column must stack two cards");
+        assert!(
+            left.min.x <= 16.0,
+            "Players @ {pane_w:.0}px: left card starts away from the left edge"
+        );
+        assert!(
+            left.width() >= pane_w * 0.50 && left.width() <= pane_w * 0.65,
+            "Players @ {pane_w:.0}px: left column should be ~55-60% (w {:.1})",
+            left.width()
+        );
+        assert!(
+            right[0].width() >= pane_w * 0.33 && right[0].width() <= pane_w * 0.45,
+            "Players @ {pane_w:.0}px: right column should be ~40-45% (w {:.1})",
+            right[0].width()
+        );
+        assert!((right[0].min.x - right[1].min.x).abs() < 1.0);
+        assert!((right[0].width() - right[1].width()).abs() < 1.0);
+        assert!(
+            right[0].max.y < right[1].min.y,
+            "right cards must stack vertically without overlap"
+        );
+        assert!(
+            right[0].min.x >= left.max.x,
+            "columns must not overlap"
+        );
 
-        let rects = cards(pane_w, |ui| {
+        // Content is one tabbed explorer card with a full-pane list panel.
+        let rects = cards_at(pane_w, 2400.0, |ui| {
             dashboard::content_tab(
                 ui,
                 &mut state.content,
                 ServerState::Offline,
                 Path::new("C:/server"),
+                "paper",
                 &mut cmds,
             );
         });

@@ -54,17 +54,19 @@ pub fn is_preset(key: &str) -> bool {
 
 pub fn tile(ui: &mut Ui, key: &str, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    paint_preset(ui, key, rect);
+    response
+}
 
+/// Paint a preset icon into an already-allocated rect.
+pub fn paint_preset(ui: &Ui, key: &str, rect: Rect) {
     let texture = texture(ui.ctx(), key);
-
     ui.painter().image(
         texture.id(),
         rect,
         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         Color32::WHITE,
     );
-
-    response
 }
 
 /// The shared nearest-filtered texture for `key`, uploaded on first use.
@@ -153,17 +155,19 @@ pub fn custom_png(path: &std::path::Path) -> Result<Vec<u8>, String> {
 
 pub fn custom_tile(ui: &mut Ui, rgba: &[u8], size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    paint_custom(ui, rgba, rect);
+    response
+}
 
+/// Paint a decoded custom 64×64 RGBA raster into an already-allocated rect.
+pub fn paint_custom(ui: &Ui, rgba: &[u8], rect: Rect) {
     let texture = custom_texture(ui.ctx(), rgba);
-
     ui.painter().image(
         texture.id(),
         rect,
         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         Color32::WHITE,
     );
-
-    response
 }
 
 fn custom_texture(ctx: &egui::Context, rgba: &[u8]) -> TextureHandle {
@@ -573,6 +577,9 @@ pub enum NavIcon {
 
     /// Files: a plain folder.
     Folder,
+
+    /// Software: a processor chip.
+    Chip,
 }
 
 /// Paint a 14Ã—14 monochrome glyph in `color`, filling `rect`. All geometry
@@ -634,6 +641,27 @@ pub fn nav(painter: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
                 ],
                 stroke,
             ));
+        }
+
+        NavIcon::Chip => {
+            painter.rect_stroke(
+                Rect::from_min_size(p(3.5, 3.5), egui::vec2(7.0 * u, 7.0 * u)),
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_size(p(5.8, 5.8), egui::vec2(2.4 * u, 2.4 * u)),
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for coord in [5.0_f32, 7.0, 9.0] {
+                painter.line_segment([p(coord, 1.6), p(coord, 3.5)], stroke);
+                painter.line_segment([p(coord, 10.5), p(coord, 12.4)], stroke);
+                painter.line_segment([p(1.6, coord), p(3.5, coord)], stroke);
+                painter.line_segment([p(10.5, coord), p(12.4, coord)], stroke);
+            }
         }
 
         NavIcon::Terminal => {

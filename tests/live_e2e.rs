@@ -90,6 +90,7 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Info(_) => continue,
             WorkerMsg::Error(e) => panic!("validation error: {e}"),
             WorkerMsg::Lists { .. } => continue,
+            WorkerMsg::Skin { .. } => continue,
             WorkerMsg::Versions(_) => continue,
             WorkerMsg::Attached { .. }
             | WorkerMsg::Hub(_)
@@ -130,6 +131,7 @@ fn live_validate_start_command_stop() {
                 whitelist_on,
                 whitelist,
                 banned,
+                ..
             } => break (whitelist_on, whitelist, banned),
             WorkerMsg::Info(_) => continue,
             WorkerMsg::Error(e) => panic!("lists error: {e}"),
@@ -148,7 +150,8 @@ fn live_validate_start_command_stop() {
             | WorkerMsg::Content(_)
             | WorkerMsg::Worlds(_)
             | WorkerMsg::Files(_)
-            | WorkerMsg::PlayitSetup(_) => continue,
+            | WorkerMsg::PlayitSetup(_)
+            | WorkerMsg::Skin { .. } => continue,
         }
     };
     println!(
@@ -185,6 +188,7 @@ fn live_validate_start_command_stop() {
             WorkerMsg::Error(e) => break e,
             WorkerMsg::Info(_)
             | WorkerMsg::Lists { .. }
+            | WorkerMsg::Skin { .. }
             | WorkerMsg::Validation(_)
             | WorkerMsg::Versions(_)
             | WorkerMsg::Attached { .. }

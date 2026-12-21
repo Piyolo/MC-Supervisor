@@ -83,6 +83,118 @@ fn json_names(path: &Path) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Player-list writes (Players tab, offline-safe)
+// ---------------------------------------------------------------------------
+
+fn read_json_array(path: &Path) -> Result<Vec<serde_json::Value>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    match val {
+        serde_json::Value::Array(arr) => Ok(arr),
+        _ => bail!("{} is not a JSON array", path.display()),
+    }
+}
+
+fn write_json_array(path: &Path, arr: &[serde_json::Value]) -> Result<()> {
+    let text = serde_json::to_string_pretty(&serde_json::Value::Array(arr.to_vec()))
+        .context("cannot encode player list")?;
+    fs::write(path, text + "\n").with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Add `name` to `whitelist.json` (idempotent, preserving existing entries).
+pub fn whitelist_add(server_dir: &Path, name: &str, uuid: Option<&str>) -> Result<()> {
+    let path = server_dir.join("whitelist.json");
+    let mut arr = read_json_array(&path)?;
+    if arr.iter().any(|e| {
+        e.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    }) {
+        return Ok(());
+    }
+    arr.push(crate::players::whitelist_entry_value(name, uuid));
+    write_json_array(&path, &arr)
+}
+
+/// Remove `name` from `whitelist.json` (missing file/name is a no-op).
+pub fn whitelist_remove(server_dir: &Path, name: &str) -> Result<()> {
+    remove_named(server_dir, "whitelist.json", name)
+}
+
+/// Add `name` to `banned-players.json` (idempotent, preserving existing entries).
+pub fn ban_add(server_dir: &Path, name: &str, uuid: Option<&str>) -> Result<()> {
+    let path = server_dir.join("banned-players.json");
+    let mut arr = read_json_array(&path)?;
+    if arr.iter().any(|e| {
+        e.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    }) {
+        return Ok(());
+    }
+    arr.push(crate::players::ban_entry_value(name, uuid));
+    write_json_array(&path, &arr)
+}
+
+/// Remove `name` from `banned-players.json` (pardon; no-op when absent).
+pub fn ban_remove(server_dir: &Path, name: &str) -> Result<()> {
+    remove_named(server_dir, "banned-players.json", name)
+}
+
+fn remove_named(server_dir: &Path, file: &str, name: &str) -> Result<()> {
+    let path = server_dir.join(file);
+    if !path.exists() {
+        return Ok(());
+    }
+    let before = read_json_array(&path)?;
+    let len = before.len();
+    let arr: Vec<_> = before
+        .into_iter()
+        .filter(|e| {
+            !e.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    if arr.len() != len {
+        write_json_array(&path, &arr)?;
+    }
+    Ok(())
+}
+
+/// Flip `white-list` in `server.properties`, preserving every other line.
+pub fn set_whitelist_enabled(server_dir: &Path, on: bool) -> Result<()> {
+    let path = server_dir.join("server.properties");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let key = !trimmed.starts_with('#') && !trimmed.starts_with('!')
+            && line.split_once('=').is_some_and(|(k, _)| k.trim() == "white-list");
+        if key {
+            seen = true;
+            out.push(format!("white-list={on}"));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !seen {
+        out.push(format!("white-list={on}"));
+    }
+    fs::write(&path, out.join("\n") + "\n")
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
 // Files tab
 // ---------------------------------------------------------------------------
 
@@ -287,6 +399,62 @@ mod tests {
 
         fs::write(tmp.path().join("whitelist.json"), "not json at all").unwrap();
         assert!(whitelist_entries(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn whitelist_and_ban_writes_are_idempotent_and_removable() {
+        let tmp = TempDir::new().unwrap();
+        whitelist_add(tmp.path(), "Steve", None).unwrap();
+        whitelist_add(tmp.path(), "steve", None).unwrap();
+        assert_eq!(whitelist_entries(tmp.path()), vec!["Steve"]);
+        let text = fs::read_to_string(tmp.path().join("whitelist.json")).unwrap();
+        assert!(text.contains("uuid"));
+        whitelist_remove(tmp.path(), "STEVE").unwrap();
+        assert!(whitelist_entries(tmp.path()).is_empty());
+
+        ban_add(
+            tmp.path(),
+            "badkid123",
+            Some("AAAAAAAA-0000-0000-0000-000000000000"),
+        )
+        .unwrap();
+        ban_add(tmp.path(), "BADKID123", None).unwrap();
+        assert_eq!(banned_players(tmp.path()), vec!["badkid123"]);
+        let text = fs::read_to_string(tmp.path().join("banned-players.json")).unwrap();
+        assert!(text.contains("aaaaaaaa-0000-0000-0000-000000000000"));
+        assert!(text.contains("\"expires\": \"forever\""));
+        ban_remove(tmp.path(), "badkid123").unwrap();
+        assert!(banned_players(tmp.path()).is_empty());
+
+        // Removing from missing files is a harmless no-op.
+        let empty = TempDir::new().unwrap();
+        whitelist_remove(empty.path(), "Steve").unwrap();
+        ban_remove(empty.path(), "Steve").unwrap();
+    }
+
+    #[test]
+    fn set_whitelist_enabled_rewrites_only_that_property() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("server.properties"),
+            "# comment\nmotd=Hello\nwhite-list=false\nmax-players=10\n",
+        )
+        .unwrap();
+        set_whitelist_enabled(tmp.path(), true).unwrap();
+        let text = fs::read_to_string(tmp.path().join("server.properties")).unwrap();
+        assert!(text.contains("white-list=true"));
+        assert!(text.contains("motd=Hello"));
+        assert!(text.contains("max-players=10"));
+        assert!(text.contains("# comment"));
+        assert_eq!(whitelist_enabled(tmp.path()), Some(true));
+
+        set_whitelist_enabled(tmp.path(), false).unwrap();
+        assert_eq!(whitelist_enabled(tmp.path()), Some(false));
+
+        // Missing file gets the property appended.
+        let empty = TempDir::new().unwrap();
+        set_whitelist_enabled(empty.path(), true).unwrap();
+        assert_eq!(whitelist_enabled(empty.path()), Some(true));
     }
 
     #[test]

@@ -1,12 +1,13 @@
-//! Local Paper jar cache: previously installed builds survive so switching
+//! Local server jar cache: previously installed builds survive so switching
 //! back to them never re-downloads.
 //!
-//! Entries are keyed by version + build + SHA-256 and live next to
+//! Entries are keyed by engine + version + build + SHA-256 and live next to
 //! `supervisor.toml` in `<config_dir>/cache/jars/`, named
-//! `{mc}-build{build}-{sha16}.jar` — the name carries the key, so a directory
-//! scan is the index. Full hash verification stays in
-//! `versions::install_from_file` / `stage_from_file`, which verify every
-//! source regardless of where it came from.
+//! `{engine}_{mc}-build{build}-{sha16}.jar` — the name carries the key, so a
+//! directory scan is the index. Legacy unprefixed names belong to Paper. Full
+//! hash verification stays in `versions::install_from_file` /
+//! `stage_from_file`, which verify every source regardless of where it came
+//! from.
 
 use crate::config::Config;
 use crate::versions::Target;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 /// One cached jar. `sha256` is the 16-hex prefix embedded in the file name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheEntry {
+    pub project: String,
     pub mc: String,
     pub build: u64,
     pub sha256: String,
@@ -40,8 +42,17 @@ pub fn cache_dir(cfg: &Config) -> PathBuf {
 pub fn store(cfg: &Config, target: &Target, src: &Path) -> Result<PathBuf> {
     let dir = cache_dir(cfg);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let sha16: String = target.sha256.chars().take(16).collect();
-    let dest = dir.join(format!("{}-build{}-{}.jar", target.mc, target.build, sha16));
+    let sha = if target.sha256.trim().is_empty() {
+        crate::versions::sha256_file(src)?
+    } else {
+        target.sha256.clone()
+    };
+    let sha16: String = sha.chars().take(16).collect();
+    let project = crate::engines::normalize(&target.project);
+    let dest = dir.join(format!(
+        "{project}_{}-build{}-{sha16}.jar",
+        target.mc, target.build
+    ));
     if dest.is_file() {
         return Ok(dest);
     }
@@ -49,12 +60,13 @@ pub fn store(cfg: &Config, target: &Target, src: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// The cached jar for one version + build, if present.
-pub fn lookup(cfg: &Config, mc: &str, build: u64) -> Option<CacheEntry> {
+/// The cached jar for one engine + version + build, if present.
+pub fn lookup(cfg: &Config, project: &str, mc: &str, build: u64) -> Option<CacheEntry> {
+    let project = crate::engines::normalize(project);
     index(cfg)
         .entries
         .into_iter()
-        .find(|e| e.mc == mc && e.build == build)
+        .find(|e| e.project == project && e.mc == mc && e.build == build)
 }
 
 /// Scan the whole cache; unparseable files are ignored.
@@ -72,12 +84,13 @@ pub fn index(cfg: &Config) -> CacheIndex {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some((mc, build, sha)) = parse_name(stem) else {
+        let Some((project, mc, build, sha)) = parse_name(stem) else {
             continue;
         };
         let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
         out.bytes += bytes;
         out.entries.push(CacheEntry {
+            project,
             mc,
             build,
             sha256: sha,
@@ -95,9 +108,9 @@ pub fn index(cfg: &Config) -> CacheIndex {
 /// show an empty cache cell for the build the server is literally running.
 /// Copy it in once so every refresh reports it as cached.
 ///
-/// Idempotent: an existing `(mc, build)` entry short-circuits before any
-/// hashing, so routine startup is a directory probe. Returns the entry only
-/// when a copy actually happened — callers use that to decide whether a
+/// Idempotent: an existing `(project, mc, build)` entry short-circuits before
+/// any hashing, so routine startup is a directory probe. Returns the entry
+/// only when a copy actually happened — callers use that to decide whether a
 /// seeding toast is warranted.
 pub fn ensure_seeded(cfg: &Config) -> Result<Option<CacheEntry>> {
     let Some(target) = crate::versions::read_installed(cfg) else {
@@ -108,7 +121,12 @@ pub fn ensure_seeded(cfg: &Config) -> Result<Option<CacheEntry>> {
     if target.build == 0 {
         return Ok(None);
     }
-    if lookup(cfg, &target.mc, target.build).is_some() {
+    // Installer engines live in their server folder (libraries, launchers,
+    // mods), not as a single cached jar.
+    if crate::installer::is_installer_engine(&target.project) {
+        return Ok(None);
+    }
+    if lookup(cfg, &target.project, &target.mc, target.build).is_some() {
         return Ok(None);
     }
     let jar = cfg.server_dir.join(&cfg.jar_name);
@@ -120,12 +138,12 @@ pub fn ensure_seeded(cfg: &Config) -> Result<Option<CacheEntry>> {
     let mut target = target;
     target.sha256 = crate::versions::sha256_file(&jar)?;
     store(cfg, &target, &jar)?;
-    Ok(lookup(cfg, &target.mc, target.build))
+    Ok(lookup(cfg, &target.project, &target.mc, target.build))
 }
 
 /// Remove one entry. `false` when nothing matched.
-pub fn delete(cfg: &Config, mc: &str, build: u64) -> Result<bool> {
-    let Some(entry) = lookup(cfg, mc, build) else {
+pub fn delete(cfg: &Config, project: &str, mc: &str, build: u64) -> Result<bool> {
+    let Some(entry) = lookup(cfg, project, mc, build) else {
         return Ok(false);
     };
     std::fs::remove_file(&entry.path)
@@ -133,13 +151,18 @@ pub fn delete(cfg: &Config, mc: &str, build: u64) -> Result<bool> {
     Ok(true)
 }
 
-/// `{mc}-build{build}-{sha16}` → parts. `rsplit_once` keeps this correct
-/// even if a version string ever contained "-build" itself.
-fn parse_name(stem: &str) -> Option<(String, u64, String)> {
-    let (mc, rest) = stem.rsplit_once("-build")?;
+/// `{engine}_{mc}-build{build}-{sha16}` → parts (legacy names default to
+/// `paper`). `rsplit_once` keeps this correct even if a version string ever
+/// contained "-build" itself.
+fn parse_name(stem: &str) -> Option<(String, String, u64, String)> {
+    let (project, rest) = match stem.split_once('_') {
+        Some((prefix, rest)) if crate::engines::is_known(prefix) => (prefix.to_string(), rest),
+        _ => ("paper".to_string(), stem),
+    };
+    let (mc, rest) = rest.rsplit_once("-build")?;
     let (build, sha) = rest.split_once('-')?;
     let build: u64 = build.parse().ok()?;
-    Some((mc.to_string(), build, sha.to_string()))
+    Some((project, mc.to_string(), build, sha.to_string()))
 }
 
 #[cfg(test)]
@@ -173,7 +196,7 @@ mod tests {
         let stored = store(&cfg, &t, &src).unwrap();
         assert!(stored.is_file(), "entry lands in the cache dir");
 
-        let entry = lookup(&cfg, "1.21.11", 132).expect("cached");
+        let entry = lookup(&cfg, "paper", "1.21.11", 132).expect("cached");
         assert_eq!(entry.bytes, 9);
         assert_eq!(entry.path, stored);
         assert_eq!(entry.sha256, "abcdef0123456789", "sha16 in the name");
@@ -185,10 +208,10 @@ mod tests {
         store(&cfg, &t, &src).unwrap();
         assert_eq!(index(&cfg).entries.len(), 1, "store is idempotent");
 
-        assert!(delete(&cfg, "1.21.11", 132).unwrap());
-        assert!(lookup(&cfg, "1.21.11", 132).is_none());
+        assert!(delete(&cfg, "paper", "1.21.11", 132).unwrap());
+        assert!(lookup(&cfg, "paper", "1.21.11", 132).is_none());
         assert!(
-            !delete(&cfg, "1.21.11", 132).unwrap(),
+            !delete(&cfg, "paper", "1.21.11", 132).unwrap(),
             "second delete is a no-op"
         );
         assert_eq!(index(&cfg).bytes, 0);
@@ -204,11 +227,33 @@ mod tests {
         store(&cfg, &target("1.21.11", 133), &src).unwrap();
         store(&cfg, &target("26.4", 7), &src).unwrap();
 
-        assert!(lookup(&cfg, "1.21.11", 132).is_some());
-        assert!(lookup(&cfg, "1.21.11", 999).is_none(), "other build");
-        assert!(lookup(&cfg, "26.4", 7).is_some());
-        assert!(lookup(&cfg, "1.20.4", 132).is_none(), "other version");
+        assert!(lookup(&cfg, "paper", "1.21.11", 132).is_some());
+        assert!(lookup(&cfg, "paper", "1.21.11", 999).is_none(), "other build");
+        assert!(lookup(&cfg, "paper", "26.4", 7).is_some());
+        assert!(lookup(&cfg, "paper", "1.20.4", 132).is_none(), "other version");
         assert_eq!(index(&cfg).entries.len(), 3);
+    }
+
+    #[test]
+    fn engines_keep_separate_cache_entries() {
+        let (tmp, cfg) = fixture();
+        let src = tmp.path().join("a.jar");
+        std::fs::write(&src, b"x").unwrap();
+
+        let mut fabric = target("1.21.11", 132);
+        fabric.project = "fabric".into();
+        store(&cfg, &fabric, &src).unwrap();
+        assert!(lookup(&cfg, "fabric", "1.21.11", 132).is_some());
+        assert!(
+            lookup(&cfg, "paper", "1.21.11", 132).is_none(),
+            "same mc/build under another engine is a different artifact"
+        );
+    }
+
+    #[test]
+    fn legacy_unprefixed_names_are_paper_entries() {
+        let parsed = parse_name("1.21.11-build132-abcdef0123456789").unwrap();
+        assert_eq!(parsed, ("paper".into(), "1.21.11".into(), 132, "abcdef0123456789".into()));
     }
 
     // -- Startup seeding ----------------------------------------------------
@@ -246,7 +291,7 @@ mod tests {
         let seeded = ensure_seeded(&cfg).unwrap().expect("first call copies");
         assert_eq!((seeded.mc.as_str(), seeded.build), ("1.21.11", 132));
 
-        let entry = lookup(&cfg, "1.21.11", 132).expect("registered in the index");
+        let entry = lookup(&cfg, "paper", "1.21.11", 132).expect("registered in the index");
         assert_eq!(entry.bytes, jar.len() as u64, "copied byte-for-byte");
         let real = sha256_file(&cfg.server_dir.join("server.jar")).unwrap();
         assert_eq!(
@@ -260,7 +305,7 @@ mod tests {
             "second call is a no-op"
         );
 
-        delete(&cfg, "1.21.11", 132).unwrap();
+        delete(&cfg, "paper", "1.21.11", 132).unwrap();
         assert!(
             ensure_seeded(&cfg).unwrap().is_some(),
             "re-seeds after the entry disappeared"

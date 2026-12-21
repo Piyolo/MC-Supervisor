@@ -1,6 +1,7 @@
 //! Versions tab state — selection, targets and command gating (Task 5);
 //! rendering lands in Task 6.
 
+use super::skeleton;
 use super::theme;
 use super::worker::{EngineCmd, VersionsCmd, VersionsEvent};
 use crate::process::ServerState;
@@ -38,6 +39,8 @@ pub struct VersionsState {
     pub busy: bool,
     /// (downloaded bytes, total bytes).
     pub progress: (u64, Option<u64>),
+    /// Headless installer phase for Quilt/NeoForge/Forge/Modrinth.
+    pub phase: Option<crate::installer::InstallPhase>,
     /// The cross-format world-change checkbox.
     pub acknowledge_world_change: bool,
     /// Last job error (until the next attempt).
@@ -86,6 +89,29 @@ const TOAST_SECS: f32 = 4.0;
 
 /// The tab's one-time startup commands: refresh targets and the version list.
 impl VersionsState {
+    /// Bind the tab to an engine; switching engines drops the old list so
+    /// `initial_commands` refetches versions for the new project.
+    pub fn set_project(&mut self, engine: &str) {
+        let next = crate::engines::normalize(engine);
+        if self.project == next {
+            return;
+        }
+        self.project = next;
+        self.groups.clear();
+        self.selected_mc = None;
+        self.builds.clear();
+        self.builds_for = None;
+        self.builds_requested_for = None;
+        self.requested = false;
+        self.installed = None;
+        self.staged = None;
+        self.pending_delete = None;
+        self.pending_world_confirm = None;
+        self.error = None;
+        self.phase = None;
+        self.last_booted = None;
+    }
+
     /// One-shot handoff after a divider drag so the shell can save the width
     /// without a disk write on every pointer-move frame.
     pub fn take_rail_width_to_persist(&mut self) -> Option<f32> {
@@ -249,6 +275,14 @@ impl VersionsState {
             }
         }
         let acknowledge_world_change = needs_ack && self.acknowledge_world_change;
+        let project = if self.project.is_empty() {
+            "paper"
+        } else {
+            self.project.as_str()
+        };
+        if crate::installer::is_installer_engine(project) && engine_state != ServerState::Offline {
+            return None;
+        }
         Some(match engine_state {
             ServerState::Offline => VersionsCmd::Install {
                 target,
@@ -307,7 +341,14 @@ impl VersionsState {
 
     /// The selected build is already in the local jar cache.
     pub fn is_cached(&self, mc: &str, build: u64) -> bool {
-        self.cache.iter().any(|e| e.mc == mc && e.build == build)
+        let project = if self.project.is_empty() {
+            "paper"
+        } else {
+            self.project.as_str()
+        };
+        self.cache
+            .iter()
+            .any(|e| e.project == project && e.mc == mc && e.build == build)
     }
 
     /// A row's action label: Current / Switch (offline + cached) / Install
@@ -315,6 +356,14 @@ impl VersionsState {
     pub fn row_label(&self, mc: &str, build: u64, engine_state: ServerState) -> &'static str {
         if self.is_current(mc, build) {
             return "Current";
+        }
+        let project = if self.project.is_empty() {
+            "paper"
+        } else {
+            self.project.as_str()
+        };
+        if crate::installer::is_installer_engine(project) && engine_state != ServerState::Offline {
+            return "Install";
         }
         match engine_state {
             ServerState::Offline if self.is_cached(mc, build) => "Switch",
@@ -330,7 +379,12 @@ impl VersionsState {
             .selected_mc
             .as_deref()
             .or_else(|| self.installed.as_ref().map(|t| t.mc.as_str()))?;
-        Some(crate::java::required_java(mc))
+        let project = if self.project.is_empty() {
+            "paper"
+        } else {
+            self.project.as_str()
+        };
+        Some(crate::engines::required_java(project, mc))
     }
 
     /// Extra detail when downgrading away from a Minecraft version the
@@ -393,20 +447,33 @@ impl VersionsState {
                 self.last_booted = last_booted;
                 self.note_refresh_reply();
             }
-            VersionsEvent::Started { target: _ } => {
+            VersionsEvent::Started { target } => {
                 self.busy = true;
                 self.error = None;
                 self.progress = (0, None);
+                self.phase = crate::installer::is_installer_engine(&target.project)
+                    .then_some(crate::installer::InstallPhase::Downloading);
             }
             VersionsEvent::Progress { downloaded, total } => {
                 self.progress = (downloaded, total);
             }
+            VersionsEvent::Phase {
+                phase,
+                downloaded,
+                total,
+            } => {
+                self.phase = Some(phase);
+                self.progress = (downloaded, total);
+            }
             VersionsEvent::Staged { target } => {
                 self.busy = false;
+                self.phase = None;
                 self.progress = (0, None);
                 self.notify(format!(
-                    "Staged {} build {} — applies on next start",
-                    target.mc, target.build
+                    "Staged {} {} build {} — applies on next start",
+                    crate::engines::label(&target.project),
+                    target.mc,
+                    target.build
                 ));
                 self.staged = Some(target);
                 self.acknowledge_world_change = false;
@@ -419,21 +486,25 @@ impl VersionsState {
                 backup,
             } => {
                 self.busy = false;
+                self.phase = None;
                 self.progress = (0, None);
-                let verb = if self.is_cached(&target.mc, target.build) {
+                let verb = if crate::installer::is_installer_engine(&target.project) {
+                    "Installed"
+                } else if self.is_cached(&target.mc, target.build) {
                     "Switched instantly to"
                 } else {
                     "Installed & cached"
                 };
+                let engine = crate::engines::label(&target.project);
                 match &backup {
                     Some(path) => self.notify(format!(
-                        "{verb} Paper {} build {} — world backed up to {}",
+                        "{verb} {engine} {} build {} — world backed up to {}",
                         target.mc,
                         target.build,
                         path.display()
                     )),
                     None => {
-                        self.notify(format!("{verb} Paper {} build {}", target.mc, target.build))
+                        self.notify(format!("{verb} {engine} {} build {}", target.mc, target.build))
                     }
                 }
                 self.installed = Some(target);
@@ -444,6 +515,7 @@ impl VersionsState {
             }
             VersionsEvent::Cancelled => {
                 self.busy = false;
+                self.phase = None;
                 self.progress = (0, None);
                 self.staged = None;
                 self.pending_delete = None;
@@ -466,10 +538,12 @@ impl VersionsState {
                 self.notify(format!("Cached the running jar: {mc} build {build}"));
             }
             VersionsEvent::Deleted { mc, build } => {
-                self.notify(format!("Deleted cached JAR for Paper {mc} build {build}"));
+                let engine = crate::engines::label(&self.project);
+                self.notify(format!("Deleted cached JAR for {engine} {mc} build {build}"));
             }
             VersionsEvent::Failed(msg) => {
                 self.busy = false;
+                self.phase = None;
                 self.progress = (0, None);
                 // Also clears a JDK download's spinner: a failed job must
                 // never leave the Download button disabled forever.
@@ -575,7 +649,12 @@ pub fn visible_builds(builds: &[Build], show_experimental: bool) -> Vec<&Build> 
 /// wording when the staged jar has no sidecar to identify it.
 fn staged_label(s: &Target) -> String {
     if s.build > 0 {
-        format!("Paper {} build {}", s.mc, s.build)
+        format!(
+            "{} {} build {}",
+            crate::engines::label(&s.project),
+            s.mc,
+            s.build
+        )
     } else {
         "staged jar (unknown target)".to_string()
     }
@@ -1270,10 +1349,20 @@ pub fn versions_tab(
     // The Versions view sits directly on the main shell surface; a second
     // nested card added no content and read as a doubled border.
     ui.set_min_width(ui.available_width());
+    let engine_key = if state.project.is_empty() {
+        "paper".to_string()
+    } else {
+        state.project.clone()
+    };
 
     // --- pinned title row: heading, chips, cache readout ---------------
     let current = match &state.installed {
-        Some(t) if t.build > 0 => format!("Paper {} build {}", t.mc, t.build),
+        Some(t) if t.build > 0 => format!(
+            "{} {} build {}",
+            crate::engines::label(&t.project),
+            t.mc,
+            t.build
+        ),
         Some(t) => format!("{} (build unknown)", t.mc),
         None => "unknown".to_string(),
     };
@@ -1310,7 +1399,7 @@ pub fn versions_tab(
     if avail >= full_needed {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("Versions").size(18.0).strong());
+                ui.label(RichText::new("Versions").size(18.0).strong());
             theme::chip(ui, "CURRENT TARGET", current);
             if let Some(s) = &state.staged {
                 theme::chip(ui, "STAGED", staged_label(s));
@@ -1323,7 +1412,7 @@ pub fn versions_tab(
     } else if avail >= no_cache_needed {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("Versions").size(18.0).strong());
+                ui.label(RichText::new("Versions").size(18.0).strong());
             theme::chip(ui, "CURRENT TARGET", current);
             if let Some(s) = &state.staged {
                 theme::chip(ui, "STAGED", staged_label(s));
@@ -1409,19 +1498,39 @@ pub fn versions_tab(
     // --- download progress, next to the rows that started it ----------
     if state.busy {
         let (downloaded, total) = state.progress;
-        match total {
-            Some(total) if total > 0 => {
-                ui.add(egui::ProgressBar::new(downloaded as f32 / total as f32).show_percentage());
-            }
-            _ => {
+        match state.phase {
+            Some(crate::installer::InstallPhase::Extracting) => {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    ui.label(format!(
-                        "{:.1} MiB downloaded",
-                        downloaded as f64 / 1_048_576.0
-                    ));
+                    ui.label("Extracting files…");
                 });
             }
+            Some(crate::installer::InstallPhase::Installing) => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Running installer…");
+                });
+            }
+            Some(crate::installer::InstallPhase::Ready) => {
+                ui.label("Ready");
+            }
+            _ => match total {
+                Some(total) if total > 0 => {
+                    ui.add(
+                        egui::ProgressBar::new(downloaded as f32 / total as f32)
+                            .show_percentage(),
+                    );
+                }
+                _ => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(format!(
+                            "{:.1} MiB downloaded",
+                            downloaded as f64 / 1_048_576.0
+                        ));
+                    });
+                }
+            },
         }
         ui.add_space(6.0);
     }
@@ -1483,7 +1592,11 @@ pub fn versions_tab(
             .max_rect(left_rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    theme::caption(&mut left, "MINECRAFT VERSIONS");
+    left.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        super::software_icon::tile(ui, &engine_key, 16.0);
+        theme::caption(ui, "MINECRAFT VERSIONS");
+    });
     left.add_space(4.0);
     left.horizontal(|ui| {
         let clear_w = if state.version_filter.is_empty() {
@@ -1511,7 +1624,14 @@ pub fn versions_tab(
         .max_height(left.available_height())
         .show(&mut left, |ui| {
             if state.groups.is_empty() {
-                ui.label(RichText::new("Loading version list…").color(theme::MUTED));
+                skeleton::caption(ui, "Loading version list…");
+                ui.add_space(6.0);
+                let widths = [0.5, 0.66, 0.44, 0.58];
+                let rail_w = ui.available_width();
+                for i in 0..8 {
+                    skeleton::block(ui, (rail_w * widths[i % widths.len()]).max(24.0), 14.0);
+                    ui.add_space(8.0);
+                }
             }
             let filter = state.version_filter.to_lowercase();
             // Defer the selection until after the immutable walk.
@@ -1649,7 +1769,9 @@ pub fn versions_tab(
                 // filtered-out list must say so.
                 match state.builds_pane() {
                     BuildsPane::Loading => {
-                        ui.label(RichText::new("Loading builds…").color(theme::MUTED));
+                        skeleton::caption(ui, "Loading builds…");
+                        ui.add_space(6.0);
+                        skeleton::rows(ui, 6, ROW_H);
                         return;
                     }
                     BuildsPane::Empty => {
@@ -1696,10 +1818,15 @@ pub fn versions_tab(
                 let staged = state.staged.clone();
                 // Cached builds of the selected version, from the cloned
                 // data so the row loop never holds `state`.
+                let build_project = if state.project.is_empty() {
+                    "paper".to_string()
+                } else {
+                    state.project.clone()
+                };
                 let cached_builds: std::collections::HashSet<u64> = state
                     .cache
                     .iter()
-                    .filter(|e| e.mc == selected_mc)
+                    .filter(|e| e.project == build_project && e.mc == selected_mc)
                     .map(|e| e.build)
                     .collect();
 
@@ -1711,8 +1838,13 @@ pub fn versions_tab(
                     let staged_here = staged
                         .as_ref()
                         .is_some_and(|t| t.mc == selected_mc && t.build == build.id);
+                    let installer_engine =
+                        crate::installer::is_installer_engine(&build_project);
+                    let offline = engine_state == ServerState::Offline;
                     let install_hint = if state.busy {
                         "Waiting for the current download…"
+                    } else if installer_engine && !offline {
+                        "Stop the server to run this installer"
                     } else if staged_here {
                         "This build is already staged"
                     } else {
@@ -1724,7 +1856,8 @@ pub fn versions_tab(
                         cached: cached_builds.contains(&build.id),
                         confirming: state.is_confirming_delete(&selected_mc, build.id),
                         install_label: state.row_label(&selected_mc, build.id, engine_state),
-                        install_enabled: state.row_action_enabled(&selected_mc, build.id),
+                        install_enabled: state.row_action_enabled(&selected_mc, build.id)
+                            && (!installer_engine || offline),
                         install_hint,
                         delete_enabled: state.row_delete_enabled(&selected_mc, build.id),
                     };
@@ -1820,15 +1953,20 @@ fn world_change_modal(
         .as_ref()
         .map(|i| direction_from_order(&state.groups, &mc, &i.mc))
         .unwrap_or(WorldChange::Unknown);
+    let engine = crate::engines::label(if state.project.is_empty() {
+        "paper"
+    } else {
+        state.project.as_str()
+    });
     let warning = match direction {
         WorldChange::Upgrade => {
-            "Worlds will be upgraded to the new format and cannot be downgraded"
+            "Worlds will be upgraded to the new format and cannot be downgraded".to_string()
         }
-        WorldChange::Downgrade => {
-            "Paper cannot load newer worlds on an older Minecraft version without resetting the world"
-        }
+        WorldChange::Downgrade => format!(
+            "{engine} cannot load newer worlds on an older Minecraft version without resetting the world"
+        ),
         WorldChange::Same | WorldChange::Unknown => {
-            "Current world version is unknown; confirm before installing"
+            "Current world version is unknown; confirm before installing".to_string()
         }
     };
     let boot_warning = if direction == WorldChange::Downgrade {
@@ -1845,7 +1983,7 @@ fn world_change_modal(
     let target_line = format!(
         "{} {}",
         state.row_label(&mc, build, engine_state),
-        format_args!("Paper {mc} build {build}")
+        format_args!("{engine} {mc} build {build}")
     );
     let response = if theme::modal_backdrop(ui.ctx()) {
         Some(
@@ -1866,8 +2004,10 @@ fn world_change_modal(
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(format!(
-                                "Installed: Paper {} build {}",
-                                inst.mc, inst.build
+                                "Installed: {} {} build {}",
+                                crate::engines::label(&inst.project),
+                                inst.mc,
+                                inst.build
                             ))
                             .size(11.5)
                             .color(theme::MUTED),
@@ -1954,9 +2094,48 @@ mod tests {
                 sha256: "aa".into(),
                 size: 1,
                 url: String::new(),
+                version: build.to_string(),
             }],
             ..VersionsState::default()
         }
+    }
+
+    #[test]
+    fn installer_engines_unlock_offline_installs_and_track_install_phase() {
+        let mut state = selecting("1.21.11", 133);
+        state.project = "quilt".into();
+        state.acknowledge_world_change = true;
+        assert!(state.row_action_enabled("1.21.11", 133));
+        assert!(matches!(
+            state.row_install_command("1.21.11", 133, ServerState::Offline),
+            Some(VersionsCmd::Install { .. })
+        ));
+        assert!(state
+            .row_install_command("1.21.11", 133, ServerState::Online)
+            .is_none());
+        assert_eq!(
+            state.row_label("1.21.11", 133, ServerState::Online),
+            "Install"
+        );
+        let mut t = target("1.21.11", 133);
+        t.project = "quilt".into();
+        state.on_event(VersionsEvent::Started { target: t });
+        assert_eq!(
+            state.phase,
+            Some(crate::installer::InstallPhase::Downloading)
+        );
+        state.on_event(VersionsEvent::Phase {
+            phase: crate::installer::InstallPhase::Installing,
+            downloaded: 42,
+            total: Some(100),
+        });
+        assert_eq!(
+            state.phase,
+            Some(crate::installer::InstallPhase::Installing)
+        );
+        assert_eq!(state.progress, (42, Some(100)));
+        state.on_event(VersionsEvent::Failed("offline".into()));
+        assert_eq!(state.phase, None);
     }
 
     #[test]
@@ -1981,11 +2160,57 @@ mod tests {
         assert!(matches!(cmds[3], VersionsCmd::ScanJava));
     }
 
+    #[test]
+    fn switching_engine_clears_builds_for_skeletons_and_refetches_versions() {
+        let mut state = VersionsState {
+            project: "paper".into(),
+            groups: vec![VersionGroup {
+                major: "1.21".into(),
+                versions: vec!["1.21.11".into()],
+            }],
+            selected_mc: Some("1.21.11".into()),
+            builds: vec![Build {
+                id: 132,
+                channel: Channel::Stable,
+                published: String::new(),
+                sha256: "aa".into(),
+                size: 1,
+                url: String::new(),
+                version: "132".into(),
+            }],
+            builds_for: Some("1.21.11".into()),
+            installed: Some(target("1.21.11", 132)),
+            ..VersionsState::default()
+        };
+        assert!(state.initial_commands().iter().any(|c| matches!(c, VersionsCmd::FetchVersions)));
+        assert_eq!(state.builds_pane(), BuildsPane::Ready);
+
+        state.set_project("fabric");
+        assert_eq!(state.project, "fabric");
+        assert!(state.groups.is_empty(), "old engine version list cleared");
+        assert!(state.selected_mc.is_none());
+        assert!(state.builds.is_empty());
+        assert!(state.installed.is_none());
+        assert_eq!(
+            state.builds_pane(),
+            BuildsPane::Loading,
+            "builds pane renders skeletons until Fabric builds arrive"
+        );
+        assert!(
+            state
+                .initial_commands()
+                .iter()
+                .any(|c| matches!(c, VersionsCmd::FetchVersions)),
+            "engine switch re-arms the version fetch"
+        );
+    }
+
     /// Fold a one-entry cache event into the state (the worker answers
     /// `ScanCache`/`DeleteCached` with a fresh `Cache`).
     fn with_cache(state: &mut VersionsState, mc: &str, build: u64) {
         state.on_event(VersionsEvent::Cache {
             entries: vec![crate::cache::CacheEntry {
+                project: "paper".into(),
                 mc: mc.into(),
                 build,
                 sha256: "aa".into(),
@@ -2045,6 +2270,7 @@ mod tests {
         assert!(!state.is_cached("1.21.11", 132));
         state.on_event(VersionsEvent::Cache {
             entries: vec![crate::cache::CacheEntry {
+                project: "paper".into(),
                 mc: "1.21.11".into(),
                 build: 132,
                 sha256: "aa".into(),
@@ -2153,6 +2379,7 @@ mod tests {
         let mut state = VersionsState::default();
         state.on_event(VersionsEvent::Cache {
             entries: vec![crate::cache::CacheEntry {
+                project: "paper".into(),
                 mc: "1.21.11".into(),
                 build: 132,
                 sha256: "abcdef0123456789".into(),
@@ -3006,6 +3233,7 @@ mod tests {
             sha256: "aa".into(),
             size: 1,
             url: String::new(),
+            version: id.to_string(),
         }
     }
 
